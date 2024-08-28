@@ -11,7 +11,7 @@
 #include "utils.h"
 #include "partition.h"
 
-#define BLOCK_SIZE 5000000
+#define BLOCK_SIZE 50000
 
 namespace diskann{
 
