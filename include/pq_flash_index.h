@@ -92,7 +92,8 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                     uint64_t *indices,
                                                     float *distances,
                                                     const uint64_t beam_width,
-                                                    QueryStats *stats);
+                                                    QueryStats *stats,
+                                                    const float* LUT= nullptr);
 
     DISKANN_DLLEXPORT void cached_beam_search_impl(const T *query1,
                                                    SSDThreadData<T, CT>* req_data,
@@ -121,6 +122,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     std::shared_ptr<AlignedFileReader> &reader;
 
     DISKANN_DLLEXPORT diskann::Metric get_metric();
+    faiss::IndexFlatCodes* get_faiss_storage(){
+        return _faiss_storage.get();
+    }
 
     //
     // node_ids: input list of node_ids to be read

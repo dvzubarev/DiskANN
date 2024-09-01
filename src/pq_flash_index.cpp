@@ -12,6 +12,9 @@
 
 #include <faiss/index_io.h>
 #include <faiss/IndexNeuralNetCodec.h>
+#include <faiss/IndexAdditiveQuantizer.h>
+#include <faiss/utils/distances.h>
+#include <faiss/utils/hamming.h>
 
 
 #ifdef _WINDOWS
@@ -1521,13 +1524,31 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *
     }
 }
 
+float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint8_t* code, const float* code_lut){
+    faiss::BitstringReader bs(code, aq->code_size);
+    //calc IP
+    float accu = 0;
+    for (int m = 0; m < aq->M; m++) {
+        size_t nbit = aq->nbits[m];
+        int idx = bs.read(nbit);
+        accu += code_lut[idx];
+        code_lut += (uint64_t)1 << nbit;
+    }
+    //reconstruct norm of the encoded vector
+    uint32_t norm_i = bs.read(8);
+    float norm2 = (norm_i + 0.5) / 256 * (aq->norm_max - aq->norm_min) + aq->norm_min;
+
+    return norm2 - 2 * accu;
+}
+
 template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
                                                            const uint64_t k_search,
                                                            const uint64_t l_search,
                                                            uint64_t *indices,
                                                            float *distances, const uint64_t beam_width,
-                                                           QueryStats *stats)
+                                                           QueryStats *stats,
+                                                           const float* LUT)
 {
     Timer query_timer;
 
@@ -1557,23 +1578,38 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
 
     faiss::FlatCodesDistanceComputer* dist_comp = data->faiss_dist_comp.get();
     Timer cpu_timer;
-    dist_comp->set_query(prepared_query);
+
+    std::function<void(const uint32_t*, const uint64_t, float *)> dist_func;
+
+    if (!LUT){
+        dist_comp->set_query(prepared_query);
+        dist_func = [this, dist_comp](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+            for (int i = 0; i < n_ids; ++i){
+                const uint8_t* code = dist_comp->codes + ids[i] * dist_comp->code_size;
+                *(dists_out + i) = dist_comp->distance_to_code(code);
+            }
+
+        };
+    }else if (faiss::IndexAdditiveQuantizer const* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(_faiss_storage.get())){
+
+        float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
+
+        dist_func = [iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+            faiss::AdditiveQuantizer* aq = iaq->aq;
+            for (int i = 0; i < n_ids; ++i){
+                const uint8_t* code = iaq->codes.data() + ids[i] * iaq->code_size;
+                float partial_dist = dist_from_LUT(aq, code, LUT);
+                *(dists_out + i) =  norm_q + partial_dist;
+            }
+        };
+    }else{
+        throw ANNException("Unsupported faiss storage type when LUT was provided", -1);
+    }
+
     if (stats)
         stats->cpu_us += (float)cpu_timer.elapsed();
 
 
-    // lambda to batch compute query<-> node distances in PQ space
-    auto compute_dists = [this, dist_comp](const uint32_t *ids, const uint64_t n_ids,
-                                           float *dists_out) {
-
-        for (int i = 0; i < n_ids; ++i){
-            const uint8_t* code = dist_comp->codes + ids[i] * dist_comp->code_size;
-            *(dists_out + i) = dist_comp->distance_to_code(code);
-        }
-
-    };
-   
-    std::function<void(const uint32_t*, const uint64_t, float *)> dist_func = compute_dists;
     if (dynamic_cast<faiss::IndexQINCo*>(_faiss_storage.get())){
         //this computer has special implementation of distances_batch_4,
         //use it to speed up qinco decompression

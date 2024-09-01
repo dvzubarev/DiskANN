@@ -4,6 +4,8 @@
 #include "common_includes.h"
 #include <boost/program_options.hpp>
 
+#include <faiss/IndexAdditiveQuantizer.h>
+
 #include "ann_exception.h"
 #include "index.h"
 #include "disk_utils.h"
@@ -47,6 +49,83 @@ void print_stats(std::string category, std::vector<float> percentiles, std::vect
     }
     diskann::cout << std::endl;
 }
+template <typename T,  typename CT = T, typename LabelT = uint32_t>
+void batched_search_disk_index(diskann::PQFlashIndex<T, CT, LabelT>* flash_index,
+                              T * query,
+                              size_t query_num,
+                              size_t query_aligned_dim,
+                              uint32_t batch_size,
+                              uint32_t L,
+                              const uint32_t recall_at,
+                              uint32_t optimized_beamwidth,
+                              std::vector<float>& query_result_dists,
+                              std::vector<uint64_t>& query_result_ids_64,
+                              diskann::QueryStats* stats,
+                              const bool use_reorder_data = false){
+    throw diskann::ANNException("Not implemented!", -1);
+}
+
+
+template <>
+void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
+                                      float* query,
+                                      size_t query_num,
+                                      size_t dim,
+                                      uint32_t batch_size,
+                                      uint32_t L,
+                                      const uint32_t recall_at,
+                                      uint32_t optimized_beamwidth,
+                                      std::vector<float>& query_result_dists,
+                                      std::vector<uint64_t>& query_result_ids_64,
+                                      diskann::QueryStats* stats,
+                                      const bool use_reorder_data){
+
+    faiss::IndexFlatCodes* storage = flash_index->get_faiss_storage();
+    if (!storage){
+        throw diskann::ANNException("Batched search only supported on faiss indices", -1);
+    }
+    std::function<void(size_t, size_t)> precompute_func;
+    //precomputed lookup table
+    std::vector<float> lut;
+    uint32_t NCb;
+    if (faiss::IndexAdditiveQuantizer* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(storage)){
+        if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
+            throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
+        NCb = iaq->aq->total_codebook_size;
+        //Nxdim * dim x NCb
+        //LUT: N x NCb
+        lut.resize(batch_size * NCb);
+        precompute_func = [iaq, query, dim, &lut](size_t i0, size_t i1){
+            iaq->aq->compute_LUT(i1 - i0, query + (i0 * dim), lut.data());
+        };
+    }else{
+        throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
+    }
+
+    for (size_t i0 = 0; i0 < query_num; i0 += batch_size){
+        size_t i1 = std::min(i0 + batch_size, query_num);
+
+        diskann::Timer cpu_timer;
+        //Precompute distances for a batch
+        precompute_func(i0, i1);
+        //add once to the first query
+        if (stats)
+            (stats + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
+
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t i = i0; i < i1; i++) {
+            flash_index->faiss_cached_beam_search(query + (i * dim),
+                                                  recall_at, L,
+                                                  query_result_ids_64.data() + (i * recall_at),
+                                                  query_result_dists.data() + (i * recall_at),
+                                                  optimized_beamwidth,
+                                                  stats + i,
+                                                  lut.data() + (i-i0) * NCb);
+        }
+    }
+
+}
+
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
@@ -54,7 +133,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                       const uint32_t num_threads, const uint32_t recall_at, const uint32_t beamwidth,
                       const uint32_t num_nodes_to_cache, const uint32_t search_io_limit,
                       const std::vector<uint32_t> &Lvec, const float fail_if_recall_below,
-                      const std::vector<std::string> &query_filters, const bool use_reorder_data = false)
+                      const std::vector<std::string> &query_filters, const bool use_reorder_data = false,
+                      const uint32_t batch_size = 1)
 {
     diskann::cout << "Search parameters: #threads: " << num_threads << ", ";
     if (beamwidth <= 0)
@@ -74,6 +154,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     float *gt_dists = nullptr;
     size_t query_num, query_dim, query_aligned_dim, gt_num, gt_dim;
     diskann::load_aligned_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim, query_aligned_dim);
+    if (query_dim != query_aligned_dim and batch_size > 1){
+        throw diskann::ANNException("query_dim != query_aligned_dim not supported when batch_size>1", -1);
+    }
 
     // load compressed query vectors if they exist
     CT *compressed_query = nullptr;
@@ -194,7 +277,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
     diskann::cout << std::setw(6) << "L" << std::setw(12) << "Beamwidth" << std::setw(16) << "QPS" << std::setw(19)
-    << "Mean Latency (μs)" << std::setw(16) << "99.9 Latency" << std::setw(16) << "Mean IOs" << std::setw(16)
+    << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(16) << "Precompute (μs)" << std::setw(16)
     << "CPU (μs)";
     if (calc_recall_flag)
     {
@@ -240,42 +323,58 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
         auto s = std::chrono::high_resolution_clock::now();
 
+        if (batch_size > 1){
+            batched_search_disk_index(_pFlashIndex.get(),
+                                      query,
+                                      query_num,
+                                      query_aligned_dim,
+                                      batch_size,
+                                      L,
+                                      recall_at,
+                                      optimized_beamwidth,
+                                      query_result_dists[test_id],
+                                      query_result_ids_64,
+                                      stats,
+                                      use_reorder_data);
+        }else{
+
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t i = 0; i < (int64_t)query_num; i++)
-        {
-            if (!filtered_search)
+            for (int64_t i = 0; i < (int64_t)query_num; i++)
             {
-                if (!compressed_query) {
+                if (!filtered_search)
+                {
+                    if (!compressed_query) {
 
-                    _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
-                                                     query_result_ids_64.data() + (i * recall_at),
-                                                     query_result_dists[test_id].data() + (i * recall_at),
-                                                     optimized_beamwidth, use_reorder_data, stats + i);
-                }else{
-                    _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim),
-                                                     compressed_query + (i * aligned_compressed_query_dim),
-                                                     recall_at, L,
-                                                     query_result_ids_64.data() + (i * recall_at),
-                                                     query_result_dists[test_id].data() + (i * recall_at),
-                                                     optimized_beamwidth, stats + i);
-                }
+                        _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
+                                                        query_result_ids_64.data() + (i * recall_at),
+                                                        query_result_dists[test_id].data() + (i * recall_at),
+                                                        optimized_beamwidth, use_reorder_data, stats + i);
+                    }else{
+                        _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim),
+                                                        compressed_query + (i * aligned_compressed_query_dim),
+                                                        recall_at, L,
+                                                        query_result_ids_64.data() + (i * recall_at),
+                                                        query_result_dists[test_id].data() + (i * recall_at),
+                                                        optimized_beamwidth, stats + i);
+                    }
 
-            }
-            else
-            {
-                LabelT label_for_search;
-                if (query_filters.size() == 1)
-                { // one label for all queries
-                    label_for_search = _pFlashIndex->get_converted_label(query_filters[0]);
                 }
                 else
-                { // one label for each query
-                    label_for_search = _pFlashIndex->get_converted_label(query_filters[i]);
+                {
+                    LabelT label_for_search;
+                    if (query_filters.size() == 1)
+                    { // one label for all queries
+                        label_for_search = _pFlashIndex->get_converted_label(query_filters[0]);
+                    }
+                    else
+                    { // one label for each query
+                        label_for_search = _pFlashIndex->get_converted_label(query_filters[i]);
+                    }
+                    _pFlashIndex->cached_beam_search(
+                        query + (i * query_aligned_dim), recall_at, L, query_result_ids_64.data() + (i * recall_at),
+                        query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
+                        use_reorder_data, stats + i);
                 }
-                _pFlashIndex->cached_beam_search(
-                    query + (i * query_aligned_dim), recall_at, L, query_result_ids_64.data() + (i * recall_at),
-                    query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
-                    use_reorder_data, stats + i);
             }
         }
         auto e = std::chrono::high_resolution_clock::now();
@@ -288,14 +387,17 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         auto mean_latency = diskann::get_mean_stats<float>(
             stats, query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
 
-        auto latency_999 = diskann::get_percentile_stats<float>(
-            stats, query_num, 0.999, [](const diskann::QueryStats &stats) { return stats.total_us; });
+        // auto latency_999 = diskann::get_percentile_stats<float>(
+        //     stats, query_num, 0.999, [](const diskann::QueryStats &stats) { return stats.total_us; });
 
         auto mean_ios = diskann::get_mean_stats<uint32_t>(stats, query_num,
                                                           [](const diskann::QueryStats &stats) { return stats.n_ios; });
 
         auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.cpu_us; });
+        auto mean_precompute_cpuus = diskann::get_mean_stats<float>(stats, query_num,
+                                                                    [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
+        mean_cpuus += mean_precompute_cpuus;
 
         auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
@@ -309,8 +411,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         }
 
         diskann::cout << std::setw(6) << L << std::setw(12) << optimized_beamwidth << std::setw(16) << qps
-                      << std::setw(16) << mean_latency << std::setw(16) << latency_999 << std::setw(16) << mean_ios
-                      << std::setw(16) << mean_io_us << std::setw(16) << mean_cpuus;
+                      << std::setw(16) << mean_latency << std::setw(16) << mean_ios << std::setw(16) << mean_precompute_cpuus
+                      << std::setw(16) << mean_cpuus;
         if (calc_recall_flag)
         {
             diskann::cout << std::setw(16) << recall << std::endl;
@@ -347,7 +449,7 @@ int main(int argc, char **argv)
 {
     std::string data_type, comp_data_type, dist_fn, index_path_prefix, result_path_prefix, query_file, gt_file, filter_label,
         label_type, query_filters_file;
-    uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit;
+    uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit, batch_size;
     std::vector<uint32_t> Lvec;
     bool use_reorder_data = false;
     float fail_if_recall_below = 0.0f;
@@ -386,6 +488,8 @@ int main(int argc, char **argv)
                                        program_options_utils::BEAMWIDTH);
         optional_configs.add_options()("num_nodes_to_cache", po::value<uint32_t>(&num_nodes_to_cache)->default_value(0),
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
+        optional_configs.add_options()("batch_size", po::value<uint32_t>(&batch_size)->default_value(1),
+                                       "Process queries in batches, have effect only when using with faiss indices.");
         optional_configs.add_options()(
             "search_io_limit",
             po::value<uint32_t>(&search_io_limit)->default_value(std::numeric_limits<uint32_t>::max()),
@@ -486,15 +590,18 @@ int main(int argc, char **argv)
             if (data_type == std::string("float"))
                 return search_disk_index<float, float, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
-                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data);
+                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
+                    use_reorder_data, batch_size);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
-                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data);
+                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
+                    use_reorder_data, batch_size);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
-                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters, use_reorder_data);
+                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
+                    use_reorder_data, batch_size);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -509,14 +616,14 @@ int main(int argc, char **argv)
                                                            num_threads, K, W, num_nodes_to_cache,
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
-                                                           use_reorder_data);
+                                                           use_reorder_data, batch_size);
                 else if (comp_data_type == std::string("uint8"))
                     return search_disk_index<float, uint8_t>(metric, index_path_prefix,
                                                              result_path_prefix, query_file, gt_file,
                                                              num_threads, K, W, num_nodes_to_cache,
                                                              search_io_limit, Lvec,
                                                              fail_if_recall_below, query_filters,
-                                                             use_reorder_data);
+                                                             use_reorder_data, batch_size);
                 else {
                     std::cerr << "Unsupported comp data type. Use float or uint8" << std::endl;
                     return -1;
@@ -526,11 +633,13 @@ int main(int argc, char **argv)
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
-                                                 fail_if_recall_below, query_filters, use_reorder_data);
+                                                 fail_if_recall_below, query_filters, use_reorder_data,
+                                                 batch_size);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
-                                                  fail_if_recall_below, query_filters, use_reorder_data);
+                                                  fail_if_recall_below, query_filters, use_reorder_data,
+                                                  batch_size);
             else {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
                 return -1;
