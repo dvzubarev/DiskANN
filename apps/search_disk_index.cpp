@@ -134,7 +134,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                       const uint32_t num_nodes_to_cache, const uint32_t search_io_limit,
                       const std::vector<uint32_t> &Lvec, const float fail_if_recall_below,
                       const std::vector<std::string> &query_filters, const bool use_reorder_data = false,
-                      const uint32_t batch_size = 1)
+                      const uint32_t batch_size = 1,
+                      const bool print_io_time = false)
 {
     diskann::cout << "Search parameters: #threads: " << num_threads << ", ";
     if (beamwidth <= 0)
@@ -277,16 +278,18 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
     diskann::cout << std::setw(6) << "L" << std::setw(12) << "Beamwidth" << std::setw(16) << "QPS" << std::setw(19)
-    << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(16) << "Precompute (μs)" << std::setw(16)
+    << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(20) << "Precompute (μs)" << std::setw(16)
     << "CPU (μs)";
-    if (calc_recall_flag)
-    {
-        diskann::cout << std::setw(16) << recall_string << std::endl;
+    if (print_io_time){
+        diskann::cout << std::setw(16) << "IO (μs)";
     }
-    else
-        diskann::cout << std::endl;
-    diskann::cout << "=================================================================="
-                     "================================================================="
+    if (calc_recall_flag){
+        diskann::cout << std::setw(16) << recall_string;
+    }
+    diskann::cout << std::endl;
+
+    diskann::cout << "==============================================================="
+                     "======================================================="
                   << std::endl;
 
     std::vector<std::vector<uint32_t>> query_result_ids(Lvec.size());
@@ -395,9 +398,14 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
         auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.cpu_us; });
+
         auto mean_precompute_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                                     [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
-        mean_cpuus += mean_precompute_cpuus;
+        mean_latency += mean_precompute_cpuus;
+
+        auto mean_ious = diskann::get_mean_stats<float>(stats, query_num,
+                                                        [](const diskann::QueryStats &stats) { return stats.io_us; });
+
 
         auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
@@ -411,14 +419,15 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         }
 
         diskann::cout << std::setw(6) << L << std::setw(12) << optimized_beamwidth << std::setw(16) << qps
-                      << std::setw(16) << mean_latency << std::setw(16) << mean_ios << std::setw(16) << mean_precompute_cpuus
-                      << std::setw(16) << mean_cpuus;
-        if (calc_recall_flag)
-        {
-            diskann::cout << std::setw(16) << recall << std::endl;
+        << std::setw(16) << mean_latency << std::setw(16) << mean_ios
+        << std::setw(20) << mean_precompute_cpuus << std::setw(16) << mean_cpuus;
+        if (print_io_time){
+            diskann::cout << std::setw(16) << mean_ious;
         }
-        else
-            diskann::cout << std::endl;
+        if (calc_recall_flag){
+            diskann::cout << std::setw(16) << recall;
+        }
+        diskann::cout << std::endl;
         delete[] stats;
     }
 
@@ -451,7 +460,7 @@ int main(int argc, char **argv)
         label_type, query_filters_file;
     uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit, batch_size;
     std::vector<uint32_t> Lvec;
-    bool use_reorder_data = false;
+    bool use_reorder_data = false, print_io_time = false;
     float fail_if_recall_below = 0.0f;
 
     po::options_description desc{
@@ -511,6 +520,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("fail_if_recall_below",
                                        po::value<float>(&fail_if_recall_below)->default_value(0.0f),
                                        program_options_utils::FAIL_IF_RECALL_BELOW);
+        optional_configs.add_options()("print_io_time", po::bool_switch()->default_value(false),
+                                       "Print time spent in IO");
+
 
         // Merge required and optional parameters
         desc.add(required_configs).add(optional_configs);
@@ -525,6 +537,9 @@ int main(int argc, char **argv)
         po::notify(vm);
         if (vm["use_reorder_data"].as<bool>())
             use_reorder_data = true;
+        if (vm["print_io_time"].as<bool>())
+            print_io_time = true;
+
     }
     catch (const std::exception &ex)
     {
@@ -591,17 +606,17 @@ int main(int argc, char **argv)
                 return search_disk_index<float, float, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size);
+                    use_reorder_data, batch_size, print_io_time);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size);
+                    use_reorder_data, batch_size, print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size);
+                    use_reorder_data, batch_size, print_io_time);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -616,14 +631,14 @@ int main(int argc, char **argv)
                                                            num_threads, K, W, num_nodes_to_cache,
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
-                                                           use_reorder_data, batch_size);
+                                                           use_reorder_data, batch_size, print_io_time);
                 else if (comp_data_type == std::string("uint8"))
                     return search_disk_index<float, uint8_t>(metric, index_path_prefix,
                                                              result_path_prefix, query_file, gt_file,
                                                              num_threads, K, W, num_nodes_to_cache,
                                                              search_io_limit, Lvec,
                                                              fail_if_recall_below, query_filters,
-                                                             use_reorder_data, batch_size);
+                                                             use_reorder_data, batch_size, print_io_time);
                 else {
                     std::cerr << "Unsupported comp data type. Use float or uint8" << std::endl;
                     return -1;
@@ -634,12 +649,12 @@ int main(int argc, char **argv)
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
-                                                 batch_size);
+                                                 batch_size, print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
-                                                  batch_size);
+                                                  batch_size, print_io_time);
             else {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
                 return -1;

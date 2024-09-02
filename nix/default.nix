@@ -12,7 +12,7 @@
 }:
 stdenv.mkDerivation {
   pname = "diskann";
-  version = "0.0.1";
+  version = "0.0.3";
   inherit src;
 
   hardeningDisable = [ "all" ];
