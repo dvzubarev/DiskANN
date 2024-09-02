@@ -125,6 +125,7 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     faiss::IndexFlatCodes* get_faiss_storage(){
         return _faiss_storage.get();
     }
+    void unpack_faiss_codes();
 
     //
     // node_ids: input list of node_ids to be read
@@ -220,6 +221,10 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     std::unique_ptr<faiss::IndexFlatCodes> _faiss_storage;
     //centroid for queries vectors
     std::unique_ptr<float[]> _faiss_centroid;
+    //unpacked aligned codes
+    std::vector<std::uint16_t> _faiss_codes;
+    //unpacked norms
+    std::vector<std::uint8_t> _faiss_norms;
 
     //Compressed data
     std::shared_ptr<AbstractDataStore<CT>> _compressed_data;

@@ -78,7 +78,8 @@ void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32
                                       std::vector<float>& query_result_dists,
                                       std::vector<uint64_t>& query_result_ids_64,
                                       diskann::QueryStats* stats,
-                                      const bool use_reorder_data){
+                                      const bool use_reorder_data)
+{
 
     faiss::IndexFlatCodes* storage = flash_index->get_faiss_storage();
     if (!storage){
@@ -101,6 +102,9 @@ void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32
     }else{
         throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
     }
+
+
+    flash_index->unpack_faiss_codes();
 
     for (size_t i0 = 0; i0 < query_num; i0 += batch_size){
         size_t i1 = std::min(i0 + batch_size, query_num);

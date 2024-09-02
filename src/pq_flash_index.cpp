@@ -1524,7 +1524,53 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *
     }
 }
 
-float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint8_t* code, const float* code_lut){
+template <typename T, typename CT, typename LabelT>
+void PQFlashIndex<T, CT, LabelT>::unpack_faiss_codes(){
+
+    size_t M, nbits;
+    if (faiss::IndexAdditiveQuantizer const* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(_faiss_storage.get())){
+        faiss::AdditiveQuantizer* aq = iaq->aq;
+        M = aq->M;
+        nbits = aq->nbits[0];
+        for (int m = 0; m < M; m++) {
+            if (aq->nbits[m] != nbits){
+                throw ANNException("Only the same bits for each stage supported in unpack faiss codes", -1);
+            }
+        }
+        if (nbits > 16){
+            throw ANNException("Unsupported bits per code in unpack faiss codes", -1);
+        }
+        if (aq->norm_bits != 8){
+            throw ANNException("Unsupported norm bits in unpack faiss codes", -1);
+        }
+    }else{
+        throw ANNException("Unsupported faiss storage type in unpack_faiss_codes", -1);
+    }
+
+    assert(_faiss_storage);
+    auto n = _faiss_storage->ntotal;
+    // number of all bytes
+    auto nb = _faiss_storage->codes.size();
+    // bytes per encoded vector
+    auto cs = _faiss_storage->code_size;
+    uint8_t* codes = _faiss_storage->codes.data();
+    _faiss_codes.resize(n*M);
+    _faiss_norms.resize(n);
+    for (int i = 0; i < n; ++i){
+        const uint8_t* code =  codes + i * cs;
+        faiss::BitstringReader bs(code, cs);
+        for (int m = 0; m < M; m++) {
+            uint16_t idx = bs.read(nbits);
+            _faiss_codes[i*M + m] = idx;
+        }
+        uint8_t norm_i = bs.read(8);
+        _faiss_norms[i] = norm_i;
+    }
+
+}
+
+
+float dist_from_LUT_unpack_codes(faiss::AdditiveQuantizer* aq, const uint8_t* code, const float* code_lut){
     faiss::BitstringReader bs(code, aq->code_size);
     //calc IP
     float accu = 0;
@@ -1540,6 +1586,21 @@ float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint8_t* code, const flo
 
     return norm2 - 2 * accu;
 }
+
+float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint16_t* code, uint8_t norm_i, const float* code_lut){
+    //calc IP
+    float accu = 0;
+    const auto nbit = aq->nbits[0];
+    for (int m = 0; m < aq->M; m++) {
+        accu += code_lut[code[m]];
+        code_lut += (uint64_t)1 << nbit;
+    }
+    //reconstruct norm of the encoded vector
+    float norm2 = ((uint32_t)norm_i + 0.5) / 256 * (aq->norm_max - aq->norm_min) + aq->norm_min;
+
+    return norm2 - 2 * accu;
+}
+
 
 template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
@@ -1594,11 +1655,17 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
 
         float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
 
-        dist_func = [iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+        if (_faiss_codes.empty() || _faiss_norms.empty()){
+            throw ANNException("Call unpack_faiss_codes before searching!", -1);
+        }
+
+        dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
             faiss::AdditiveQuantizer* aq = iaq->aq;
             for (int i = 0; i < n_ids; ++i){
-                const uint8_t* code = iaq->codes.data() + ids[i] * iaq->code_size;
-                float partial_dist = dist_from_LUT(aq, code, LUT);
+                const uint16_t* code = _faiss_codes.data() + ids[i] * aq->M;
+                uint8_t norm = _faiss_norms[ids[i]];
+
+                float partial_dist = dist_from_LUT(aq, code, norm, LUT);
                 *(dists_out + i) =  norm_q + partial_dist;
             }
         };
