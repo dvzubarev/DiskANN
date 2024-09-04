@@ -17,6 +17,11 @@
 #include "percentile_stats.h"
 #include "program_options_utils.hpp"
 
+#include <queue>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
 #ifndef _WINDOWS
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -51,7 +56,7 @@ void print_stats(std::string category, std::vector<float> percentiles, std::vect
 }
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 void batched_search_disk_index(diskann::PQFlashIndex<T, CT, LabelT>* flash_index,
-                              T * query,
+                              const T * query,
                               size_t query_num,
                               size_t query_aligned_dim,
                               uint32_t batch_size,
@@ -65,10 +70,166 @@ void batched_search_disk_index(diskann::PQFlashIndex<T, CT, LabelT>* flash_index
     throw diskann::ANNException("Not implemented!", -1);
 }
 
+class BatchedSearch{
+
+public:
+    BatchedSearch(faiss::IndexFlatCodes* storage,
+                  uint32_t batch_size,
+                  const float* query,
+                  size_t query_num,
+                  size_t dim,
+                  diskann::QueryStats* stats):
+                      batch_size_(batch_size),
+                      query_(query),
+                      query_num_(query_num),
+                      query_dim_(dim),
+                      stats_(stats),
+                      max_lut_slots_(10),
+                      lut_slots_(max_lut_slots_)
+    {
+        for (auto i=0; i < max_lut_slots_; ++i)
+            free_precomp_slots_.push(i);
+
+        if (!storage){
+            throw diskann::ANNException("Batched search only supported on faiss indices", -1);
+        }
+
+        //init lookup tables
+        if (faiss::IndexAdditiveQuantizer* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(storage)){
+            if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
+                throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
+            NCb_ = iaq->aq->total_codebook_size;
+            //Nxdim * dim x NCb
+            //LUT: N x NCb
+            for (auto& lut : lut_slots_)
+                lut.resize(batch_size_ * NCb_);
+            precompute_func_ = [this, iaq](size_t i0, size_t i1, float* lut){
+                iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
+            };
+        }else{
+            throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
+        }
+
+
+    }
+
+    void compute_lut_thread_func(){
+        for (size_t i0 = 0; i0 < query_num_; i0 += batch_size_){
+            size_t i1 = std::min(i0 + batch_size_, query_num_);
+
+
+            //acquire precompute slot where to save precompute table
+            int precomp_slot;
+            {
+                std::unique_lock lk(free_slots_access_);
+                free_precom_slots_cond_.wait(lk, [this]{return !free_precomp_slots_.empty();});
+                precomp_slot = free_precomp_slots_.front();
+                free_precomp_slots_.pop();
+            }
+            auto& precomp_buf = lut_slots_[precomp_slot];
+
+            diskann::Timer cpu_timer;
+
+            //Precompute distances for a batch
+            precompute_func_(i0, i1, precomp_buf.data());
+            //add once to the first query
+            if (stats_)
+                (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
+
+
+            std::lock_guard lg(search_queue_access_);
+            search_queue_.push({i0, i1, precomp_slot});
+            search_queue_cond_.notify_one();
+        }
+        std::lock_guard lg(search_queue_access_);
+        search_queue_.push({0, 0, 0});
+        search_queue_cond_.notify_one();
+    }
+
+    void search(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
+                uint32_t L,
+                const uint32_t recall_at,
+                uint32_t optimized_beamwidth,
+                std::vector<float>& query_result_dists,
+                std::vector<uint64_t>& query_result_ids_64,
+                const bool use_reorder_data)
+    {
+
+        //prepare faiss codes to speed up distance computation
+        flash_index->unpack_faiss_codes();
+
+        //start precompute thread
+        std::thread precomp_thread(&BatchedSearch::compute_lut_thread_func, this);
+
+
+        size_t i0, i1, lut_slot;
+        while (true) {
+            {
+                std::unique_lock lk(search_queue_access_);
+
+                search_queue_cond_.wait(lk, [this]{return !search_queue_.empty();});
+                std::tie(i0, i1, lut_slot) = search_queue_.front();
+                search_queue_.pop();
+            }
+            if (i0 == 0 && i1 == 0)
+                break;
+
+            auto& lut = lut_slots_[lut_slot];
+
+            diskann::Timer cpu_timer;
+
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t i = i0; i < i1; i++) {
+                flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
+                                                      recall_at, L,
+                                                      query_result_ids_64.data() + (i * recall_at),
+                                                      query_result_dists.data() + (i * recall_at),
+                                                      optimized_beamwidth,
+                                                      stats_ + i,
+                                                      lut.data() + (i-i0) * NCb_);;
+
+
+            }
+
+            std::lock_guard lg(free_slots_access_);
+            free_precomp_slots_.push(lut_slot);
+            free_precom_slots_cond_.notify_one();
+        }
+
+        precomp_thread.join();
+    }
+
+
+    uint32_t batch_size_;
+
+    const float* query_;
+    size_t query_num_;
+    size_t query_dim_;
+    diskann::QueryStats* stats_;
+
+    std::function<void(size_t, size_t, float*)> precompute_func_;
+    //number of codebooks
+    uint32_t NCb_;
+
+    int max_lut_slots_;
+    std::vector<std::vector<float>> lut_slots_;
+
+    //all concurent machinery
+    std::queue<std::tuple<size_t, size_t, size_t>> search_queue_;
+    std::mutex search_queue_access_;
+    std::condition_variable search_queue_cond_;
+
+    std::queue<size_t> free_precomp_slots_;
+    std::mutex free_slots_access_;
+    std::condition_variable free_precom_slots_cond_;
+
+   
+};
+
 
 template <>
 void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
-                                      float* query,
+                                      const float* query,
                                       size_t query_num,
                                       size_t dim,
                                       uint32_t batch_size,
@@ -82,52 +243,8 @@ void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32
 {
 
     faiss::IndexFlatCodes* storage = flash_index->get_faiss_storage();
-    if (!storage){
-        throw diskann::ANNException("Batched search only supported on faiss indices", -1);
-    }
-    std::function<void(size_t, size_t)> precompute_func;
-    //precomputed lookup table
-    std::vector<float> lut;
-    uint32_t NCb;
-    if (faiss::IndexAdditiveQuantizer* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(storage)){
-        if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
-            throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
-        NCb = iaq->aq->total_codebook_size;
-        //Nxdim * dim x NCb
-        //LUT: N x NCb
-        lut.resize(batch_size * NCb);
-        precompute_func = [iaq, query, dim, &lut](size_t i0, size_t i1){
-            iaq->aq->compute_LUT(i1 - i0, query + (i0 * dim), lut.data());
-        };
-    }else{
-        throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
-    }
-
-
-    flash_index->unpack_faiss_codes();
-
-    for (size_t i0 = 0; i0 < query_num; i0 += batch_size){
-        size_t i1 = std::min(i0 + batch_size, query_num);
-
-        diskann::Timer cpu_timer;
-        //Precompute distances for a batch
-        precompute_func(i0, i1);
-        //add once to the first query
-        if (stats)
-            (stats + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
-
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t i = i0; i < i1; i++) {
-            flash_index->faiss_cached_beam_search(query + (i * dim),
-                                                  recall_at, L,
-                                                  query_result_ids_64.data() + (i * recall_at),
-                                                  query_result_dists.data() + (i * recall_at),
-                                                  optimized_beamwidth,
-                                                  stats + i,
-                                                  lut.data() + (i-i0) * NCb);
-        }
-    }
-
+    BatchedSearch bs(storage, batch_size, query, query_num, dim, stats);
+    bs.search(flash_index, L, recall_at, optimized_beamwidth, query_result_dists, query_result_ids_64, use_reorder_data);
 }
 
 
