@@ -289,7 +289,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                       const uint32_t num_nodes_to_cache, const uint32_t search_io_limit,
                       const std::vector<uint32_t> &Lvec, const float fail_if_recall_below,
                       const std::vector<std::string> &query_filters, const bool use_reorder_data = false,
-                      const uint32_t batch_size = 1, bool precompute_on_gpu = false,
+                      const uint32_t batch_size = 1, bool precompute_on_gpu = false, bool unpack_faiss_codes = false,
                       const bool print_io_time = false)
 {
     diskann::cout << "Search parameters: #threads: " << num_threads << ", ";
@@ -485,8 +485,10 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
             BatchedSearch<T, CT, LabelT> bs(storage, batch_size, precompute_on_gpu, query, query_num, query_aligned_dim, stats);
 
-            //prepare faiss codes to speed up distance computation
-            _pFlashIndex->unpack_faiss_codes();
+            if (unpack_faiss_codes){
+                //prepare faiss codes to speed up distance computation
+                _pFlashIndex->unpack_faiss_codes();
+            }
 
             //Do not add preparation time to the total time
             s = std::chrono::high_resolution_clock::now();
@@ -613,7 +615,7 @@ int main(int argc, char **argv)
         label_type, query_filters_file;
     uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit, batch_size;
     std::vector<uint32_t> Lvec;
-    bool use_reorder_data = false, print_io_time = false, precompute_on_gpu = false;
+    bool use_reorder_data = false, print_io_time = false, precompute_on_gpu = false, unpack_faiss_codes=false;
     float fail_if_recall_below = 0.0f;
 
     po::options_description desc{
@@ -654,6 +656,8 @@ int main(int argc, char **argv)
                                        "Process queries in batches. It has effect only when using with faiss indices.");
         optional_configs.add_options()("precompute_on_gpu", po::bool_switch()->default_value(false),
                                        "Precompute distance for batched queries on gpu (for batch_size > 1).");
+        optional_configs.add_options()("unpack_faiss_codes", po::bool_switch()->default_value(false),
+                                       "Unpack compressed vectors to uint16_t codes to speed up search.");
 
         optional_configs.add_options()(
             "search_io_limit",
@@ -697,6 +701,8 @@ int main(int argc, char **argv)
             print_io_time = true;
         if (vm["precompute_on_gpu"].as<bool>())
             precompute_on_gpu = true;
+        if (vm["unpack_faiss_codes"].as<bool>())
+            unpack_faiss_codes = true;
 
     }
     catch (const std::exception &ex)
@@ -764,17 +770,17 @@ int main(int argc, char **argv)
                 return search_disk_index<float, float, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, unpack_faiss_codes, print_io_time);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, unpack_faiss_codes, print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, unpack_faiss_codes, print_io_time);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -790,6 +796,7 @@ int main(int argc, char **argv)
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
                                                            use_reorder_data, batch_size, precompute_on_gpu,
+                                                           unpack_faiss_codes,
                                                            print_io_time);
                 else if (comp_data_type == std::string("uint8"))
                     return search_disk_index<float, uint8_t>(metric, index_path_prefix,
@@ -798,6 +805,7 @@ int main(int argc, char **argv)
                                                              search_io_limit, Lvec,
                                                              fail_if_recall_below, query_filters,
                                                              use_reorder_data, batch_size, precompute_on_gpu,
+                                                             unpack_faiss_codes,
                                                              print_io_time);
                 else {
                     std::cerr << "Unsupported comp data type. Use float or uint8" << std::endl;
@@ -809,12 +817,14 @@ int main(int argc, char **argv)
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
-                                                 batch_size, precompute_on_gpu, print_io_time);
+                                                 batch_size, precompute_on_gpu, unpack_faiss_codes,
+                                                 print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
-                                                  batch_size, precompute_on_gpu, print_io_time);
+                                                  batch_size, precompute_on_gpu, unpack_faiss_codes,
+                                                  print_io_time);
             else {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
                 return -1;

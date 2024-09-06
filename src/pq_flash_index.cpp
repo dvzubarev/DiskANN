@@ -1656,19 +1656,26 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
         float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
 
         if (_faiss_codes.empty() || _faiss_norms.empty()){
-            throw ANNException("Call unpack_faiss_codes before searching!", -1);
-        }
+            //codes are not unpacked
+            dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+                faiss::AdditiveQuantizer* aq = iaq->aq;
+                for (int i = 0; i < n_ids; ++i){
+                    const uint8_t* code = iaq->codes.data() + ids[i] * iaq->code_size;
+                    float partial_dist = dist_from_LUT_unpack_codes(aq, code, LUT);
+                    *(dists_out + i) =  norm_q + partial_dist;
+                }
+            };
+        } else
+            dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+                faiss::AdditiveQuantizer* aq = iaq->aq;
+                for (int i = 0; i < n_ids; ++i){
+                    const uint16_t* code = _faiss_codes.data() + ids[i] * aq->M;
+                    uint8_t norm = _faiss_norms[ids[i]];
 
-        dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
-            faiss::AdditiveQuantizer* aq = iaq->aq;
-            for (int i = 0; i < n_ids; ++i){
-                const uint16_t* code = _faiss_codes.data() + ids[i] * aq->M;
-                uint8_t norm = _faiss_norms[ids[i]];
-
-                float partial_dist = dist_from_LUT(aq, code, norm, LUT);
-                *(dists_out + i) =  norm_q + partial_dist;
-            }
-        };
+                    float partial_dist = dist_from_LUT(aq, code, norm, LUT);
+                    *(dists_out + i) =  norm_q + partial_dist;
+                }
+            };
     }else{
         throw ANNException("Unsupported faiss storage type when LUT was provided", -1);
     }
