@@ -5,6 +5,8 @@
 #include <boost/program_options.hpp>
 
 #include <faiss/IndexAdditiveQuantizer.h>
+#include <faiss/gpu/GpuDistance.h>
+#include <faiss/gpu/StandardGpuResources.h>
 
 #include "ann_exception.h"
 #include "index.h"
@@ -54,27 +56,27 @@ void print_stats(std::string category, std::vector<float> percentiles, std::vect
     }
     diskann::cout << std::endl;
 }
-template <typename T,  typename CT = T, typename LabelT = uint32_t>
-void batched_search_disk_index(diskann::PQFlashIndex<T, CT, LabelT>* flash_index,
-                              const T * query,
-                              size_t query_num,
-                              size_t query_aligned_dim,
-                              uint32_t batch_size,
-                              uint32_t L,
-                              const uint32_t recall_at,
-                              uint32_t optimized_beamwidth,
-                              std::vector<float>& query_result_dists,
-                              std::vector<uint64_t>& query_result_ids_64,
-                              diskann::QueryStats* stats,
-                              const bool use_reorder_data = false){
-    throw diskann::ANNException("Not implemented!", -1);
-}
 
-class BatchedSearch{
+template <typename T,  typename CT = T, typename LabelT = uint32_t>
+class BatchedSearch
+{
+public:
+
+    template <class... KW>
+    BatchedSearch(KW&&...){
+        throw diskann::ANNException("For batched queries only float type is supported", -1);
+    }
+    template <class... KW>
+    void search(KW&&...){}
+};
+
+template <>
+class BatchedSearch<float, float, uint32_t>{
 
 public:
     BatchedSearch(faiss::IndexFlatCodes* storage,
                   uint32_t batch_size,
+                  bool precompute_on_gpu,
                   const float* query,
                   size_t query_num,
                   size_t dim,
@@ -103,14 +105,65 @@ public:
             //LUT: N x NCb
             for (auto& lut : lut_slots_)
                 lut.resize(batch_size_ * NCb_);
-            precompute_func_ = [this, iaq](size_t i0, size_t i1, float* lut){
-                iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
-            };
+
+            if (!precompute_on_gpu)
+                precompute_func_ = [this, iaq](size_t i0, size_t i1, float* lut){
+                    iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
+                };
+            else{
+                int device = init_gpu(iaq->aq->codebooks);
+                precompute_func_ = [this, device](size_t i0, size_t i1, float* lut){
+                    faiss::gpu::GpuDistanceParams args;
+                    // We need to calculate only IP
+                    args.metric = faiss::MetricType::METRIC_INNER_PRODUCT;
+
+                    // calculate all pairwise distances
+                    args.k = -1;
+                    args.dims = query_dim_;
+                    args.vectors = cbs_on_dev_ptr_;
+                    args.numVectors = NCb_;
+                    args.queries = query_ + i0 * query_dim_;
+                    args.numQueries = i1 - i0;
+                    args.outDistances = lut;
+                    args.device = device;
+                    faiss::gpu::bfKnn(&gpu_res_, args);
+                };
+
+            }
+
         }else{
             throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
         }
 
 
+    }
+    ~BatchedSearch(){
+        cudaFree(cbs_on_dev_ptr_);
+    }
+
+    int init_gpu(const std::vector<float>& codebooks){
+        int numDev = -1;
+        cudaError_t err = cudaGetDeviceCount(&numDev);
+        if (err != cudaSuccess)
+            throw diskann::ANNException("precompute_on_gpu flag is set, but GPU returns err code " + std::to_string(err), -1);
+
+        //put codebooks on gpu
+        size_t szb = 4 * NCb_ * query_dim_;
+        err = cudaMalloc(&cbs_on_dev_ptr_, szb);
+        if (err != cudaSuccess)
+            throw diskann::ANNException("Failed to cuda malloc: code " + std::to_string(err), -1);
+        err = cudaMemcpy(cbs_on_dev_ptr_, codebooks.data(), szb, cudaMemcpyHostToDevice);
+        if (err != cudaSuccess)
+            throw diskann::ANNException("Failed to copy to device mem: code " + std::to_string(err), -1);
+
+        //Init faiss resources
+        gpu_res_.setTempMemory(2u * 1024 * 1024 * 1024);
+        gpu_res_.setPinnedMemory(1u * 1024 * 1024 * 1024);
+
+        int device = faiss::gpu::getCurrentDevice();
+        //init devices for faiss
+        gpu_res_.getResources()->initializeForDevice(device);
+        return device;
     }
 
     void compute_lut_thread_func(){
@@ -146,6 +199,7 @@ public:
         search_queue_cond_.notify_one();
     }
 
+
     void search(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
                 uint32_t L,
                 const uint32_t recall_at,
@@ -154,9 +208,6 @@ public:
                 std::vector<uint64_t>& query_result_ids_64,
                 const bool use_reorder_data)
     {
-
-        //prepare faiss codes to speed up distance computation
-        flash_index->unpack_faiss_codes();
 
         //start precompute thread
         std::thread precomp_thread(&BatchedSearch::compute_lut_thread_func, this);
@@ -207,9 +258,13 @@ public:
     size_t query_dim_;
     diskann::QueryStats* stats_;
 
+    faiss::gpu::StandardGpuResources gpu_res_;
+
     std::function<void(size_t, size_t, float*)> precompute_func_;
     //number of codebooks
     uint32_t NCb_;
+    //For precomputing on GPU
+    void* cbs_on_dev_ptr_;
 
     int max_lut_slots_;
     std::vector<std::vector<float>> lut_slots_;
@@ -227,27 +282,6 @@ public:
 };
 
 
-template <>
-void batched_search_disk_index<float>(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
-                                      const float* query,
-                                      size_t query_num,
-                                      size_t dim,
-                                      uint32_t batch_size,
-                                      uint32_t L,
-                                      const uint32_t recall_at,
-                                      uint32_t optimized_beamwidth,
-                                      std::vector<float>& query_result_dists,
-                                      std::vector<uint64_t>& query_result_ids_64,
-                                      diskann::QueryStats* stats,
-                                      const bool use_reorder_data)
-{
-
-    faiss::IndexFlatCodes* storage = flash_index->get_faiss_storage();
-    BatchedSearch bs(storage, batch_size, query, query_num, dim, stats);
-    bs.search(flash_index, L, recall_at, optimized_beamwidth, query_result_dists, query_result_ids_64, use_reorder_data);
-}
-
-
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
                       const std::string &result_output_prefix, const std::string &query_file_prefix, std::string &gt_file,
@@ -255,7 +289,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                       const uint32_t num_nodes_to_cache, const uint32_t search_io_limit,
                       const std::vector<uint32_t> &Lvec, const float fail_if_recall_below,
                       const std::vector<std::string> &query_filters, const bool use_reorder_data = false,
-                      const uint32_t batch_size = 1,
+                      const uint32_t batch_size = 1, bool precompute_on_gpu = false,
                       const bool print_io_time = false)
 {
     diskann::cout << "Search parameters: #threads: " << num_threads << ", ";
@@ -448,18 +482,16 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         auto s = std::chrono::high_resolution_clock::now();
 
         if (batch_size > 1){
-            batched_search_disk_index(_pFlashIndex.get(),
-                                      query,
-                                      query_num,
-                                      query_aligned_dim,
-                                      batch_size,
-                                      L,
-                                      recall_at,
-                                      optimized_beamwidth,
-                                      query_result_dists[test_id],
-                                      query_result_ids_64,
-                                      stats,
-                                      use_reorder_data);
+            faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
+            BatchedSearch<T, CT, LabelT> bs(storage, batch_size, precompute_on_gpu, query, query_num, query_aligned_dim, stats);
+
+            //prepare faiss codes to speed up distance computation
+            _pFlashIndex->unpack_faiss_codes();
+
+            //Do not add preparation time to the total time
+            s = std::chrono::high_resolution_clock::now();
+
+            bs.search(_pFlashIndex.get(), L, recall_at, optimized_beamwidth, query_result_dists[test_id], query_result_ids_64, use_reorder_data);
         }else{
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -581,7 +613,7 @@ int main(int argc, char **argv)
         label_type, query_filters_file;
     uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit, batch_size;
     std::vector<uint32_t> Lvec;
-    bool use_reorder_data = false, print_io_time = false;
+    bool use_reorder_data = false, print_io_time = false, precompute_on_gpu = false;
     float fail_if_recall_below = 0.0f;
 
     po::options_description desc{
@@ -619,7 +651,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("num_nodes_to_cache", po::value<uint32_t>(&num_nodes_to_cache)->default_value(0),
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&batch_size)->default_value(1),
-                                       "Process queries in batches, have effect only when using with faiss indices.");
+                                       "Process queries in batches. It has effect only when using with faiss indices.");
+        optional_configs.add_options()("precompute_on_gpu", po::bool_switch()->default_value(false),
+                                       "Precompute distance for batched queries on gpu (for batch_size > 1).");
+
         optional_configs.add_options()(
             "search_io_limit",
             po::value<uint32_t>(&search_io_limit)->default_value(std::numeric_limits<uint32_t>::max()),
@@ -660,6 +695,8 @@ int main(int argc, char **argv)
             use_reorder_data = true;
         if (vm["print_io_time"].as<bool>())
             print_io_time = true;
+        if (vm["precompute_on_gpu"].as<bool>())
+            precompute_on_gpu = true;
 
     }
     catch (const std::exception &ex)
@@ -727,17 +764,17 @@ int main(int argc, char **argv)
                 return search_disk_index<float, float, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, batch_size, print_io_time);
+                    use_reorder_data, batch_size, precompute_on_gpu, print_io_time);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -752,14 +789,16 @@ int main(int argc, char **argv)
                                                            num_threads, K, W, num_nodes_to_cache,
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
-                                                           use_reorder_data, batch_size, print_io_time);
+                                                           use_reorder_data, batch_size, precompute_on_gpu,
+                                                           print_io_time);
                 else if (comp_data_type == std::string("uint8"))
                     return search_disk_index<float, uint8_t>(metric, index_path_prefix,
                                                              result_path_prefix, query_file, gt_file,
                                                              num_threads, K, W, num_nodes_to_cache,
                                                              search_io_limit, Lvec,
                                                              fail_if_recall_below, query_filters,
-                                                             use_reorder_data, batch_size, print_io_time);
+                                                             use_reorder_data, batch_size, precompute_on_gpu,
+                                                             print_io_time);
                 else {
                     std::cerr << "Unsupported comp data type. Use float or uint8" << std::endl;
                     return -1;
@@ -770,12 +809,12 @@ int main(int argc, char **argv)
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
-                                                 batch_size, print_io_time);
+                                                 batch_size, precompute_on_gpu, print_io_time);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
-                                                  batch_size, print_io_time);
+                                                  batch_size, precompute_on_gpu, print_io_time);
             else {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
                 return -1;
