@@ -24,6 +24,8 @@ struct QueryStats
     float io_us = 0;    // total time spent in IO
     float cpu_us = 0;   // total time spent in CPU
     float batch_precompute_us = 0;   // total time spent in CPU while precomputing batch
+    float precompute_wait_us = 0; //Time that spent on waiting free slots for precomputing LUT
+    float search_wait_us = 0; //Time that spent waiting on new query range with precomputed LUT
 
     unsigned n_4k = 0;         // # of 4kB reads
     unsigned n_8k = 0;         // # of 8kB reads

@@ -8,6 +8,8 @@
 #include <faiss/gpu/GpuDistance.h>
 #include <faiss/gpu/StandardGpuResources.h>
 
+#include <mkl.h>
+
 #include "ann_exception.h"
 #include "index.h"
 #include "disk_utils.h"
@@ -87,7 +89,9 @@ public:
                       query_dim_(dim),
                       stats_(stats),
                       max_lut_slots_(10),
-                      lut_slots_(max_lut_slots_)
+                      lut_slots_(max_lut_slots_),
+                      cbs_on_dev_ptr_(nullptr)
+
     {
         for (auto i=0; i < max_lut_slots_; ++i)
             free_precomp_slots_.push(i);
@@ -138,7 +142,8 @@ public:
 
     }
     ~BatchedSearch(){
-        cudaFree(cbs_on_dev_ptr_);
+        if (cbs_on_dev_ptr_)
+            cudaFree(cbs_on_dev_ptr_);
     }
 
     int init_gpu(const std::vector<float>& codebooks){
@@ -174,10 +179,17 @@ public:
             //acquire precompute slot where to save precompute table
             int precomp_slot;
             {
+                diskann::Timer wait_timer;
+
                 std::unique_lock lk(free_slots_access_);
                 free_precom_slots_cond_.wait(lk, [this]{return !free_precomp_slots_.empty();});
                 precomp_slot = free_precomp_slots_.front();
                 free_precomp_slots_.pop();
+                if (stats_) {
+                    (stats_ + i0)->precompute_wait_us += (float)wait_timer.elapsed();
+                    (stats_ + i0)->total_us += (float)wait_timer.elapsed();
+                }
+
             }
             auto& precomp_buf = lut_slots_[precomp_slot];
 
@@ -187,7 +199,10 @@ public:
             precompute_func_(i0, i1, precomp_buf.data());
             //add once to the first query
             if (stats_)
+            {
                 (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
+                (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
+            }
 
 
             std::lock_guard lg(search_queue_access_);
@@ -216,18 +231,23 @@ public:
         size_t i0, i1, lut_slot;
         while (true) {
             {
-                std::unique_lock lk(search_queue_access_);
+                diskann::Timer wait_timer;
 
+                std::unique_lock lk(search_queue_access_);
                 search_queue_cond_.wait(lk, [this]{return !search_queue_.empty();});
                 std::tie(i0, i1, lut_slot) = search_queue_.front();
                 search_queue_.pop();
+
+                if (stats_) {
+                    (stats_ + i0)->search_wait_us += (float)wait_timer.elapsed();
+                    (stats_ + i0)->total_us += (float)wait_timer.elapsed();
+                }
+
             }
             if (i0 == 0 && i1 == 0)
                 break;
 
             auto& lut = lut_slots_[lut_slot];
-
-            diskann::Timer cpu_timer;
 
 #pragma omp parallel for schedule(dynamic, 1)
             for (int64_t i = i0; i < i1; i++) {
@@ -237,7 +257,7 @@ public:
                                                       query_result_dists.data() + (i * recall_at),
                                                       optimized_beamwidth,
                                                       stats_ + i,
-                                                      lut.data() + (i-i0) * NCb_);;
+                                                      lut.data() + (i-i0) * NCb_);
 
 
             }
@@ -436,7 +456,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(20) << "Precompute (μs)" << std::setw(16)
     << "CPU (μs)";
     if (print_io_time){
-        diskann::cout << std::setw(16) << "IO (μs)";
+        diskann::cout << std::setw(16) << "IO (μs)"<< std::setw(20) << "Precomp wait (μs)"
+        << std::setw(20) << "Search wait (μs)";
     }
     if (calc_recall_flag){
         diskann::cout << std::setw(16) << recall_string;
@@ -479,6 +500,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         auto stats = new diskann::QueryStats[query_num];
 
         std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+        //delete caches from previous runs
+        mkl_free_buffers();
         auto s = std::chrono::high_resolution_clock::now();
 
         if (batch_size > 1){
@@ -554,10 +577,16 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.cpu_us; });
 
+        auto mean_precompute_wait_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                      [](const diskann::QueryStats &stats) { return stats.precompute_wait_us; });
+
+
+
+        auto mean_search_wait_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                  [](const diskann::QueryStats &stats) { return stats.search_wait_us; });
+
         auto mean_precompute_cpuus = diskann::get_mean_stats<float>(stats, query_num,
                                                                     [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
-        mean_latency += mean_precompute_cpuus;
-
         auto mean_ious = diskann::get_mean_stats<float>(stats, query_num,
                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });
 
@@ -577,7 +606,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         << std::setw(16) << mean_latency << std::setw(16) << mean_ios
         << std::setw(20) << mean_precompute_cpuus << std::setw(16) << mean_cpuus;
         if (print_io_time){
-            diskann::cout << std::setw(16) << mean_ious;
+            diskann::cout << std::setw(16) << mean_ious <<std::setw(20) << mean_precompute_wait_us
+            << std::setw(20) << mean_search_wait_us;
         }
         if (calc_recall_flag){
             diskann::cout << std::setw(16) << recall;
