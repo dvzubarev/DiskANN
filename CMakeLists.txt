@@ -154,6 +154,10 @@ else()
         endif()
     endforeach()
 
+    if(DEFINED ENV{OMP_PATH})
+        set(OMP_PATH $ENV{OMP_PATH})
+    endif()
+
     if(NOT OMP_PATH)
         message(FATAL_ERROR "Could not find Intel OMP in standard locations; use -DOMP_PATH to specify the install location for your environment")
     endif()
@@ -172,6 +176,13 @@ else()
             set(MKL_INCLUDE_PATH ${POSSIBLE_MKL_INCLUDE_PATH})
         endif()
     endforeach()
+
+    if(DEFINED ENV{MKL_PREFIX})
+        set(MKL_PATH "$ENV{MKL_PREFIX}/lib")
+        set(MKL_INCLUDE_PATH "$ENV{MKL_PREFIX}/lib")
+    endif()
+
+
     if(NOT MKL_PATH)
         message(FATAL_ERROR "Could not find Intel MKL in standard locations; use -DMKL_PATH to specify the install location for your environment")
     elseif(NOT MKL_INCLUDE_PATH)

@@ -28,6 +28,7 @@
 
       packages.x86_64-linux = {
         inherit (pkgs)
+          faiss-git
           diskann;
         default = pkgs.diskann;
       };
@@ -45,6 +46,9 @@
           ];
 
           shellHook = ''
+          export OMP_PATH=${pkgs.mkl}/lib
+          export MKL_PREFIX=${pkgs.mkl}
+          export PATH=$(pwd)/build/apps:$(pwd)/build/apps/utils:$PATH
           export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/nvidia/current/:$LD_LIBRARY_PATH
           '';
         };
