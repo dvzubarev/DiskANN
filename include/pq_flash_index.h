@@ -16,12 +16,25 @@
 #include "tsl/robin_map.h"
 #include "tsl/robin_set.h"
 #include "abstract_data_store.h"
+#include "in_mem_graph_store.h"
+
 #include "faiss/IndexFlatCodes.h"
+
+#include <span>
 
 #define FULL_PRECISION_REORDER_MULTIPLIER 3
 
 namespace diskann
 {
+
+struct search_extra_args{
+
+    std::span<float> LUT;
+
+    std::span<int64_t> starter_idxs;
+    std::span<float> starter_dists;
+
+};
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex
 {
@@ -81,7 +94,7 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                               uint64_t *res_ids, float *res_dists, const uint64_t beam_width,
                                               const bool use_filter, const LabelT &filter_label,
                                               const uint32_t io_limit, const bool use_reorder_data = false,
-                                              QueryStats *stats = nullptr);
+                                              QueryStats *stats = nullptr, const search_extra_args& extra_args = search_extra_args());
 
     DISKANN_DLLEXPORT void cached_beam_search(const T *query1, const CT *compressed_query1, const uint64_t k_search, const uint64_t l_search,
                                               uint64_t *indices, float *distances, const uint64_t beam_width, QueryStats *stats);
@@ -93,7 +106,7 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                     float *distances,
                                                     const uint64_t beam_width,
                                                     QueryStats *stats,
-                                                    const float* LUT= nullptr);
+                                                    const search_extra_args& extra_args);
 
     DISKANN_DLLEXPORT void cached_beam_search_impl(const T *query1,
                                                    SSDThreadData<T, CT>* req_data,
@@ -108,7 +121,17 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                    const bool use_filter, const LabelT &filter_label,
                                                    const uint32_t io_limit,
                                                    const bool use_reorder_data,
-                                                   QueryStats *stats);
+                                                   QueryStats *stats,
+                                                   const search_extra_args& extra_args);
+    DISKANN_DLLEXPORT void init_search_starters(const float* query_float,
+                                                const std::function<void(const uint32_t*,
+                                                                         const uint64_t,
+                                                                         float *)>& compute_dists,
+                                                NeighborPriorityQueue &retset,
+                                                tsl::robin_set<uint64_t> &visited,
+                                                float *dist_scratch,
+                                                const bool use_filter, const LabelT &filter_label,
+                                                const search_extra_args& extra_args);
 
     DISKANN_DLLEXPORT LabelT get_converted_label(const std::string &filter_label);
 
@@ -125,6 +148,8 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     faiss::IndexFlatCodes* get_faiss_storage(){
         return _faiss_storage.get();
     }
+    std::unique_ptr<float[]> get_starter_vecs(size_t& num, size_t& dim);
+
     void unpack_faiss_codes();
 
     //
@@ -207,6 +232,11 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
 
     std::string _disk_index_file;
     std::vector<std::pair<uint32_t, uint32_t>> _node_visit_counter;
+
+    //starters support
+    uint64_t _starters_num = 0;
+    std::optional<InMemGraphStore> _pstarters_graph;
+
 
     // PQ data
     // _n_chunks = # of chunks ndims is split into

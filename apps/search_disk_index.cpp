@@ -59,6 +59,30 @@ void print_stats(std::string category, std::vector<float> percentiles, std::vect
     diskann::cout << std::endl;
 }
 
+// * Helpers
+
+struct starters_t{
+    std::unique_ptr<float[]> vecs;
+    size_t vecs_num;
+    size_t dim;
+
+    //select k starters
+    size_t k = 3;
+};
+
+void alloc_on_gpu(void** on_dev_ptr, float* data, size_t sz){
+   cudaError_t err = cudaMalloc(on_dev_ptr, sz);
+   if (err != cudaSuccess)
+       throw diskann::ANNException("Failed to cuda malloc: code " + std::to_string(err), -1);
+   err = cudaMemcpy(*on_dev_ptr, data, sz, cudaMemcpyHostToDevice);
+   if (err != cudaSuccess)
+       throw diskann::ANNException("Failed to copy to device mem: code " + std::to_string(err), -1);
+
+}
+
+
+// * Batched search
+
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 class BatchedSearch
 {
@@ -74,9 +98,11 @@ public:
 
 template <>
 class BatchedSearch<float, float, uint32_t>{
+    using starter_idxs_t = std::vector<int64_t>;
 
 public:
     BatchedSearch(faiss::IndexFlatCodes* storage,
+                  starters_t&& starters,
                   uint32_t batch_size,
                   bool precompute_on_gpu,
                   const float* query,
@@ -90,6 +116,8 @@ public:
                       stats_(stats),
                       max_lut_slots_(10),
                       lut_slots_(max_lut_slots_),
+                      starter_idxs_slots_(max_lut_slots_),
+                      starter_dists_slots_(max_lut_slots_),
                       cbs_on_dev_ptr_(nullptr)
 
     {
@@ -104,6 +132,7 @@ public:
         if (faiss::IndexAdditiveQuantizer* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(storage)){
             if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
                 throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
+            precompute_lut_ = true;
             NCb_ = iaq->aq->total_codebook_size;
             //Nxdim * dim x NCb
             //LUT: N x NCb
@@ -115,8 +144,12 @@ public:
                     iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
                 };
             else{
-                int device = init_gpu(iaq->aq->codebooks);
-                precompute_func_ = [this, device](size_t i0, size_t i1, float* lut){
+                device_ = init_gpu();
+                //put codebooks on gpu
+                size_t szb = 4 * NCb_ * query_dim_;
+                alloc_on_gpu(&cbs_on_dev_ptr_, iaq->aq->codebooks.data(), szb);
+
+                precompute_func_ = [this](size_t i0, size_t i1, float* lut){
                     faiss::gpu::GpuDistanceParams args;
                     // We need to calculate only IP
                     args.metric = faiss::MetricType::METRIC_INNER_PRODUCT;
@@ -129,37 +162,55 @@ public:
                     args.queries = query_ + i0 * query_dim_;
                     args.numQueries = i1 - i0;
                     args.outDistances = lut;
-                    args.device = device;
+                    args.device = device_;
                     faiss::gpu::bfKnn(&gpu_res_, args);
                 };
 
             }
 
-        }else{
-            throw diskann::ANNException("Unsupported faiss storage for batched search", -1);
+        }
+
+        //Init starters
+
+        if ( starters.vecs_num > 0 ){
+            for (auto& st : starter_idxs_slots_)
+                st.resize(batch_size_ * starters.k);
+            for (auto& st : starter_dists_slots_)
+                st.resize(batch_size_ * starters.k);
+
+            if (starters.dim != query_dim_){
+                throw diskann::ANNException("Starters dim and query dim does not match", -1);
+            }
+            if( device_ == -1 ){
+                device_ = init_gpu();
+            }
+            compute_starters_ = true;
+            starters_num_ = starters.vecs_num;
+            starters_topk_ = starters.k;
+            size_t szb = 4 * starters.vecs_num * starters.dim;
+            alloc_on_gpu(&starters_on_dev_ptr_, starters.vecs.get(), szb);
+
         }
 
 
+
     }
-    ~BatchedSearch(){
+    ~BatchedSearch()
+    {
+
         if (cbs_on_dev_ptr_)
             cudaFree(cbs_on_dev_ptr_);
+        if (starters_on_dev_ptr_){
+            cudaFree(starters_on_dev_ptr_);
+        }
     }
 
-    int init_gpu(const std::vector<float>& codebooks){
+
+    int init_gpu(){
         int numDev = -1;
         cudaError_t err = cudaGetDeviceCount(&numDev);
         if (err != cudaSuccess)
             throw diskann::ANNException("precompute_on_gpu flag is set, but GPU returns err code " + std::to_string(err), -1);
-
-        //put codebooks on gpu
-        size_t szb = 4 * NCb_ * query_dim_;
-        err = cudaMalloc(&cbs_on_dev_ptr_, szb);
-        if (err != cudaSuccess)
-            throw diskann::ANNException("Failed to cuda malloc: code " + std::to_string(err), -1);
-        err = cudaMemcpy(cbs_on_dev_ptr_, codebooks.data(), szb, cudaMemcpyHostToDevice);
-        if (err != cudaSuccess)
-            throw diskann::ANNException("Failed to copy to device mem: code " + std::to_string(err), -1);
 
         //Init faiss resources
         gpu_res_.setTempMemory(2u * 1024 * 1024 * 1024);
@@ -171,39 +222,82 @@ public:
         return device;
     }
 
-    void compute_lut_thread_func(){
+    void compute_lut_for_range(size_t i0, size_t i1, int precomp_slot){
+        auto& precomp_buf = lut_slots_[precomp_slot];
+
+        diskann::Timer cpu_timer;
+
+        //Precompute distances for a batch
+        precompute_func_(i0, i1, precomp_buf.data());
+        //add once to the first query
+        if (stats_){
+            (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
+            (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
+        }
+
+
+
+    }
+
+    void compute_starters_for_range(size_t i0, size_t i1, int precomp_slot){
+
+        faiss::gpu::GpuDistanceParams args;
+        args.metric = faiss::MetricType::METRIC_L2;
+
+        args.k = starters_topk_;
+        args.dims = query_dim_;
+        args.vectors = starters_on_dev_ptr_;
+        args.numVectors = starters_num_;
+        args.queries = query_ + i0 * query_dim_;
+        args.numQueries = i1 - i0;
+        args.outDistances = starter_dists_slots_[precomp_slot].data();
+        args.outIndices = starter_idxs_slots_[precomp_slot].data();
+
+        args.device = device_;
+
+        diskann::Timer cpu_timer;
+        faiss::gpu::bfKnn(&gpu_res_, args);
+
+        if (stats_){
+            (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
+            (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
+        }
+    }
+
+    int acquire_slot(diskann::QueryStats* stats){
+        //acquire precompute slot where to save precompute table
+        diskann::Timer wait_timer;
+
+        std::unique_lock lk(free_slots_access_);
+        free_precom_slots_cond_.wait(lk, [this]{return !free_precomp_slots_.empty();});
+        int precomp_slot = free_precomp_slots_.front();
+        free_precomp_slots_.pop();
+        if (stats) {
+            stats_->precompute_wait_us += (float)wait_timer.elapsed();
+            stats_->total_us += (float)wait_timer.elapsed();
+        }
+        return precomp_slot;
+    }
+
+    void precomp_thread_func(){
         for (size_t i0 = 0; i0 < query_num_; i0 += batch_size_){
             size_t i1 = std::min(i0 + batch_size_, query_num_);
 
+            int precomp_slot = -1;
 
-            //acquire precompute slot where to save precompute table
-            int precomp_slot;
-            {
-                diskann::Timer wait_timer;
 
-                std::unique_lock lk(free_slots_access_);
-                free_precom_slots_cond_.wait(lk, [this]{return !free_precomp_slots_.empty();});
-                precomp_slot = free_precomp_slots_.front();
-                free_precomp_slots_.pop();
-                if (stats_) {
-                    (stats_ + i0)->precompute_wait_us += (float)wait_timer.elapsed();
-                    (stats_ + i0)->total_us += (float)wait_timer.elapsed();
+            if (precompute_lut_){
+                precomp_slot = acquire_slot(stats_ ? (stats_ + i0) : nullptr);
+                compute_lut_for_range(i0, i1, precomp_slot);
+            }
+
+            starter_idxs_t starter_idxs;
+            if (compute_starters_) {
+                if (precomp_slot == -1){
+                    precomp_slot = acquire_slot(stats_ ? (stats_ + i0) : nullptr);
                 }
-
+                compute_starters_for_range(i0, i1, precomp_slot);
             }
-            auto& precomp_buf = lut_slots_[precomp_slot];
-
-            diskann::Timer cpu_timer;
-
-            //Precompute distances for a batch
-            precompute_func_(i0, i1, precomp_buf.data());
-            //add once to the first query
-            if (stats_)
-            {
-                (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
-                (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
-            }
-
 
             std::lock_guard lg(search_queue_access_);
             search_queue_.push({i0, i1, precomp_slot});
@@ -212,6 +306,7 @@ public:
         std::lock_guard lg(search_queue_access_);
         search_queue_.push({0, 0, 0});
         search_queue_cond_.notify_one();
+
     }
 
 
@@ -225,17 +320,17 @@ public:
     {
 
         //start precompute thread
-        std::thread precomp_thread(&BatchedSearch::compute_lut_thread_func, this);
+        std::thread precomp_thread(&BatchedSearch::precomp_thread_func, this);
 
 
-        size_t i0, i1, lut_slot;
+        size_t i0, i1, precomp_slot;
         while (true) {
             {
                 diskann::Timer wait_timer;
 
                 std::unique_lock lk(search_queue_access_);
                 search_queue_cond_.wait(lk, [this]{return !search_queue_.empty();});
-                std::tie(i0, i1, lut_slot) = search_queue_.front();
+                std::tie(i0, i1, precomp_slot) = search_queue_.front();
                 search_queue_.pop();
 
                 if (stats_) {
@@ -247,23 +342,31 @@ public:
             if (i0 == 0 && i1 == 0)
                 break;
 
-            auto& lut = lut_slots_[lut_slot];
 
 #pragma omp parallel for schedule(dynamic, 1)
             for (int64_t i = i0; i < i1; i++) {
+                diskann::search_extra_args args;
+                if(precompute_lut_)
+                    args.LUT = std::span(lut_slots_[precomp_slot].data() + (i-i0) * NCb_, NCb_);
+                if(compute_starters_){
+                    args.starter_idxs = std::span(starter_idxs_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
+                    args.starter_dists = std::span(starter_dists_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
+                }
+
+
                 flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
                                                       recall_at, L,
                                                       query_result_ids_64.data() + (i * recall_at),
                                                       query_result_dists.data() + (i * recall_at),
                                                       optimized_beamwidth,
                                                       stats_ + i,
-                                                      lut.data() + (i-i0) * NCb_);
+                                                      args);
 
 
             }
 
             std::lock_guard lg(free_slots_access_);
-            free_precomp_slots_.push(lut_slot);
+            free_precomp_slots_.push(precomp_slot);
             free_precom_slots_cond_.notify_one();
         }
 
@@ -280,17 +383,33 @@ public:
 
     faiss::gpu::StandardGpuResources gpu_res_;
 
+    bool precompute_lut_ = false;
     std::function<void(size_t, size_t, float*)> precompute_func_;
     //number of codebooks
     uint32_t NCb_;
     //For precomputing on GPU
-    void* cbs_on_dev_ptr_;
+    void* cbs_on_dev_ptr_ = nullptr;
+
+    //Starters
+    bool compute_starters_ = false;
+    void* starters_on_dev_ptr_  = nullptr;
+    uint32_t starters_num_;
+    uint32_t starters_topk_;
+
+
+    //GPU device
+    int device_ = -1;
+
+
+
 
     int max_lut_slots_;
     std::vector<std::vector<float>> lut_slots_;
+    std::vector<starter_idxs_t> starter_idxs_slots_;
+    std::vector<std::vector<float>> starter_dists_slots_;
 
     //all concurent machinery
-    std::queue<std::tuple<size_t, size_t, size_t>> search_queue_;
+    std::queue<std::tuple<size_t, size_t, int>> search_queue_;
     std::mutex search_queue_access_;
     std::condition_variable search_queue_cond_;
 
@@ -301,6 +420,7 @@ public:
    
 };
 
+// * Search functions
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
@@ -448,6 +568,11 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << "..done" << std::endl;
     }
 
+    //load starters
+    starters_t starters;
+    starters.vecs = _pFlashIndex->get_starter_vecs(starters.vecs_num, starters.dim);
+
+
     diskann::cout.setf(std::ios_base::fixed, std::ios_base::floatfield);
     diskann::cout.precision(2);
 
@@ -506,7 +631,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
         if (batch_size > 1){
             faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
-            BatchedSearch<T, CT, LabelT> bs(storage, batch_size, precompute_on_gpu, query, query_num, query_aligned_dim, stats);
+            BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters),
+                                            batch_size, precompute_on_gpu,
+                                            query, query_num, query_aligned_dim, stats);
 
             if (unpack_faiss_codes){
                 //prepare faiss codes to speed up distance computation

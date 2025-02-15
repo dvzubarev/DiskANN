@@ -1,0 +1,17 @@
+#pragma once
+
+#include <string>
+#include <cstdint>
+
+namespace diskann {
+
+struct disk_builder_extra_opts_t{
+
+    std::string faiss_index;
+    //clusterize training dataset and store centroids n for using as starters at search time.
+    //If create_n_starters is zero do nothing.
+    uint32_t create_n_starters = 0;
+
+};
+
+} // namespace diskann

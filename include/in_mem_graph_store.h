@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include <span>
+
 #include "abstract_graph_store.h"
+
 
 namespace diskann
 {
@@ -25,6 +28,7 @@ class InMemGraphStore : public AbstractGraphStore
     virtual void swap_neighbours(const location_t a, location_t b) override;
 
     virtual void set_neighbours(const location_t i, std::vector<location_t> &neighbors) override;
+    void set_neighbours(const location_t i, std::span<location_t> neighbors);
 
     virtual size_t resize_graph(const size_t new_size) override;
     virtual void clear_graph() override;

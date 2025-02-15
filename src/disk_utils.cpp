@@ -19,6 +19,7 @@
 #include "timer.h"
 #include "tsl/robin_set.h"
 #include "faiss_mcq.h"
+#include "starters_utils.h"
 
 namespace diskann
 {
@@ -846,7 +847,7 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>
 
 template <typename T>
 void create_disk_layout(const std::string base_file, const std::string mem_index_file, const std::string output_file,
-                        const std::string reorder_data_file)
+                        const std::string reorder_data_file, uint32_t starters_num)
 {
     uint32_t npts, ndims;
 
@@ -956,6 +957,7 @@ void create_disk_layout(const std::string base_file, const std::string mem_index
     output_file_meta.push_back(nnodes_per_sector);
     output_file_meta.push_back(vamana_frozen_num);
     output_file_meta.push_back(vamana_frozen_loc);
+    output_file_meta.push_back(starters_num);
     output_file_meta.push_back((uint64_t)append_reorder_data);
     if (append_reorder_data)
     {
@@ -1102,7 +1104,7 @@ template <typename T, typename LabelT>
 int build_disk_index(const char *dataFilePath, const char *indexFilePath, const char *indexBuildParameters,
                      diskann::Metric compareMetric, bool use_opq, const std::string &codebook_prefix, bool use_filters,
                      const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold,
-                     const std::string& faiss_factory_str,
+                     const disk_builder_extra_opts_t& extra_opts,
                      const uint32_t Lf)
 {
     std::stringstream parser;
@@ -1183,6 +1185,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     std::string disk_index_path = index_prefix_path + "_disk.index";
     std::string medoids_path = disk_index_path + "_medoids.bin";
     std::string centroids_path = disk_index_path + "_centroids.bin";
+    std::string starters_path = disk_index_path + "_starters.bin";
 
     std::string labels_to_medoids_path = disk_index_path + "_labels_to_medoids.txt";
     std::string mem_labels_file = mem_index_path + "_labels.txt";
@@ -1285,6 +1288,20 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
         }
     }
 
+    //handle starters
+    uint32_t starters_num = 0;
+    if(extra_opts.create_n_starters > 0 or file_exists(starters_path)){
+        if (not std::is_same<T, float>::value){
+            throw diskann::ANNException("For now starters are only supported for floats.", -1);
+        }
+
+        starters_num = create_or_assign_starters(data_file_to_use, starters_path,
+                                                 diskann::Metric::L2, R,
+                                                 extra_opts);
+
+    }
+
+
     size_t points_num, dim;
 
     Timer timer;
@@ -1297,7 +1314,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
                                         compareMetric, p_val, disk_pq_dims);
     }
 
-    if(faiss_factory_str.empty()){
+    if(extra_opts.faiss_index.empty()){
         size_t num_pq_chunks = (size_t)(std::floor)(uint64_t(final_index_ram_limit / points_num));
 
         num_pq_chunks = num_pq_chunks <= 0 ? 1 : num_pq_chunks;
@@ -1319,9 +1336,9 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     }else{
         diskann::cout << "Compressing " << dim << "-dimensional data data with faiss ("
-        << faiss_factory_str << ")"<< std::endl;
+        << extra_opts.faiss_index << ")"<< std::endl;
         generate_mcq_data<T>(data_file_to_use, pq_pivots_path, pq_compressed_vectors_path,
-                             compareMetric, p_val, faiss_factory_str);
+                             compareMetric, p_val, extra_opts.faiss_index);
     }
 
 
@@ -1344,7 +1361,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     timer.reset();
     if (!use_disk_pq)
     {
-        diskann::create_disk_layout<T>(data_file_to_use.c_str(), mem_index_path, disk_index_path);
+        diskann::create_disk_layout<T>(data_file_to_use.c_str(), mem_index_path, disk_index_path, "", starters_num);
     }
     else
     {
@@ -1392,14 +1409,17 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const std::string base_file,
                                                            const std::string mem_index_file,
                                                            const std::string output_file,
-                                                           const std::string reorder_data_file);
+                                                           const std::string reorder_data_file,
+                                                           uint32_t starters_num);
 template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const std::string base_file,
                                                             const std::string mem_index_file,
                                                             const std::string output_file,
-                                                            const std::string reorder_data_file);
+                                                            const std::string reorder_data_file,
+                                                           uint32_t starters_num);
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const std::string base_file, const std::string mem_index_file,
                                                           const std::string output_file,
-                                                          const std::string reorder_data_file);
+                                                          const std::string reorder_data_file,
+                                                          uint32_t starters_num);
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,
                                                        uint64_t warmup_dim, uint64_t warmup_aligned_dim);
@@ -1450,7 +1470,7 @@ template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint32_t>(const char *da
                                                                   const std::string &label_file,
                                                                   const std::string &universal_label,
                                                                   const uint32_t filter_threshold,
-                                                                  const std::string& faiss_factory_str,
+                                                                  const disk_builder_extra_opts_t& extra_opts,
                                                                   const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint32_t>(const char *dataFilePath, const char *indexFilePath,
                                                                    const char *indexBuildParameters,
@@ -1459,7 +1479,7 @@ template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint32_t>(const char *d
                                                                    const std::string &label_file,
                                                                    const std::string &universal_label,
                                                                    const uint32_t filter_threshold,
-                                                                   const std::string& faiss_factory_str,
+                                                                   const disk_builder_extra_opts_t& extra_opts,
                                                                    const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_disk_index<float, uint32_t>(const char *dataFilePath, const char *indexFilePath,
                                                                  const char *indexBuildParameters,
@@ -1468,7 +1488,7 @@ template DISKANN_DLLEXPORT int build_disk_index<float, uint32_t>(const char *dat
                                                                  const std::string &label_file,
                                                                  const std::string &universal_label,
                                                                  const uint32_t filter_threshold,
-                                                                 const std::string& faiss_factory_str,
+                                                                 const disk_builder_extra_opts_t& extra_opts,
                                                                  const uint32_t Lf);
 // LabelT = uint16
 template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const char *dataFilePath, const char *indexFilePath,
@@ -1478,7 +1498,7 @@ template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const char *da
                                                                   const std::string &label_file,
                                                                   const std::string &universal_label,
                                                                   const uint32_t filter_threshold,
-                                                                  const std::string& faiss_factory_str,
+                                                                  const disk_builder_extra_opts_t& extra_opts,
                                                                   const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint16_t>(const char *dataFilePath, const char *indexFilePath,
                                                                    const char *indexBuildParameters,
@@ -1487,7 +1507,7 @@ template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint16_t>(const char *d
                                                                    const std::string &label_file,
                                                                    const std::string &universal_label,
                                                                    const uint32_t filter_threshold,
-                                                                   const std::string& faiss_factory_str,
+                                                                   const disk_builder_extra_opts_t& extra_opts,
                                                                    const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const char *dataFilePath, const char *indexFilePath,
                                                                  const char *indexBuildParameters,
@@ -1496,7 +1516,7 @@ template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const char *dat
                                                                  const std::string &label_file,
                                                                  const std::string &universal_label,
                                                                  const uint32_t filter_threshold,
-                                                                 const std::string& faiss_factory_str,
+                                                                 const disk_builder_extra_opts_t& extra_opts,
                                                                  const uint32_t Lf);
 
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(

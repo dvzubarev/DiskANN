@@ -1,0 +1,28 @@
+#pragma once
+
+#include <string>
+#include <cstdint>
+
+#include "distance.h"
+#include "diskann_extra_opts.h"
+
+namespace diskann{
+
+uint32_t create_or_prepend_starters
+(
+ //it is train data or base data
+ const std::string &data_file_to_use,
+ //If this file does not exist train on data_file_to_use and save starters to the starters_vecs_path.
+ //If it exists load vectors from it and prepend to the vectors from the data_file_to_use.
+ const std::string &starters_vecs_path,
+ const diskann::Metric compareMetric,
+ const disk_builder_extra_opts_t& opts,
+ std::string& new_data_file);
+
+
+uint32_t create_or_assign_starters (const std::string &data_file_to_use,
+                                    const std::string &starters_vecs_path,
+                                    const diskann::Metric compareMetric,
+                                    size_t R,
+                                    const disk_builder_extra_opts_t& opts);
+}

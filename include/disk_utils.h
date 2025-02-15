@@ -30,6 +30,7 @@ typedef int FileHandle;
 
 #include "utils.h"
 #include "windows_customizations.h"
+#include "diskann_extra_opts.h"
 
 namespace diskann
 {
@@ -98,12 +99,13 @@ DISKANN_DLLEXPORT int build_disk_index(
     bool use_filters = false,
     const std::string &label_file = std::string(""), // default is empty string for no label_file
     const std::string &universal_label = "", const uint32_t filter_threshold = 0,
-    const std::string& faiss_factory_str = "",
+    const disk_builder_extra_opts_t& extra_opts = disk_builder_extra_opts_t(),
     const uint32_t Lf = 0); // default is empty string for no universal label
 
 template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const std::string base_file, const std::string mem_index_file,
                                           const std::string output_file,
-                                          const std::string reorder_data_file = std::string(""));
+                                          const std::string reorder_data_file = std::string(""),
+                                          uint32_t starters_num=0);
 
 } // namespace diskann

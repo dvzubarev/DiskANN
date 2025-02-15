@@ -16,6 +16,7 @@
 #include <faiss/utils/distances.h>
 #include <faiss/utils/hamming.h>
 
+#include <ranges>
 
 #ifdef _WINDOWS
 #include "windows_aligned_file_reader.h"
@@ -1146,6 +1147,16 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
                       << ". Will not output it at search time." << std::endl;
     }
 
+    READ_U64(index_metadata, this->_starters_num);
+    if (this->_starters_num > 0){
+        diskann::cout<< this->_starters_num << " starters points are indexed along with data."<< std::endl;
+        _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
+        auto starters_graph_file = this->_disk_index_file + "_starters.bin_graph.bin";
+        _pstarters_graph->load(starters_graph_file, _starters_num);
+        diskann::cout<<"Load starters graph..."<< std::endl;
+    }
+
+
     READ_U64(index_metadata, this->_reorder_data_exists);
     if (this->_reorder_data_exists)
     {
@@ -1310,6 +1321,23 @@ bool getNextCompletedRequest(std::shared_ptr<AlignedFileReader> &reader, IOConte
 #endif
 
 template <typename T, typename CT, typename LabelT>
+std::unique_ptr<float[]>
+PQFlashIndex<T, CT, LabelT>::get_starter_vecs(size_t& num, size_t& dim){
+    std::unique_ptr<float[]> vecs;
+    if (this->_starters_num == 0) {
+        num = 0;
+        dim = 0;
+        return vecs;
+    }
+
+    auto starters_path = this->_disk_index_file + "_starters.bin";
+    float* temp;
+    diskann::load_bin<float>(starters_path, temp, num, dim);
+    vecs.reset(temp);
+    return vecs;
+}
+
+template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const uint64_t k_search, const uint64_t l_search,
                                                  uint64_t *indices, float *distances, const uint64_t beam_width,
                                                  const bool use_reorder_data, QueryStats *stats)
@@ -1344,10 +1372,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const uint
                                                      uint64_t *indices, float *distances, const uint64_t beam_width,
                                                      const bool use_filter, const LabelT &filter_label,
                                                      const uint32_t io_limit, const bool use_reorder_data,
-                                                     QueryStats *stats)
+                                                     QueryStats *stats,
+                                                     const search_extra_args& extra_args)
 {
     if (_faiss_storage){
-        faiss_cached_beam_search(query1, k_search, l_search, indices, distances, beam_width, stats);
+        faiss_cached_beam_search(query1, k_search, l_search, indices, distances, beam_width, stats, extra_args);
         return;
     }
     Timer query_timer;
@@ -1420,7 +1449,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const uint
                             k_search, l_search, indices, distances,
                             beam_width,
                             use_filter, filter_label,
-                            io_limit, use_reorder_data, stats);
+                            io_limit, use_reorder_data, stats, extra_args);
     if (stats != nullptr){
         stats->total_us = (float)query_timer.elapsed();
     }
@@ -1517,7 +1546,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *
     cached_beam_search_impl(query1, data, compute_dists, query_norm,
                             k_search, l_search, indices, distances,
                             beam_width,
-                            false, dummy_filter, io_limit, false, stats);
+                            false, dummy_filter, io_limit, false, stats, search_extra_args());
 
     if (stats != nullptr){
         stats->total_us = (float)query_timer.elapsed();
@@ -1609,7 +1638,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
                                                            uint64_t *indices,
                                                            float *distances, const uint64_t beam_width,
                                                            QueryStats *stats,
-                                                           const float* LUT)
+                                                           const search_extra_args& extra_args)
 {
     Timer query_timer;
 
@@ -1642,7 +1671,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
 
     std::function<void(const uint32_t*, const uint64_t, float *)> dist_func;
 
-    if (!LUT){
+    if (extra_args.LUT.empty()){
         dist_comp->set_query(prepared_query);
         dist_func = [this, dist_comp](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
             for (int i = 0; i < n_ids; ++i){
@@ -1654,6 +1683,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
     }else if (faiss::IndexAdditiveQuantizer const* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(_faiss_storage.get())){
 
         float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
+        const float* LUT = extra_args.LUT.data();
 
         if (_faiss_codes.empty() || _faiss_norms.empty()){
             //codes are not unpacked
@@ -1714,9 +1744,77 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
                             k_search, l_search, indices, distances,
                             beam_width,
                             false, dummy_filter,
-                            io_limit, false, stats);
+                            io_limit, false, stats, extra_args);
     if (stats != nullptr){
         stats->total_us = (float)query_timer.elapsed();
+    }
+}
+
+
+template <typename T, typename CT, typename LabelT>
+void PQFlashIndex<T, CT, LabelT>::init_search_starters(const float* query_float,
+                                                       const std::function<void(const uint32_t*,
+                                                                                const uint64_t,
+                                                                                float *)>& compute_dists,
+                                                       NeighborPriorityQueue &retset,
+                                                       tsl::robin_set<uint64_t> &visited,
+                                                       float *dist_scratch,
+                                                       const bool use_filter, const LabelT &filter_label,
+                                                       const search_extra_args& extra_args)
+{
+    if (!extra_args.starter_idxs.empty()){
+        for (auto starter_id : extra_args.starter_idxs){
+            auto nnbs = _pstarters_graph->get_neighbours(starter_id);
+            compute_dists(nnbs.data(), nnbs.size(), dist_scratch);
+            for (auto [idx, dist] : std::views::zip(nnbs, std::span(dist_scratch, nnbs.size()))){
+                retset.insert(Neighbor(idx, dist));
+            }
+        }
+
+
+    } else{
+        uint32_t best_medoid = 0;
+        float best_dist = (std::numeric_limits<float>::max)();
+        if (!use_filter)
+        {
+            for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
+            {
+                float cur_expanded_dist =
+                    _dist_cmp_float->compare(query_float, _centroid_data + _aligned_dim * cur_m, (uint32_t)_aligned_dim);
+                if (cur_expanded_dist < best_dist)
+                {
+                    best_medoid = _medoids[cur_m];
+                    best_dist = cur_expanded_dist;
+                }
+            }
+        }
+        else
+        {
+            if (_filter_to_medoid_ids.find(filter_label) != _filter_to_medoid_ids.end())
+            {
+                const auto &medoid_ids = _filter_to_medoid_ids[filter_label];
+                for (uint64_t cur_m = 0; cur_m < medoid_ids.size(); cur_m++)
+                {
+                    // for filtered index, we dont store global centroid data as for unfiltered index, so we use PQ distance
+                    // as approximation to decide closest medoid matching the query filter.
+                    compute_dists(&medoid_ids[cur_m], 1, dist_scratch);
+                    float cur_expanded_dist = dist_scratch[0];
+                    if (cur_expanded_dist < best_dist)
+                    {
+                        best_medoid = medoid_ids[cur_m];
+                        best_dist = cur_expanded_dist;
+                    }
+                }
+            }
+            else
+            {
+                throw ANNException("Cannot find medoid for specified filter.", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
+        }
+
+        compute_dists(&best_medoid, 1, dist_scratch);
+        retset.insert(Neighbor(best_medoid, dist_scratch[0]));
+        visited.insert(best_medoid);
     }
 }
 
@@ -1735,7 +1833,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                                           const bool use_filter, const LabelT &filter_label,
                                                           const uint32_t io_limit,
                                                           const bool use_reorder_data,
-                                                          QueryStats *stats)
+                                                          QueryStats *stats,
+                                                          const search_extra_args& extra_args)
 {
     uint64_t num_sector_per_nodes = DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
     if (beam_width > num_sector_per_nodes * defaults::MAX_N_SECTOR_READS)
@@ -1761,48 +1860,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     float *query_float = pq_query_scratch->aligned_query_float;
     float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
 
-    uint32_t best_medoid = 0;
-    float best_dist = (std::numeric_limits<float>::max)();
-    if (!use_filter)
-    {
-        for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
-        {
-            float cur_expanded_dist =
-                _dist_cmp_float->compare(query_float, _centroid_data + _aligned_dim * cur_m, (uint32_t)_aligned_dim);
-            if (cur_expanded_dist < best_dist)
-            {
-                best_medoid = _medoids[cur_m];
-                best_dist = cur_expanded_dist;
-            }
-        }
-    }
-    else
-    {
-        if (_filter_to_medoid_ids.find(filter_label) != _filter_to_medoid_ids.end())
-        {
-            const auto &medoid_ids = _filter_to_medoid_ids[filter_label];
-            for (uint64_t cur_m = 0; cur_m < medoid_ids.size(); cur_m++)
-            {
-                // for filtered index, we dont store global centroid data as for unfiltered index, so we use PQ distance
-                // as approximation to decide closest medoid matching the query filter.
-                compute_dists(&medoid_ids[cur_m], 1, dist_scratch);
-                float cur_expanded_dist = dist_scratch[0];
-                if (cur_expanded_dist < best_dist)
-                {
-                    best_medoid = medoid_ids[cur_m];
-                    best_dist = cur_expanded_dist;
-                }
-            }
-        }
-        else
-        {
-            throw ANNException("Cannot find medoid for specified filter.", -1, __FUNCSIG__, __FILE__, __LINE__);
-        }
-    }
+    init_search_starters(query_float, compute_dists, retset, visited, dist_scratch,
+                         use_filter, filter_label, extra_args);
 
-    compute_dists(&best_medoid, 1, dist_scratch);
-    retset.insert(Neighbor(best_medoid, dist_scratch[0]));
-    visited.insert(best_medoid);
 
     // sector scratch
     char *sector_scratch = query_scratch->sector_scratch;
@@ -1963,6 +2023,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             char *node_disk_buf = offset_to_node(frontier_nhood.second, frontier_nhood.first);
             uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
             uint64_t nnbrs = (uint64_t)(*node_buf);
+            //If frontier_nhood.first < _starters_num then this is an
+            //auxiliary starter point. We do not return such points, so it
+            //is not needed to calculate distance on uncompressed vectors.
             T *node_fp_coords = offset_to_node_coords(node_disk_buf);
             memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
             float cur_expanded_dist;
@@ -2078,6 +2141,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     // copy k_search values
     for (uint64_t i = 0; i < k_search; i++)
     {
+        //calculate real id of the point
         indices[i] = full_retset[i].id;
         auto key = (uint32_t)indices[i];
         if (_dummy_pts.find(key) != _dummy_pts.end())

@@ -51,6 +51,11 @@ void InMemGraphStore::swap_neighbours(const location_t a, location_t b)
 
 void InMemGraphStore::set_neighbours(const location_t i, std::vector<location_t> &neighbours)
 {
+    set_neighbours(i, std::span(neighbours));
+}
+
+void InMemGraphStore::set_neighbours(const location_t i, std::span<location_t> neighbours)
+{
     _graph[i].assign(neighbours.begin(), neighbours.end());
     if (_max_observed_degree < neighbours.size())
     {
