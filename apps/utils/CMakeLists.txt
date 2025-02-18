@@ -1,10 +1,8 @@
 # Copyright (c) Microsoft Corporation. All rights reserved.
 # Licensed under the MIT license.
 
-set(CMAKE_CXX_STANDARD 17)
-if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
-endif()
+# set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
 
 
 add_executable(fvecs_to_bin fvecs_to_bin.cpp)

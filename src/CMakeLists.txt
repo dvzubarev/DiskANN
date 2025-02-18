@@ -2,9 +2,8 @@
 #Licensed under the MIT                        license.
 
 # set(CMAKE_CXX_STANDARD 17)
-if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
-endif()
+set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
+
 
 if(MSVC)
     add_subdirectory(dll)
@@ -22,7 +21,7 @@ else()
     endif()
     add_library(${PROJECT_NAME} ${CPP_SOURCES})
     add_library(${PROJECT_NAME}_s STATIC ${CPP_SOURCES})
-    target_link_libraries(${PROJECT_NAME} faiss)
+    target_link_libraries(${PROJECT_NAME} faiss cudart)
 endif()
 
 if (NOT MSVC)

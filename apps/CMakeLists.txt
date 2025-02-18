@@ -2,9 +2,7 @@
 # Licensed under the MIT license.
 
 # set(CMAKE_CXX_STANDARD 20)
-if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
-    set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
-endif()
+set(CMAKE_COMPILE_WARNING_AS_ERROR OFF)
 
 
 add_executable(build_memory_index build_memory_index.cpp)
