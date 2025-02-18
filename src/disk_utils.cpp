@@ -1345,6 +1345,11 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     diskann::cout << timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
 
+    if (extra_opts.skip_index_building){
+        diskann::cout<<"Training done, skip actual index building!"<<std::endl;
+        return 0;
+    }
+
 // Gopal. Splitting diskann_dll into separate DLLs for search and build.
 // This code should only be available in the "build" DLL.
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)

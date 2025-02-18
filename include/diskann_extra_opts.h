@@ -12,6 +12,9 @@ struct disk_builder_extra_opts_t{
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;
 
+    //When true only train index/encoders on provided data.
+    bool skip_index_building = false;
+
 };
 
 } // namespace diskann

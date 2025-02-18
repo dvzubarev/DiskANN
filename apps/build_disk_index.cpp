@@ -57,6 +57,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
                                        " If create_n_starters is zero do nothing.");
+        optional_configs.add_options()("skip_index_building", po::bool_switch()->default_value(false),
+                                       "Only train index/encoder on data.");
+
         optional_configs.add_options()("num_threads,T",
                                        po::value<uint32_t>(&num_threads)->default_value(omp_get_num_procs()),
                                        program_options_utils::NUMBER_THREADS_DESCRIPTION);
@@ -105,6 +108,9 @@ int main(int argc, char **argv)
             append_reorder_data = true;
         if (vm["use_opq"].as<bool>())
             use_opq = true;
+        if (vm["skip_index_building"].as<bool>())
+            extra_opts.skip_index_building = true;
+
     }
     catch (const std::exception &ex)
     {
