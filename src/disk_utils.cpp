@@ -1306,7 +1306,8 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     Timer timer;
     diskann::get_bin_metadata(data_file_to_use.c_str(), points_num, dim);
-    const double p_val = ((double)MAX_PQ_TRAINING_SET_SIZE / (double)points_num);
+    auto max_enc_training = std::min((size_t)MAX_PQ_TRAINING_SET_SIZE, extra_opts.train_points_limit);
+    const double p_val = ((double)max_enc_training / (double)points_num);
 
     if (use_disk_pq)
     {

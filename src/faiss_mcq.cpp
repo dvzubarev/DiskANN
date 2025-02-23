@@ -103,7 +103,7 @@ int train_mcq(float* train_data,
     //mimic diskann format of pq tables
     writer.write((char *)&compressed_vec_bytes, sizeof(uint32_t));
     writer.write((char *)&dim, sizeof(uint32_t));
-    diskann::save_bin<float>(mcq_meta_path.c_str(), centroid.data(), 1, (size_t)dim, 8);
+    diskann::save_bin<float>(mcq_meta_path.c_str(), centroid.data(), 1z, (size_t)dim, 8);
     diskann::cout << "Saved mcq data to " << mcq_path << std::endl;
 
     return 0;

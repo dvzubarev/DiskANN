@@ -7,7 +7,7 @@
 #define NUM_PQ_CENTROIDS (1 << NUM_PQ_BITS)
 #define MAX_OPQ_ITERS 20
 #define NUM_KMEANS_REPS_PQ 12
-#define MAX_PQ_TRAINING_SET_SIZE 256000
+#define MAX_PQ_TRAINING_SET_SIZE 10'000'000
 #define MAX_PQ_CHUNKS 512
 
 namespace diskann
