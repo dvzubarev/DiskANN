@@ -204,7 +204,8 @@ void generate_mcq_data(const std::string &data_file_to_use,
                        const std::string &mcq_compressed_vectors_path,
                        const diskann::Metric compareMetric,
                        const double p_val,
-                       const std::string& faiss_factory_str)
+                       const std::string& faiss_factory_str,
+                       bool skip_encoding)
 {
 
     size_t train_size, train_dim;
@@ -235,7 +236,10 @@ void generate_mcq_data(const std::string &data_file_to_use,
     {
         diskann::cout << "Skip Training with predefined pivots in: " << mcq_path << std::endl;
     }
-    encode_vecs_with_mcq(data_file_to_use, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
+    if (!skip_encoding) {
+        encode_vecs_with_mcq(data_file_to_use, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
+    }
+
 
 
 }
@@ -246,19 +250,22 @@ template void generate_mcq_data<float>(const std::string &data_file_to_use,
                                        const std::string &mcq_compressed_vectors_path,
                                        const diskann::Metric compareMetric,
                                        const double p_val,
-                                       const std::string& faiss_factory_str);
+                                       const std::string& faiss_factory_str,
+                                       bool skip_encoding);
 
 template void generate_mcq_data<uint8_t>(const std::string &data_file_to_use,
                                          const std::string &mcq_pivots_path,
                                          const std::string &mcq_compressed_vectors_path,
                                          const diskann::Metric compareMetric,
                                          const double p_val,
-                                         const std::string& faiss_factory_str);
+                                         const std::string& faiss_factory_str,
+                                         bool skip_encoding);
 template void generate_mcq_data<int8_t>(const std::string &data_file_to_use,
                                         const std::string &mcq_pivots_path,
                                         const std::string &mcq_compressed_vectors_path,
                                         const diskann::Metric compareMetric,
                                         const double p_val,
-                                        const std::string& faiss_factory_str);
+                                        const std::string& faiss_factory_str,
+                                        bool skip_encoding);
 
 }
