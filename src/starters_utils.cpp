@@ -207,7 +207,7 @@ uint32_t create_or_assign_starters (const std::string &data_file_to_use,
         size_t vec_num, vec_dim;
         float* train_data;
         std::unique_ptr<float[]> train_data_guard;
-        diskann::load_bin<float>(data_file_to_use, train_data, vec_num, vec_dim);
+        diskann::load_bin<float>(data_file_to_use, train_data, vec_num, vec_dim, 0, opts.train_points_limit);
         train_data_guard.reset(train_data);
         //TODO add timer
         faiss_clusterize(train_data, vec_num, vec_dim, compareMetric, opts, starters_vecs_path);

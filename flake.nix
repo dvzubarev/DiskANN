@@ -39,6 +39,7 @@
 
           inputsFrom = [ pkgs.diskann_clang ];
           buildInputs = [
+            pkgs.time
             pkgs.ccls_18
             #for llvm-symbolizer
             pkgs.llvmPackages_18.libllvm

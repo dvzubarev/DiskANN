@@ -57,6 +57,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
                                        " If create_n_starters is zero do nothing.");
+        optional_configs.add_options()("limit_train_size",
+                                       po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
+                                       "Load only train_points_limit from training data.");
         optional_configs.add_options()("skip_index_building", po::bool_switch()->default_value(false),
                                        "Only train index/encoder on data.");
 
