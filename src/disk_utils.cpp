@@ -20,6 +20,7 @@
 #include "tsl/robin_set.h"
 #include "faiss_mcq.h"
 #include "starters_utils.h"
+#include "faiss_graph_builders.h"
 
 namespace diskann
 {
@@ -1358,10 +1359,23 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 #endif
     // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
     timer.reset();
-    diskann::build_merged_vamana_index<T, LabelT>(data_file_to_use.c_str(), diskann::Metric::L2, L, R, p_val,
-                                                  indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
-                                                  build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
-                                                  labels_to_medoids_path, universal_label, Lf);
+    if (extra_opts.graph.empty() or extra_opts.graph == "vamana") {
+
+        diskann::build_merged_vamana_index<T, LabelT>(data_file_to_use.c_str(), diskann::Metric::L2, L, R, p_val,
+                                                      indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
+                                                      build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
+                                                      labels_to_medoids_path, universal_label, Lf);
+    }else{
+        IndexWriteParameters params = diskann::IndexWriteParametersBuilder(L, R)
+                                                  .with_saturate_graph(true)
+                                                  .with_num_threads(num_threads)
+                                                  .build();
+
+        dispatch_index_building(extra_opts, data_file_to_use,
+                                diskann::Metric::L2,
+                                params, mem_index_path);
+    }
+
     diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
 
     timer.reset();

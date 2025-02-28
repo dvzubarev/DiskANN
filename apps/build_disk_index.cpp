@@ -53,6 +53,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("faiss_index",
                                        po::value<std::string>(&extra_opts.faiss_index),
                                        "Faiss index factory string");
+        optional_configs.add_options()("graph",
+                                       po::value<std::string>(&extra_opts.graph),
+                                       "Build this type of graph, supported: vamana,"
+                                       " hnsw (only 0layer is used), nsg. By default: vamana.");
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."

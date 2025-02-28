@@ -1,0 +1,137 @@
+#include "faiss_graph_builders.h"
+
+#include <faiss/IndexHNSW.h>
+#include <faiss/IndexNSG.h>
+
+
+#include "utils.h"
+#include "timer.h"
+#include "in_mem_graph_store.h"
+
+
+
+#include <memory>
+
+namespace diskann{
+
+void build_hnsw_index(float* vecs, size_t num_vecs, uint32_t dim,
+                      const diskann::Metric compareMetric,
+                      const disk_builder_extra_opts_t& opts,
+                      const IndexWriteParameters& params,
+                      uint32_t& entry_point,
+                      InMemGraphStore& out_graph)
+
+{
+    // HNSW in faiss: 2*M links on level 0 and M links on levels > 0
+    faiss::IndexHNSWFlat index(dim, params.max_degree/2, faiss::METRIC_L2);
+    index.verbose = true;
+    index.hnsw.efConstruction = params.search_list_size;
+
+    Timer timer;
+
+    //TODO try to avoid copying data here
+    //faiss copies vecs them to the storage
+    index.add((faiss::idx_t)num_vecs, vecs);
+
+    //TODO is it better to use medoid here?
+    entry_point = index.hnsw.entry_point;
+    diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
+
+
+    //Take layer-0 from HNSW and put it into InMemGraphStore
+    assert(index.ntotal == num_vecs);
+
+    std::vector<location_t> nns;
+    nns.reserve(params.max_degree);
+    for (size_t i = 0; i < index.ntotal; ++i) {
+        size_t begin, end;
+        index.hnsw.neighbor_range(i, 0, &begin, &end);
+        for (size_t j = begin; j < end; j++) {
+            auto nn = index.hnsw.neighbors[j];
+            if (nn != -1)
+                nns.push_back(nn);
+        }
+        out_graph.set_neighbours(i, nns);
+        nns.clear();
+    }
+}
+
+void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
+                     const diskann::Metric compareMetric,
+                     const disk_builder_extra_opts_t& opts,
+                     const IndexWriteParameters& params,
+                     uint32_t& entry_point,
+                     InMemGraphStore& out_graph)
+{
+
+    faiss::IndexNSGFlat index(dim, params.max_degree, faiss::METRIC_L2);
+    index.verbose = true;
+
+    //use exact knn for building
+    index.build_type = 0;
+    /// K of KNN graph for building
+    index.GK = std::min(512u, params.max_degree * 2);
+    index.nsg.L = params.search_list_size;
+    index.nsg.C = params.max_occlusion_size;
+
+    Timer timer;
+    // index.train(num_vecs, vecs);
+
+    //TODO try to avoid copying data here
+    //faiss copies vecs them to the storage
+    index.add((faiss::idx_t)num_vecs, vecs);
+
+    entry_point = index.nsg.enterpoint;
+    diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
+
+    assert(index.nsg.final_graph->K == params.max_degree);
+    std::vector<location_t> nns(params.max_degree);
+
+    for (size_t i = 0; i < index.ntotal; ++i) {
+        auto cnt = index.nsg.final_graph->get_neighbors(i, (int32_t*)nns.data());
+        out_graph.set_neighbours(i, std::span(nns.begin(), nns.begin()+cnt));
+    }
+
+
+}
+
+void dispatch_index_building (const disk_builder_extra_opts_t& opts,
+                              const std::string &data_file_to_use,
+                              const Metric compareMetric,
+                              const IndexWriteParameters& params,
+                              const std::string& index_out_path)
+{
+    if (compareMetric == diskann::Metric::INNER_PRODUCT){
+        throw std::runtime_error("FaissIndexBuilding: Inner_product is not supported for now!");
+    }
+
+    size_t num_vecs, vec_dim;
+    float* base_data;
+    std::unique_ptr<float[]> base_data_guard;
+    diskann::load_bin<float>(data_file_to_use, base_data, num_vecs, vec_dim);
+    base_data_guard.reset(base_data);
+
+    InMemGraphStore graph(num_vecs, params.max_degree);
+
+    uint32_t entry_point;
+    if (opts.graph == "hnsw") {
+        diskann::cout << "Build HNSW index from " << data_file_to_use << std::endl;
+
+        build_hnsw_index(base_data, num_vecs, vec_dim, compareMetric, opts,
+                         params, entry_point, graph);
+    }else if(opts.graph == "nsg"){
+        diskann::cout << "Build NSG index from " << data_file_to_use << std::endl;
+        build_nsg_index(base_data, num_vecs, vec_dim, compareMetric, opts,
+                        params, entry_point, graph);
+    }
+    else{
+        throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
+    }
+
+    graph.store(index_out_path, num_vecs, 0, entry_point);
+
+
+}
+
+
+}

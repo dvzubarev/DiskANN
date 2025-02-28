@@ -151,6 +151,10 @@ SSDThreadData<T, CT>::SSDThreadData(size_t aligned_dim, size_t aligned_compresse
 {
     if (faiss_storage){
         faiss_dist_comp.reset(faiss_storage->get_FlatCodesDistanceComputer());
+        if (! faiss_dist_comp) {
+            throw diskann::ANNException("Failed to create Faiss distance computer!", -1);
+        }
+
     }
 }
 

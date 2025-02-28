@@ -17,6 +17,9 @@ struct disk_builder_extra_opts_t{
 
     size_t train_points_limit = 1'000'000;
 
+
+    //graph options
+    std::string graph = "vamana";
 };
 
 } // namespace diskann
