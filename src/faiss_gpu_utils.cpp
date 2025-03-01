@@ -1,0 +1,21 @@
+#include "faiss_gpu_utils.h"
+
+namespace diskann{
+
+
+std::unique_ptr<faiss::gpu::StandardGpuResources> get_faiss_gpu_res(){
+    int numDev = -1;
+    cudaError_t err = cudaGetDeviceCount(&numDev);
+    if (err != cudaSuccess)
+        throw diskann::ANNException("precompute_on_gpu flag is set, but GPU returns err code " + std::to_string(err), -1);
+
+
+    auto faiss_gpu_res = std::make_unique<faiss::gpu::StandardGpuResources>();
+    faiss_gpu_res->setTempMemory(2u * 1024 * 1024 * 1024);
+    faiss_gpu_res->setPinnedMemory(1u * 1024 * 1024 * 1024);
+    return faiss_gpu_res;
+}
+
+
+
+}

@@ -2,8 +2,11 @@
 
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexNSG.h>
+#include <faiss/gpu/GpuDistance.h>
 
 
+
+#include "faiss_gpu_utils.h"
 #include "utils.h"
 #include "timer.h"
 #include "in_mem_graph_store.h"
@@ -56,6 +59,60 @@ void build_hnsw_index(float* vecs, size_t num_vecs, uint32_t dim,
     }
 }
 
+//Override assign method and optionally use GPU to speedup index building.
+struct IndexFlatForNSG : faiss::IndexFlat {
+    explicit IndexFlatForNSG(int d, bool use_gpu=false,
+                             faiss::MetricType metric = faiss::METRIC_L2):
+                                 IndexFlat(d, metric),
+                                 use_gpu_(use_gpu)
+    {}
+
+    void assign(faiss::idx_t n, const float* x, faiss::idx_t* labels, faiss::idx_t k = 1) const override{
+        if (not use_gpu_) {
+            faiss::IndexFlat::assign(n, x, labels, k);
+        }else{
+            auto gpu_res = get_faiss_gpu_res();
+
+
+            faiss::gpu::GpuDistanceParams args;
+            args.k = k;
+            args.dims = d;
+            args.vectors = (float*)codes.data();
+            args.numVectors = ntotal;
+
+            args.queries = x;
+            args.numQueries = n;
+            args.ignoreOutDistances = true;
+            //It seems we still have to pass some buffer although ignoreOutDistances is set.
+            std::vector<float> dist(k * n);
+            args.outDistances = dist.data();
+            args.outIndices = labels;
+            args.device = faiss::gpu::getCurrentDevice();
+            diskann::cout<<"FaissGPU use device: "<<args.device<<" for kNN search."<<std::endl;
+            faiss::gpu::bfKnn(gpu_res.get(), args);
+        }
+
+    }
+
+
+    bool use_gpu_;
+};
+
+struct IndexNSGFlatGPU: faiss::IndexNSG{
+    IndexNSGFlatGPU() {
+        is_trained = true;
+    }
+
+    IndexNSGFlatGPU(int d, int R, bool use_gpu, faiss::MetricType metric) : IndexNSG(new IndexFlatForNSG(d, use_gpu, metric), R)
+    {
+        own_fields = true;
+        is_trained = true;
+    }
+
+};
+
+
+
 void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
                      const diskann::Metric compareMetric,
                      const disk_builder_extra_opts_t& opts,
@@ -64,7 +121,7 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
                      InMemGraphStore& out_graph)
 {
 
-    faiss::IndexNSGFlat index(dim, params.max_degree, faiss::METRIC_L2);
+    IndexNSGFlatGPU index(dim, params.max_degree, opts.graph_nsg_use_gpu, faiss::METRIC_L2);
     index.verbose = true;
 
     //use exact knn for building
@@ -75,10 +132,10 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
     index.nsg.C = params.max_occlusion_size;
 
     Timer timer;
-    // index.train(num_vecs, vecs);
-
     //TODO try to avoid copying data here
     //faiss copies vecs them to the storage
+
+
     index.add((faiss::idx_t)num_vecs, vecs);
 
     entry_point = index.nsg.enterpoint;

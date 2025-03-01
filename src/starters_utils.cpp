@@ -2,6 +2,7 @@
 
 #include "utils.h"
 #include "timer.h"
+#include "faiss_gpu_utils.h"
 
 #include <faiss/IndexFlat.h>
 #include <faiss/Clustering.h>
@@ -153,19 +154,10 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
     if (not use_gpu){
         faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, base_num, R, dist.data(), idxs.data());
     }else{
-        int numDev = -1;
-        cudaError_t err = cudaGetDeviceCount(&numDev);
-        if (err != cudaSuccess)
-            throw diskann::ANNException("precompute_on_gpu flag is set, but GPU returns err code " + std::to_string(err), -1);
-
-        faiss::gpu::StandardGpuResources gpu_res;
-        //Init faiss resources
-        gpu_res.setTempMemory(2u * 1024 * 1024 * 1024);
-        gpu_res.setPinnedMemory(1u * 1024 * 1024 * 1024);
+        auto gpu_res = get_faiss_gpu_res();
         int device = faiss::gpu::getCurrentDevice();
 
         faiss::gpu::GpuDistanceParams args;
-        // calculate all pairwise distances
         args.k = R;
         args.dims = dim;
         args.vectors = base_vecs;
@@ -177,7 +169,7 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
         args.outDistances = dist.data();
         args.outIndices = idxs.data();
         args.device = device;
-        faiss::gpu::bfKnn(&gpu_res, args);
+        faiss::gpu::bfKnn(gpu_res.get(), args);
     }
 
 

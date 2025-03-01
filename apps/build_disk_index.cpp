@@ -11,6 +11,7 @@
 #include "partition.h"
 #include "program_options_utils.hpp"
 #include "diskann_extra_opts.h"
+#include "faiss_gpu_utils.h"
 
 namespace po = boost::program_options;
 
@@ -57,6 +58,9 @@ int main(int argc, char **argv)
                                        po::value<std::string>(&extra_opts.graph),
                                        "Build this type of graph, supported: vamana,"
                                        " hnsw (only 0layer is used), nsg. By default: vamana.");
+        optional_configs.add_options()("graph_nsg_use_gpu",
+                                       po::bool_switch()->default_value(false),
+                                       "Speed up some building steps using gpu. ");
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
@@ -117,6 +121,8 @@ int main(int argc, char **argv)
             use_opq = true;
         if (vm["skip_index_building"].as<bool>())
             extra_opts.skip_index_building = true;
+        if (vm["graph_nsg_use_gpu"].as<bool>())
+            extra_opts.graph_nsg_use_gpu = true;
 
     }
     catch (const std::exception &ex)
