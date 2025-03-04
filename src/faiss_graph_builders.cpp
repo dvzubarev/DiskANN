@@ -62,9 +62,15 @@ void build_hnsw_index(float* vecs, size_t num_vecs, uint32_t dim,
 //Override assign method and optionally use GPU to speedup index building.
 struct IndexFlatForNSG : faiss::IndexFlat {
     explicit IndexFlatForNSG(int d, bool use_gpu=false,
-                             faiss::MetricType metric = faiss::METRIC_L2):
-                                 IndexFlat(d, metric),
-                                 use_gpu_(use_gpu)
+                             size_t gpu_query_mem_limit = 0,
+                             size_t gpu_vec_mem_limit = 0,
+                             faiss::MetricType metric = faiss::METRIC_L2)
+    : IndexFlat(d, metric),
+    use_gpu_(use_gpu),
+    gpu_query_mem_limit_(gpu_query_mem_limit),
+    gpu_vec_mem_limit_(gpu_vec_mem_limit)
+
+
     {}
 
     void assign(faiss::idx_t n, const float* x, faiss::idx_t* labels, faiss::idx_t k = 1) const override{
@@ -89,13 +95,18 @@ struct IndexFlatForNSG : faiss::IndexFlat {
             args.outIndices = labels;
             args.device = faiss::gpu::getCurrentDevice();
             diskann::cout<<"FaissGPU use device: "<<args.device<<" for kNN search."<<std::endl;
-            faiss::gpu::bfKnn(gpu_res.get(), args);
+            diskann::cout<<"Query memory limit: "<<gpu_query_mem_limit_<<", base memory limit: "<<gpu_vec_mem_limit_<<std::endl;
+
+            faiss::gpu::bfKnn_tiling(gpu_res.get(), args, gpu_vec_mem_limit_, gpu_query_mem_limit_);
         }
 
     }
 
 
     bool use_gpu_;
+    size_t gpu_vec_mem_limit_;
+    size_t gpu_query_mem_limit_;
+
 };
 
 struct IndexNSGFlatGPU: faiss::IndexNSG{
@@ -103,7 +114,8 @@ struct IndexNSGFlatGPU: faiss::IndexNSG{
         is_trained = true;
     }
 
-    IndexNSGFlatGPU(int d, int R, bool use_gpu, faiss::MetricType metric) : IndexNSG(new IndexFlatForNSG(d, use_gpu, metric), R)
+    IndexNSGFlatGPU(int d, int R, bool use_gpu, size_t gpu_query_mem_limit, size_t gpu_vec_mem_limit, faiss::MetricType metric)
+    : IndexNSG(new IndexFlatForNSG(d, use_gpu, gpu_query_mem_limit, gpu_vec_mem_limit, metric), R)
     {
         own_fields = true;
         is_trained = true;
@@ -121,7 +133,9 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
                      InMemGraphStore& out_graph)
 {
 
-    IndexNSGFlatGPU index(dim, params.max_degree, opts.graph_nsg_use_gpu, faiss::METRIC_L2);
+    IndexNSGFlatGPU index(dim, params.max_degree,
+                          opts.graph_nsg_use_gpu, opts.graph_nsg_query_mem_limit, opts.graph_nsg_vec_mem_limit,
+                          faiss::METRIC_L2);
     index.verbose = true;
 
     //use exact knn for building

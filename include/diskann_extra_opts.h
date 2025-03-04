@@ -21,6 +21,8 @@ struct disk_builder_extra_opts_t{
     //graph options
     std::string graph = "vamana";
     bool graph_nsg_use_gpu = false;
+    size_t graph_nsg_query_mem_limit = 0;
+    size_t graph_nsg_vec_mem_limit = 0;
 };
 
 } // namespace diskann

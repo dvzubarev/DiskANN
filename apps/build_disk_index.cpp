@@ -61,6 +61,12 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_nsg_use_gpu",
                                        po::bool_switch()->default_value(false),
                                        "Speed up some building steps using gpu. ");
+        optional_configs.add_options()("graph_nsg_query_mem_limit",
+                                       po::value<size_t>(&extra_opts.graph_nsg_query_mem_limit)->default_value(extra_opts.graph_nsg_query_mem_limit),
+                                       "When graph_nsg_use_gpu is true, set limit to the memory usage by query vectors.");
+        optional_configs.add_options()("graph_nsg_vec_mem_limit",
+                                       po::value<size_t>(&extra_opts.graph_nsg_vec_mem_limit)->default_value(extra_opts.graph_nsg_vec_mem_limit),
+                                       "When graph_nsg_use_gpu is true, set limit to the memory usage by database vectors.");
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
