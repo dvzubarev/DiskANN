@@ -6,12 +6,13 @@
 #include "distance.h"
 #include "diskann_extra_opts.h"
 #include "parameters.h"
+#include "fbin_file.h"
 
 namespace diskann{
 
 
 void dispatch_index_building (const disk_builder_extra_opts_t& opts,
-                              const std::string &data_file_to_use,
+                              const fbin_file_t& data_file,
                               const Metric compareMetric,
                               const IndexWriteParameters& params,
                               const std::string& index_out_path);

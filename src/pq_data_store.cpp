@@ -5,6 +5,7 @@
 #include "pq_scratch.h"
 #include "utils.h"
 #include "distance.h"
+#include "fbin_file.h"
 
 namespace diskann
 {
@@ -62,22 +63,19 @@ template <typename data_t> void PQDataStore<data_t>::populate_data(const std::st
         aligned_free(_quantized_data);
     }
 
-    uint64_t file_num_points = 0, file_dim = 0;
-    get_bin_metadata(filename, file_num_points, file_dim, offset);
-    this->_capacity = (location_t)file_num_points;
-    this->_dim = file_dim;
-
-    double p_val = std::min(1.0, ((double)MAX_PQ_TRAINING_SET_SIZE / (double)file_num_points));
+    fbin_file_t data_file{filename, 0, MAX_PQ_TRAINING_SET_SIZE};
+    this->_capacity = (location_t)data_file.num_points;
+    this->_dim = data_file.dim;
 
     auto pivots_file = _pq_distance_fn->get_pivot_data_filename(filename);
     auto compressed_file = _pq_distance_fn->get_quantized_vectors_filename(filename);
 
-    generate_quantized_data<data_t>(filename, pivots_file, compressed_file, _distance_metric, p_val, _num_chunks,
+    generate_quantized_data<data_t>(data_file, pivots_file, compressed_file, _distance_metric, _num_chunks,
                                     _pq_distance_fn->is_opq());
 
     // REFACTOR TODO: Not sure of the alignment. Just copying from index.cpp
-    alloc_aligned(((void **)&_quantized_data), file_num_points * _num_chunks * sizeof(uint8_t), 1);
-    copy_aligned_data_from_file<uint8_t>(compressed_file.c_str(), _quantized_data, file_num_points, _num_chunks,
+    alloc_aligned(((void **)&_quantized_data), data_file.num_points * _num_chunks * sizeof(uint8_t), 1);
+    copy_aligned_data_from_file<uint8_t>(compressed_file.c_str(), _quantized_data, data_file.num_points, _num_chunks,
                                          _num_chunks);
 #ifdef EXEC_ENV_OLS
     throw ANNException("load_pq_centroid_bin should not be called when "

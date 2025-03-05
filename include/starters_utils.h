@@ -5,6 +5,7 @@
 
 #include "distance.h"
 #include "diskann_extra_opts.h"
+#include "fbin_file.h"
 
 namespace diskann{
 
@@ -20,7 +21,7 @@ uint32_t create_or_prepend_starters
  std::string& new_data_file);
 
 
-uint32_t create_or_assign_starters (const std::string &data_file_to_use,
+uint32_t create_or_assign_starters (const fbin_file_t& data_file,
                                     const std::string &starters_vecs_path,
                                     const diskann::Metric compareMetric,
                                     size_t R,

@@ -131,28 +131,21 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
 
 void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_t dim,
                                size_t R,
-                               const std::string & data_file_to_use,
+                               const fbin_file_t& data_file,
                                const std::string& out_data_file,
                                bool use_gpu=true)
 {
 
     //TODO do not load all points from data_file_to_use at once.
-
-    size_t base_num, base_dim;
-    float* base_vecs;
-    std::unique_ptr<float[]> base_vecs_guard;
-    diskann::load_bin<float>(data_file_to_use, base_vecs, base_num, base_dim);
-    base_vecs_guard.reset(base_vecs);
-    if (dim != base_dim){
-        throw diskann::ANNException("Starters dim does not match with base vectors dim!", -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
+    std::unique_ptr<float[]> base_vecs_guard = load_vecs_from_data_file(data_file);
+    float* base_vecs = base_vecs_guard.get();
 
 
     std::vector<float> dist(R * starters_num);
     std::vector<int64_t> idxs(R * starters_num);
-    diskann::cout<<"Calculate k="<<R<<" nearest points for "<<starters_num<<" starters among "<<base_num<<" all points"<<std::endl;
+    diskann::cout<<"Calculate k="<<R<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points<<" all points"<<std::endl;
     if (not use_gpu){
-        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, base_num, R, dist.data(), idxs.data());
+        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, data_file.num_points, R, dist.data(), idxs.data());
     }else{
         auto gpu_res = get_faiss_gpu_res();
         int device = faiss::gpu::getCurrentDevice();
@@ -161,7 +154,7 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
         args.k = R;
         args.dims = dim;
         args.vectors = base_vecs;
-        args.numVectors = base_num;
+        args.numVectors = data_file.num_points;
         args.queries = starter_vecs;
         args.numQueries = starters_num;
         args.ignoreOutDistances = true;
@@ -183,7 +176,7 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
     starters_graph.store(out_data_file, starters_num, 0, 0);
 }
 
-uint32_t create_or_assign_starters (const std::string &data_file_to_use,
+uint32_t create_or_assign_starters (const fbin_file_t& data_file,
                                     const std::string &starters_vecs_path,
                                     const diskann::Metric compareMetric,
                                     size_t R,
@@ -195,14 +188,11 @@ uint32_t create_or_assign_starters (const std::string &data_file_to_use,
     //If it exists assign to every starter up to R points from data_file_to_use and save result to the new_data_file.
 
     if (opts.create_n_starters > 0 and !file_exists(starters_vecs_path)){
-        diskann::cout << "Clusterize " << data_file_to_use << " to obtain starter vectors." << std::endl;
-        size_t vec_num, vec_dim;
-        float* train_data;
-        std::unique_ptr<float[]> train_data_guard;
-        diskann::load_bin<float>(data_file_to_use, train_data, vec_num, vec_dim, 0, opts.train_points_limit);
-        train_data_guard.reset(train_data);
+        diskann::cout << "Clusterize " << data_file.path << " to obtain starter vectors." << std::endl;
+        std::unique_ptr<float[]> train_data_guard {load_vecs_from_data_file(data_file)};
+        float* train_data = train_data_guard.get();
         //TODO add timer
-        faiss_clusterize(train_data, vec_num, vec_dim, compareMetric, opts, starters_vecs_path);
+        faiss_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, starters_vecs_path);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< starters_vecs_path<< " file";
         return opts.create_n_starters;
     }else if (file_exists(starters_vecs_path)){
@@ -213,9 +203,9 @@ uint32_t create_or_assign_starters (const std::string &data_file_to_use,
         starter_vecs_guard.reset(starter_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<starters_vecs_path<< std::endl;
         auto out_file = starters_vecs_path + "_graph.bin";
-        assign_points_to_starters(starter_vecs, vec_num, vec_dim, R, data_file_to_use, out_file);
+        assign_points_to_starters(starter_vecs, vec_num, vec_dim, R, data_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
-        <<data_file_to_use<<" and saved to "<<out_file<<std::endl;
+        <<data_file.path<<" and saved to "<<out_file<<std::endl;
         return vec_num;
     }
     return 0;

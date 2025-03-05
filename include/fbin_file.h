@@ -1,0 +1,52 @@
+#pragma once
+
+#include <string>
+#include <cstdint>
+#include <memory>
+
+#include "utils.h"
+#include "pq_common.h"
+#include "diskann_extra_opts.h"
+#include "cached_io.h"
+
+namespace diskann{
+
+struct fbin_file_t{
+    fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0);
+    ~fbin_file_t();
+
+    double p_val()const{
+        return std::min(1.0, (double)points_limit_ / (double)num_points_total_);
+    }
+
+    const std::string path;
+    size_t num_points;
+    size_t dim;
+
+    size_t points_limit_;
+    size_t num_points_total_;
+    bool own_file_ = false;
+
+
+};
+
+inline fbin_file_t create_data_file(const std::string& path, const disk_builder_extra_opts_t& opts){
+
+    size_t points_limit = opts.skip_index_building ? opts.train_points_limit : opts.base_points_limit;
+    size_t hard_limit = opts.skip_index_building ? (size_t)MAX_PQ_TRAINING_SET_SIZE : 0;
+
+    return fbin_file_t {path, points_limit, hard_limit};
+}
+
+std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file,
+                                                      size_t read_blk_size = 64 * 1024 * 1024);
+
+std::unique_ptr<float[]> load_vecs_from_data_file(const fbin_file_t& data_file);
+
+//if data_file.num_points < data_file.num_points_total_ then create new file and copy first num_points to it.
+//Return path and object new file.
+//Created file is temporarily and will be removed at the destruction time of newly created object.
+//Otherwise return data_file.
+fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const std::string& new_file_suffix);
+
+}

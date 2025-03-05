@@ -846,18 +846,13 @@ int generate_pq_data_from_pivots_simplified(const float *data, const size_t num,
 // If the numbber of centers is < 256, it stores as byte vector, else as
 // 4-byte vector in binary format.
 template <typename T>
-int generate_pq_data_from_pivots(const std::string &data_file, uint32_t num_centers, uint32_t num_pq_chunks,
+int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_centers, uint32_t num_pq_chunks,
                                  const std::string &pq_pivots_path, const std::string &pq_compressed_vectors_path,
                                  bool use_opq)
 {
-    size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream base_reader(data_file, read_blk_size);
-    uint32_t npts32;
-    uint32_t basedim32;
-    base_reader.read((char *)&npts32, sizeof(uint32_t));
-    base_reader.read((char *)&basedim32, sizeof(uint32_t));
-    size_t num_points = npts32;
-    size_t dim = basedim32;
+    auto preader = open_cached_ifstream(data_file);
+    size_t num_points = data_file.num_points;
+    size_t dim = data_file.dim;
 
     std::unique_ptr<float[]> full_pivot_data;
     std::unique_ptr<float[]> rotmat_tr;
@@ -933,8 +928,9 @@ int generate_pq_data_from_pivots(const std::string &data_file, uint32_t num_cent
 
     std::ofstream compressed_file_writer(pq_compressed_vectors_path, std::ios::binary);
     uint32_t num_pq_chunks_u32 = num_pq_chunks;
+    uint32_t num32 = num_points;
 
-    compressed_file_writer.write((char *)&num_points, sizeof(uint32_t));
+    compressed_file_writer.write((char *)&num32, sizeof(uint32_t));
     compressed_file_writer.write((char *)&num_pq_chunks_u32, sizeof(uint32_t));
 
     size_t block_size = num_points <= BLOCK_SIZE ? num_points : BLOCK_SIZE;
@@ -964,7 +960,7 @@ int generate_pq_data_from_pivots(const std::string &data_file, uint32_t num_cent
         size_t end_id = (std::min)((block + 1) * block_size, num_points);
         size_t cur_blk_size = end_id - start_id;
 
-        base_reader.read((char *)(block_data_T.get()), sizeof(T) * (cur_blk_size * dim));
+        preader->read((char *)(block_data_T.get()), sizeof(T) * (cur_blk_size * dim));
         diskann::convert_types<T, float>(block_data_T.get(), block_data_tmp.get(), cur_blk_size, dim);
 
         diskann::cout << "Processing points  [" << start_id << ", " << end_id << ").." << std::flush;
@@ -1060,19 +1056,20 @@ int generate_pq_data_from_pivots(const std::string &data_file, uint32_t num_cent
 #ifdef SAVE_INFLATED_PQ
     inflated_file_writer.close();
 #endif
+
     return 0;
 }
 
 template <typename T>
-void generate_disk_quantized_data(const std::string &data_file_to_use, const std::string &disk_pq_pivots_path,
+void generate_disk_quantized_data(const fbin_file_t& data_file, const std::string &disk_pq_pivots_path,
                                   const std::string &disk_pq_compressed_vectors_path, diskann::Metric compareMetric,
-                                  const double p_val, size_t &disk_pq_dims)
+                                  size_t &disk_pq_dims)
 {
     size_t train_size, train_dim;
     float *train_data;
 
     // instantiates train_data with random sample updates train_size
-    gen_random_slice<T>(data_file_to_use.c_str(), p_val, train_data, train_size, train_dim);
+    gen_random_slice<T>(data_file.path, data_file.p_val(), train_data, train_size, train_dim);
     diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
     if (disk_pq_dims > train_dim)
@@ -1082,27 +1079,27 @@ void generate_disk_quantized_data(const std::string &data_file_to_use, const std
     generate_pq_pivots(train_data, train_size, (uint32_t)train_dim, 256, (uint32_t)disk_pq_dims, NUM_KMEANS_REPS_PQ,
                        disk_pq_pivots_path, false);
     if (compareMetric == diskann::Metric::INNER_PRODUCT)
-        generate_pq_data_from_pivots<float>(data_file_to_use, 256, (uint32_t)disk_pq_dims, disk_pq_pivots_path,
+        generate_pq_data_from_pivots<float>(data_file, 256, (uint32_t)disk_pq_dims, disk_pq_pivots_path,
                                             disk_pq_compressed_vectors_path);
     else
-        generate_pq_data_from_pivots<T>(data_file_to_use, 256, (uint32_t)disk_pq_dims, disk_pq_pivots_path,
+        generate_pq_data_from_pivots<T>(data_file, 256, (uint32_t)disk_pq_dims, disk_pq_pivots_path,
                                         disk_pq_compressed_vectors_path);
 
     delete[] train_data;
 }
 
 template <typename T>
-void generate_quantized_data(const std::string &data_file_to_use, const std::string &pq_pivots_path,
+void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq_pivots_path,
                              const std::string &pq_compressed_vectors_path, diskann::Metric compareMetric,
-                             const double p_val, const size_t num_pq_chunks, const bool use_opq,
-                             const std::string &codebook_prefix)
+                             const size_t num_pq_chunks, const bool use_opq,
+                             const std::string &codebook_prefix, bool skip_encoding)
 {
     size_t train_size, train_dim;
     float *train_data;
     if (!file_exists(pq_pivots_path))
     {
         // instantiates train_data with random sample updates train_size
-        gen_random_slice<T>(data_file_to_use.c_str(), p_val, train_data, train_size, train_dim);
+        gen_random_slice<T>(data_file.path, data_file.p_val(), train_data, train_size, train_dim);
         diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = true;
@@ -1127,63 +1124,63 @@ void generate_quantized_data(const std::string &data_file_to_use, const std::str
     {
         diskann::cout << "Skip Training with predefined pivots in: " << pq_pivots_path << std::endl;
     }
-    generate_pq_data_from_pivots<T>(data_file_to_use, NUM_PQ_CENTROIDS, (uint32_t)num_pq_chunks, pq_pivots_path,
-                                    pq_compressed_vectors_path, use_opq);
+    if (not skip_encoding) {
+        generate_pq_data_from_pivots<T>(data_file, NUM_PQ_CENTROIDS, (uint32_t)num_pq_chunks, pq_pivots_path,
+                                        pq_compressed_vectors_path, use_opq);
+    }
+
 }
 
 // Instantations of supported templates
 
-template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<int8_t>(const std::string &data_file, uint32_t num_centers,
+template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<int8_t>(const fbin_file_t& data_file, uint32_t num_centers,
                                                                     uint32_t num_pq_chunks,
                                                                     const std::string &pq_pivots_path,
                                                                     const std::string &pq_compressed_vectors_path,
                                                                     bool use_opq);
-template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<uint8_t>(const std::string &data_file, uint32_t num_centers,
+template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<uint8_t>(const fbin_file_t& data_file, uint32_t num_centers,
                                                                      uint32_t num_pq_chunks,
                                                                      const std::string &pq_pivots_path,
                                                                      const std::string &pq_compressed_vectors_path,
                                                                      bool use_opq);
-template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<float>(const std::string &data_file, uint32_t num_centers,
+template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<float>(const fbin_file_t& data_file, uint32_t num_centers,
                                                                    uint32_t num_pq_chunks,
                                                                    const std::string &pq_pivots_path,
                                                                    const std::string &pq_compressed_vectors_path,
                                                                    bool use_opq);
 
-template DISKANN_DLLEXPORT void generate_disk_quantized_data<int8_t>(const std::string &data_file_to_use,
+template DISKANN_DLLEXPORT void generate_disk_quantized_data<int8_t>(const fbin_file_t& data_file,
                                                                      const std::string &disk_pq_pivots_path,
                                                                      const std::string &disk_pq_compressed_vectors_path,
-                                                                     diskann::Metric compareMetric, const double p_val,
-                                                                     size_t &disk_pq_dims);
+                                                                     diskann::Metric compareMetric, size_t &disk_pq_dims);
 
 template DISKANN_DLLEXPORT void generate_disk_quantized_data<uint8_t>(
-    const std::string &data_file_to_use, const std::string &disk_pq_pivots_path,
-    const std::string &disk_pq_compressed_vectors_path, diskann::Metric compareMetric, const double p_val,
-    size_t &disk_pq_dims);
+    const fbin_file_t& data_file, const std::string &disk_pq_pivots_path,
+    const std::string &disk_pq_compressed_vectors_path, diskann::Metric compareMetric, size_t &disk_pq_dims);
 
-template DISKANN_DLLEXPORT void generate_disk_quantized_data<float>(const std::string &data_file_to_use,
+template DISKANN_DLLEXPORT void generate_disk_quantized_data<float>(const fbin_file_t& data_file,
                                                                     const std::string &disk_pq_pivots_path,
                                                                     const std::string &disk_pq_compressed_vectors_path,
-                                                                    diskann::Metric compareMetric, const double p_val,
-                                                                    size_t &disk_pq_dims);
+                                                                    diskann::Metric compareMetric, size_t &disk_pq_dims);
 
-template DISKANN_DLLEXPORT void generate_quantized_data<int8_t>(const std::string &data_file_to_use,
+template DISKANN_DLLEXPORT void generate_quantized_data<int8_t>(const fbin_file_t& data_file,
                                                                 const std::string &pq_pivots_path,
                                                                 const std::string &pq_compressed_vectors_path,
-                                                                diskann::Metric compareMetric, const double p_val,
+                                                                diskann::Metric compareMetric,
                                                                 const size_t num_pq_chunks, const bool use_opq,
-                                                                const std::string &codebook_prefix);
+                                                                const std::string &codebook_prefix, bool skip_encoding);
 
-template DISKANN_DLLEXPORT void generate_quantized_data<uint8_t>(const std::string &data_file_to_use,
+template DISKANN_DLLEXPORT void generate_quantized_data<uint8_t>(const fbin_file_t& data_file,
                                                                  const std::string &pq_pivots_path,
                                                                  const std::string &pq_compressed_vectors_path,
-                                                                 diskann::Metric compareMetric, const double p_val,
+                                                                 diskann::Metric compareMetric,
                                                                  const size_t num_pq_chunks, const bool use_opq,
-                                                                 const std::string &codebook_prefix);
+                                                                 const std::string &codebook_prefix, bool skip_encoding);
 
-template DISKANN_DLLEXPORT void generate_quantized_data<float>(const std::string &data_file_to_use,
+template DISKANN_DLLEXPORT void generate_quantized_data<float>(const fbin_file_t& data_file,
                                                                const std::string &pq_pivots_path,
                                                                const std::string &pq_compressed_vectors_path,
-                                                               diskann::Metric compareMetric, const double p_val,
+                                                               diskann::Metric compareMetric,
                                                                const size_t num_pq_chunks, const bool use_opq,
-                                                               const std::string &codebook_prefix);
+                                                               const std::string &codebook_prefix, bool skip_encoding);
 } // namespace diskann

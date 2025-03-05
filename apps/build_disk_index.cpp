@@ -77,6 +77,11 @@ int main(int argc, char **argv)
         optional_configs.add_options()("skip_index_building", po::bool_switch()->default_value(false),
                                        "Only train index/encoder on data.");
 
+        optional_configs.add_options()("base_points_limit",
+                                       po::value<size_t>(&extra_opts.base_points_limit)->default_value(extra_opts.base_points_limit),
+                                       "Load only base_points_limit from base data. If 0 load all data.");
+
+
         optional_configs.add_options()("num_threads,T",
                                        po::value<uint32_t>(&num_threads)->default_value(omp_get_num_procs()),
                                        program_options_utils::NUMBER_THREADS_DESCRIPTION);

@@ -167,7 +167,7 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
 }
 
 void dispatch_index_building (const disk_builder_extra_opts_t& opts,
-                              const std::string &data_file_to_use,
+                              const fbin_file_t& data_file,
                               const Metric compareMetric,
                               const IndexWriteParameters& params,
                               const std::string& index_out_path)
@@ -176,30 +176,27 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
         throw std::runtime_error("FaissIndexBuilding: Inner_product is not supported for now!");
     }
 
-    size_t num_vecs, vec_dim;
-    float* base_data;
-    std::unique_ptr<float[]> base_data_guard;
-    diskann::load_bin<float>(data_file_to_use, base_data, num_vecs, vec_dim);
-    base_data_guard.reset(base_data);
+    std::unique_ptr<float[]> base_data_guard = load_vecs_from_data_file(data_file);
+    float* base_data = base_data_guard.get();
 
-    InMemGraphStore graph(num_vecs, params.max_degree);
+    InMemGraphStore graph(data_file.num_points, params.max_degree);
 
     uint32_t entry_point;
     if (opts.graph == "hnsw") {
-        diskann::cout << "Build HNSW index from " << data_file_to_use << std::endl;
+        diskann::cout << "Build HNSW index from " << data_file.path << std::endl;
 
-        build_hnsw_index(base_data, num_vecs, vec_dim, compareMetric, opts,
+        build_hnsw_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
                          params, entry_point, graph);
     }else if(opts.graph == "nsg"){
-        diskann::cout << "Build NSG index from " << data_file_to_use << std::endl;
-        build_nsg_index(base_data, num_vecs, vec_dim, compareMetric, opts,
+        diskann::cout << "Build NSG index from " << data_file.path << std::endl;
+        build_nsg_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
                         params, entry_point, graph);
     }
     else{
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
     }
 
-    graph.store(index_out_path, num_vecs, 0, entry_point);
+    graph.store(index_out_path, data_file.num_points, 0, entry_point);
 
 
 }

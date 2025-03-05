@@ -110,35 +110,27 @@ int train_mcq(float* train_data,
 
 }
 
-int encode_vecs_with_mcq(const std::string &data_file,
+int encode_vecs_with_mcq(const fbin_file_t& data_file,
                          const std::string &mcq_path,
                          const std::string &mcq_compressed_vectors_path,
                          const std::string& faiss_factory_str)
 {
 
-    size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream base_reader(data_file, read_blk_size);
-    uint32_t npts32;
-    uint32_t basedim32;
-    base_reader.read((char *)&npts32, sizeof(uint32_t));
-    base_reader.read((char *)&basedim32, sizeof(uint32_t));
-    size_t num_points = npts32;
-    size_t dim = basedim32;
-
+    auto preader = open_cached_ifstream(data_file);
 
     std::string mcq_meta_path = mcq_path + ".meta";
 
     if (!file_exists(mcq_path) or !file_exists(mcq_meta_path)){
-        std::cout << "ERROR: faiss MCQ file not found" << std::endl;
+        diskann::cerr << "ERROR: faiss MCQ file not found" << std::endl;
         throw diskann::ANNException("faiss MCQ file not found", -1);
     }
     size_t temp, mcq_dim, compressed_vec_size;
 
     get_bin_metadata(mcq_meta_path, compressed_vec_size, mcq_dim);
 
-    if (mcq_dim != dim) {
-        diskann::cout << "Error reading mcq meta file " << mcq_path
-        << ", file_dim = " << mcq_dim << " but expecting " << dim
+    if (mcq_dim != data_file.dim) {
+        diskann::cerr << "Error reading mcq meta file " << mcq_path
+        << ", file_dim = " << mcq_dim << " but expecting " << data_file.dim
         << " dimensions.";
         throw diskann::ANNException("Error reading mcq meta file.", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
@@ -148,9 +140,9 @@ int encode_vecs_with_mcq(const std::string &data_file,
     diskann::load_bin<float>(mcq_meta_path, cd, temp, mcq_dim, 8);
     centroid.reset(cd);
 
-    if ((mcq_dim != dim) || (temp != 1)){
-        diskann::cout << "Error reading mcq meta file " << mcq_path << ". file_dim  = " << mcq_dim
-        << ", file_cols = " << temp << " but expecting " << dim << " entries in 1 dimension.";
+    if ((mcq_dim != data_file.dim) || (temp != 1)){
+        diskann::cerr << "Error reading mcq meta file " << mcq_path << ". file_dim  = " << mcq_dim
+        << ", file_cols = " << temp << " but expecting " << data_file.dim << " entries in 1 dimension.";
         throw diskann::ANNException("Error reading mcq meta file.", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 
@@ -160,29 +152,29 @@ int encode_vecs_with_mcq(const std::string &data_file,
 
     diskann::cout << "Loaded mcq meta information" << std::endl;
 
-    size_t block_size = num_points <= BLOCK_SIZE ? num_points : BLOCK_SIZE;
+    size_t block_size = data_file.num_points <= BLOCK_SIZE ? data_file.num_points : BLOCK_SIZE;
     if (faiss_factory_str == "qinco"){
         block_size = 10000;
     }
 
-    std::vector<float> block_data_float(block_size * dim);
+    std::vector<float> block_data_float(block_size * data_file.dim);
 
-    size_t num_blocks = DIV_ROUND_UP(num_points, block_size);
+    size_t num_blocks = DIV_ROUND_UP(data_file.num_points, block_size);
 
     Timer timer;
     for (size_t block = 0; block < num_blocks; block++){
         size_t start_id = block * block_size;
-        size_t end_id = (std::min)((block + 1) * block_size, num_points);
+        size_t end_id = (std::min)((block + 1) * block_size, data_file.num_points);
         size_t cur_blk_size = end_id - start_id;
 
-        base_reader.read((char *)(block_data_float.data()), sizeof(float) * (cur_blk_size * dim));
+        preader->read((char *)(block_data_float.data()), sizeof(float) * (cur_blk_size * data_file.dim));
         // diskann::convert_types<T, float>(block_data_T.get(), block_data_tmp.get(), cur_blk_size, dim);
 
         diskann::cout << "Processing points  [" << start_id << ", " << end_id << ").." << std::flush;
 
         for (size_t p = 0; p < cur_blk_size; p++) {
-            for (uint64_t d = 0; d < dim; d++) {
-                block_data_float[p * dim + d] -= centroid[d];
+            for (uint64_t d = 0; d < data_file.dim; d++) {
+                block_data_float[p * data_file.dim + d] -= centroid[d];
             }
         }
         index->add(cur_blk_size, block_data_float.data());
@@ -193,19 +185,17 @@ int encode_vecs_with_mcq(const std::string &data_file,
     faiss::write_index(index.get(), mcq_compressed_vectors_path.c_str());
     return 0;
 
- 
 }
 
 
 
 template <typename T>
-void generate_mcq_data(const std::string &data_file_to_use,
-                       const std::string &mcq_path,
-                       const std::string &mcq_compressed_vectors_path,
-                       const diskann::Metric compareMetric,
-                       const double p_val,
-                       const std::string& faiss_factory_str,
-                       bool skip_encoding)
+void faiss_generate_mcq_data(const fbin_file_t& data_file,
+                             const std::string &mcq_path,
+                             const std::string &mcq_compressed_vectors_path,
+                             const diskann::Metric compareMetric,
+                             const std::string& faiss_factory_str,
+                             bool skip_encoding)
 {
 
     size_t train_size, train_dim;
@@ -214,7 +204,7 @@ void generate_mcq_data(const std::string &data_file_to_use,
     if (!file_exists(mcq_path))
     {
         // instantiates train_data with random sample updates train_size
-        gen_random_slice<T>(data_file_to_use.c_str(), p_val, train_data, train_size, train_dim);
+        gen_random_slice<T>(data_file.path.c_str(), data_file.p_val(), train_data, train_size, train_dim);
         diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = false;
@@ -237,7 +227,7 @@ void generate_mcq_data(const std::string &data_file_to_use,
         diskann::cout << "Skip Training with predefined pivots in: " << mcq_path << std::endl;
     }
     if (!skip_encoding) {
-        encode_vecs_with_mcq(data_file_to_use, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
+        encode_vecs_with_mcq(data_file, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
     }
 
 
@@ -245,27 +235,24 @@ void generate_mcq_data(const std::string &data_file_to_use,
 }
 
 
-template void generate_mcq_data<float>(const std::string &data_file_to_use,
-                                       const std::string &mcq_pivots_path,
-                                       const std::string &mcq_compressed_vectors_path,
-                                       const diskann::Metric compareMetric,
-                                       const double p_val,
-                                       const std::string& faiss_factory_str,
-                                       bool skip_encoding);
+template void faiss_generate_mcq_data<float>(const fbin_file_t& data_file,
+                                             const std::string &mcq_pivots_path,
+                                             const std::string &mcq_compressed_vectors_path,
+                                             const diskann::Metric compareMetric,
+                                             const std::string& faiss_factory_str,
+                                             bool skip_encoding);
 
-template void generate_mcq_data<uint8_t>(const std::string &data_file_to_use,
-                                         const std::string &mcq_pivots_path,
-                                         const std::string &mcq_compressed_vectors_path,
-                                         const diskann::Metric compareMetric,
-                                         const double p_val,
-                                         const std::string& faiss_factory_str,
-                                         bool skip_encoding);
-template void generate_mcq_data<int8_t>(const std::string &data_file_to_use,
-                                        const std::string &mcq_pivots_path,
-                                        const std::string &mcq_compressed_vectors_path,
-                                        const diskann::Metric compareMetric,
-                                        const double p_val,
-                                        const std::string& faiss_factory_str,
-                                        bool skip_encoding);
+template void faiss_generate_mcq_data<uint8_t>(const fbin_file_t& data_file,
+                                               const std::string &mcq_pivots_path,
+                                               const std::string &mcq_compressed_vectors_path,
+                                               const diskann::Metric compareMetric,
+                                               const std::string& faiss_factory_str,
+                                               bool skip_encoding);
+template void faiss_generate_mcq_data<int8_t>(const fbin_file_t& data_file,
+                                              const std::string &mcq_pivots_path,
+                                              const std::string &mcq_compressed_vectors_path,
+                                              const diskann::Metric compareMetric,
+                                              const std::string& faiss_factory_str,
+                                              bool skip_encoding);
 
 }

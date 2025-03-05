@@ -5,6 +5,7 @@
 
 #include "utils.h"
 #include "pq_common.h"
+#include "fbin_file.h"
 
 namespace diskann
 {
@@ -71,7 +72,7 @@ DISKANN_DLLEXPORT int generate_pq_pivots_simplified(const float *train_data, siz
                                                     size_t num_pq_chunks, std::vector<float> &pivot_data_vector);
 
 template <typename T>
-int generate_pq_data_from_pivots(const std::string &data_file, unsigned num_centers, unsigned num_pq_chunks,
+int generate_pq_data_from_pivots(const fbin_file_t& data_file, unsigned num_centers, unsigned num_pq_chunks,
                                  const std::string &pq_pivots_path, const std::string &pq_compressed_vectors_path,
                                  bool use_opq = false);
 
@@ -81,13 +82,13 @@ DISKANN_DLLEXPORT int generate_pq_data_from_pivots_simplified(const float *data,
                                                               std::vector<uint8_t> &pq);
 
 template <typename T>
-void generate_disk_quantized_data(const std::string &data_file_to_use, const std::string &disk_pq_pivots_path,
+void generate_disk_quantized_data(const fbin_file_t& data_file, const std::string &disk_pq_pivots_path,
                                   const std::string &disk_pq_compressed_vectors_path,
-                                  const diskann::Metric compareMetric, const double p_val, size_t &disk_pq_dims);
+                                  const diskann::Metric compareMetric, size_t &disk_pq_dims);
 
 template <typename T>
-void generate_quantized_data(const std::string &data_file_to_use, const std::string &pq_pivots_path,
+void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq_pivots_path,
                              const std::string &pq_compressed_vectors_path, const diskann::Metric compareMetric,
-                             const double p_val, const uint64_t num_pq_chunks, const bool use_opq,
-                             const std::string &codebook_prefix = "");
+                             const uint64_t num_pq_chunks, const bool use_opq,
+                             const std::string &codebook_prefix = "", bool skip_encoding=false);
 } // namespace diskann
