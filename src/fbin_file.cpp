@@ -2,8 +2,8 @@
 
 namespace diskann{
 
-fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, const size_t hard_limit)
-:path(path), points_limit_(points_limit)
+fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, const size_t hard_limit, bool own_file)
+:path(path), points_limit_(points_limit), own_file_(own_file)
 {
     if(points_limit and hard_limit)
         points_limit_ = std::min(points_limit, hard_limit);
@@ -54,7 +54,7 @@ std::unique_ptr<float[]> load_vecs_from_data_file(const fbin_file_t& data_file)
     return vecs_guard;
 }
 
-fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const std::string& new_file_suffix)
+fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const std::string& new_file_path)
 {
     if (data_file.num_points == data_file.num_points_total_){
         return data_file;
@@ -63,9 +63,8 @@ fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const s
     constexpr size_t read_blk_size = 64 * 1024 * 1024;
     auto preader = open_cached_ifstream(data_file, read_blk_size);
 
-    std::string new_path = data_file.path + new_file_suffix;
-    diskann::cout<<"Create temp file: "<< new_path<<" with "<< data_file.num_points <<" from "<<data_file.num_points_total_<<std::endl;
-    cached_ofstream base_writer(new_path, read_blk_size);
+    diskann::cout<<"Create temp file: "<< new_file_path<<" with "<< data_file.num_points <<" from "<<data_file.num_points_total_<<std::endl;
+    cached_ofstream base_writer(new_file_path, read_blk_size);
 
     base_writer.write((char*)&data_file.num_points, sizeof(uint32_t));
     base_writer.write((char*)&data_file.dim, sizeof(uint32_t));
@@ -84,9 +83,7 @@ fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const s
     }
     base_writer.close();
 
-    fbin_file_t temp{new_path};
-    temp.own_file_ = true;
-    return temp;
+    return fbin_file_t{new_file_path, 0, 0, true};
 }
 
 }

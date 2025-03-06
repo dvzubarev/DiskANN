@@ -12,7 +12,7 @@
 namespace diskann{
 
 struct fbin_file_t{
-    fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0);
+    explicit fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
     ~fbin_file_t();
 
     double p_val()const{
@@ -47,6 +47,6 @@ std::unique_ptr<float[]> load_vecs_from_data_file(const fbin_file_t& data_file);
 //Return path and object new file.
 //Created file is temporarily and will be removed at the destruction time of newly created object.
 //Otherwise return data_file.
-fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const std::string& new_file_suffix);
+fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const std::string& new_file_path);
 
 }

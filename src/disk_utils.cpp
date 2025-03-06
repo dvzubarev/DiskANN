@@ -1358,7 +1358,9 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
         //build couldn't work only with part of the base file.
         //If we only need first N points from base, create temporary file, which contains those N points,
         //otherwise use the original file.
-        auto temp_data_file = maybe_create_temp_compact_file(data_file, "_base_temp");
+
+        auto temp_path = index_prefix_path + "_temp_base.fbin";
+        auto temp_data_file = maybe_create_temp_compact_file(data_file, temp_path);
         diskann::cout << timer.elapsed_seconds_for_step("Creating temp base file") << std::endl;
         timer.reset();
 
