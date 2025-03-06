@@ -12,7 +12,7 @@
 namespace diskann{
 
 struct fbin_file_t{
-    explicit fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
+    fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
     ~fbin_file_t();
 
     double p_val()const{
