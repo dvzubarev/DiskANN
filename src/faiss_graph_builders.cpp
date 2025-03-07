@@ -166,6 +166,23 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
 
 }
 
+void print_graph_stat(const InMemGraphStore& graph, size_t num_points)
+{
+    size_t max = 0, min = SIZE_MAX, total = 0, less2cnt = 0;
+    for (size_t i = 0; i < num_points; i++)
+    {
+        const auto &pool = graph.get_neighbours((location_t)i);
+        max = std::max(max, pool.size());
+        min = std::min(min, pool.size());
+        total += pool.size();
+        if (pool.size() < 2)
+            less2cnt++;
+    }
+    diskann::cout << "Index built with degree: max:" << max
+                  << "  avg:" << (float)total / (float)(num_points)
+                  << "  min:" << min << "  count(deg<2):" << less2cnt << std::endl;
+}
+
 void dispatch_index_building (const disk_builder_extra_opts_t& opts,
                               const fbin_file_t& data_file,
                               const Metric compareMetric,
@@ -195,6 +212,8 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
     else{
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
     }
+
+    print_graph_stat(graph, data_file.num_points);
 
     graph.store(index_out_path, data_file.num_points, 0, entry_point);
 
