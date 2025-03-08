@@ -3,6 +3,8 @@
 #include <string>
 #include <cstdint>
 
+#include "defaults.h"
+
 namespace diskann {
 
 struct disk_builder_extra_opts_t{
@@ -22,9 +24,14 @@ struct disk_builder_extra_opts_t{
 
     //graph options
     std::string graph = "vamana";
+    //nsg
     bool graph_nsg_use_gpu = false;
     size_t graph_nsg_query_mem_limit = 0;
     size_t graph_nsg_vec_mem_limit = 0;
+
+    //vamana
+    bool graph_vamana_unsaturate = false;
+    float graph_vamana_alpha = defaults::ALPHA;
 };
 
 } // namespace diskann

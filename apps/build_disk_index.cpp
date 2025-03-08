@@ -67,6 +67,12 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_nsg_vec_mem_limit",
                                        po::value<size_t>(&extra_opts.graph_nsg_vec_mem_limit)->default_value(extra_opts.graph_nsg_vec_mem_limit),
                                        "When graph_nsg_use_gpu is true, set limit to the memory usage by database vectors.");
+        optional_configs.add_options()("graph_vamana_unsaturate",
+                                       po::bool_switch()->default_value(false),
+                                       "Do not saturate vamana graph at build time.");
+        optional_configs.add_options()("graph_vamana_alpha",
+                                       po::value<float>(&extra_opts.graph_vamana_alpha)->default_value(extra_opts.graph_vamana_alpha),
+                                       "Pruning parameter alpha.");
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
@@ -134,6 +140,8 @@ int main(int argc, char **argv)
             extra_opts.skip_index_building = true;
         if (vm["graph_nsg_use_gpu"].as<bool>())
             extra_opts.graph_nsg_use_gpu = true;
+        if (vm["graph_vamana_unsaturate"].as<bool>())
+            extra_opts.graph_vamana_unsaturate = true;
 
     }
     catch (const std::exception &ex)

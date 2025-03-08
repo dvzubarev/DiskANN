@@ -77,7 +77,8 @@ DISKANN_DLLEXPORT std::string preprocess_base_file(const std::string &infile, co
                                                    diskann::Metric &distMetric);
 
 template <typename T, typename LabelT = uint32_t>
-DISKANN_DLLEXPORT int build_merged_vamana_index(std::string base_file, diskann::Metric _compareMetric, uint32_t L,
+DISKANN_DLLEXPORT int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
+                                                std::string base_file, diskann::Metric _compareMetric, uint32_t L,
                                                 uint32_t R, double sampling_rate, double ram_budget,
                                                 std::string mem_index_path, std::string medoids_file,
                                                 std::string centroids_file, size_t build_pq_bytes, bool use_opq,
