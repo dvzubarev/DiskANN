@@ -9,7 +9,7 @@
 #include "faiss_gpu_utils.h"
 #include "utils.h"
 #include "timer.h"
-#include "in_mem_graph_store.h"
+
 
 
 
@@ -166,7 +166,7 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
 
 }
 
-void print_graph_stat(const InMemGraphStore& graph, size_t num_points)
+void print_graph_stat(const InMemGraphStore& graph, size_t num_points, const std::string& log_prefix)
 {
     size_t max = 0, min = SIZE_MAX, total = 0, less2cnt = 0;
     for (size_t i = 0; i < num_points; i++)
@@ -178,7 +178,7 @@ void print_graph_stat(const InMemGraphStore& graph, size_t num_points)
         if (pool.size() < 2)
             less2cnt++;
     }
-    diskann::cout << "Index built with degree: max:" << max
+    diskann::cout<<log_prefix << ": max:" << max
                   << "  avg:" << (float)total / (float)(num_points)
                   << "  min:" << min << "  count(deg<2):" << less2cnt << std::endl;
 }
@@ -213,7 +213,7 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
     }
 
-    print_graph_stat(graph, data_file.num_points);
+    print_graph_stat(graph, data_file.num_points, "Index built with degree");
 
     graph.store(index_out_path, data_file.num_points, 0, entry_point);
 

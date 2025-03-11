@@ -12,6 +12,8 @@
 
 
 #include "in_mem_graph_store.h"
+#include "faiss_graph_builders.h"
+
 
 namespace diskann{
 
@@ -42,7 +44,6 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     }catch(const std::exception& e){
         diskann::cerr<<"Unexpected error while clustering:"<<e.what()<<std::endl;
         throw diskann::ANNException("Clustering fatal error", -1, __FUNCSIG__, __FILE__, __LINE__);
-        return;
     }
 
     diskann::save_bin(out_file, kMeans.centroids.data(), opts.create_n_starters, dim);
@@ -128,8 +129,80 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
 
 }
 
+//It holds distances between current starter and all its neighbours.
+//Also this helper is used to calculate distances between neighbours.
+struct prune_helper_t
+{
 
-void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_t dim,
+    prune_helper_t(float* data, size_t dim, std::span<float> cur_starter_dists)
+    : data_(data), dim_(dim), dists_(cur_starter_dists)
+    {
+        assert(std::is_sorted(dists_.begin(), dists_.end()));
+    }
+
+    float get_nn_dist(size_t nn_idx)const
+    {
+        return dists_[nn_idx];
+    }
+
+    float dist_between_nns(size_t base_idx1, size_t base_idx2)const
+    {
+        float dist;
+        faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1, data_ + base_idx2, dim_, 1);
+        return dist;
+    }
+
+    float* data_;
+    std::span<float> dists_;
+    size_t dim_;
+
+};
+
+//adapted from index::occlude_list
+std::vector<location_t> prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R, float alpha = 1.2){
+    if (pool.size() == 0)
+        return std::vector<location_t>();
+
+
+    std::vector<location_t> result;
+    std::vector<float> occlude_factor;
+    // Initialize occlude_factor to pool.size() many 0.0f values for correctness
+    occlude_factor.insert(occlude_factor.end(), pool.size(), 0.0f);
+
+    float cur_alpha = 1;
+    while (cur_alpha <= alpha && result.size() < R)
+    {
+        for (auto iter = pool.begin(); result.size() < R && iter != pool.end(); ++iter)
+        {
+            if (occlude_factor[iter - pool.begin()] > cur_alpha)
+            {
+                continue;
+            }
+            // Set the entry to float::max so that is not considered again
+            occlude_factor[iter - pool.begin()] = std::numeric_limits<float>::max();
+
+            result.push_back(*iter);
+
+            // Update occlude factor for points from iter+1 to pool.end()
+            for (auto iter2 = iter + 1; iter2 != pool.end(); iter2++)
+            {
+                auto t = iter2 - pool.begin();
+                if (occlude_factor[t] > alpha)
+                    continue;
+                float djk = ph.dist_between_nns(*iter2, *iter);
+                occlude_factor[t] = (djk == 0) ? std::numeric_limits<float>::max()
+                                               : std::max(occlude_factor[t], ph.get_nn_dist(t) / djk);
+            }
+        }
+        cur_alpha *= 1.2f;
+    }
+    return result;
+
+}
+
+
+void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
+                               float* starter_vecs, size_t starters_num, uint32_t dim,
                                size_t R,
                                const fbin_file_t& data_file,
                                const std::string& out_data_file,
@@ -141,24 +214,28 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
     float* base_vecs = base_vecs_guard.get();
 
 
-    std::vector<float> dist(R * starters_num);
-    std::vector<int64_t> idxs(R * starters_num);
-    diskann::cout<<"Calculate k="<<R<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points<<" all points"<<std::endl;
+    size_t C = opts.starters_nns_max_cands;
+    std::vector<float> dist(C * starters_num);
+    std::vector<int64_t> idxs(C * starters_num);
+
+    if( C < R ){
+        throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    diskann::cout<<"Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points<<" all points"<<std::endl;
     if (not use_gpu){
-        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, data_file.num_points, R, dist.data(), idxs.data());
+        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, data_file.num_points, C, dist.data(), idxs.data());
     }else{
         auto gpu_res = get_faiss_gpu_res();
         int device = faiss::gpu::getCurrentDevice();
 
         faiss::gpu::GpuDistanceParams args;
-        args.k = R;
+        args.k = C;
         args.dims = dim;
         args.vectors = base_vecs;
         args.numVectors = data_file.num_points;
         args.queries = starter_vecs;
         args.numQueries = starters_num;
-        args.ignoreOutDistances = true;
-        //It seems we still have to pass some buffer although ignoreOutDistances is set.
         args.outDistances = dist.data();
         args.outIndices = idxs.data();
         args.device = device;
@@ -168,10 +245,19 @@ void assign_points_to_starters(float* starter_vecs, size_t starters_num, uint32_
 
     InMemGraphStore starters_graph(starters_num, R);
     for (auto i=0; i < starters_num; ++i){
-        //assume that all ids fit into uint32.
-        starters_graph.set_neighbours(i, std::span((location_t*)(idxs.data() + i * R),
-                                                   (location_t*)(idxs.data()+(i+1)*R)));
+
+        std::vector<location_t> nns;
+        if (opts.starters_nns_prune_alpha >= 1) {
+            prune_helper_t ph(base_vecs, data_file.dim, std::span(dist.data() + i * C, dist.data()+(i+1)*C));
+            nns = prune_starter_nns(std::span(idxs.data() + i * C, idxs.data()+(i+1)*C), ph, R, opts.starters_nns_prune_alpha);
+        }else{
+            //assume that all ids fit into uint32.
+            nns.assign((location_t*)(idxs.data() + i * C), (location_t*)(idxs.data()+ R + i*C));
+        }
+
+        starters_graph.set_neighbours(i, nns);
     }
+    print_graph_stat(starters_graph, starters_num, "Starters built with degree");
 
     starters_graph.store(out_data_file, starters_num, 0, 0);
 }
@@ -203,7 +289,7 @@ uint32_t create_or_assign_starters (const fbin_file_t& data_file,
         starter_vecs_guard.reset(starter_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<starters_vecs_path<< std::endl;
         auto out_file = starters_vecs_path + "_graph.bin";
-        assign_points_to_starters(starter_vecs, vec_num, vec_dim, R, data_file, out_file);
+        assign_points_to_starters(opts, starter_vecs, vec_num, vec_dim, R, data_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;
         return vec_num;
