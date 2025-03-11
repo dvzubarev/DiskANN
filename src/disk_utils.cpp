@@ -1404,11 +1404,15 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     }
     diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
 
-    double ten_percent_points = std::ceil(data_file.num_points * 0.1);
-    double num_sample_points =
-        ten_percent_points > MAX_SAMPLE_POINTS_FOR_WARMUP ? MAX_SAMPLE_POINTS_FOR_WARMUP : ten_percent_points;
-    double sample_sampling_rate = num_sample_points / data_file.num_points_total_;
-    gen_random_slice<T>(data_file_to_use.c_str(), sample_base_prefix, sample_sampling_rate);
+    if (extra_opts.generate_sample_from_base) {
+        double ten_percent_points = std::ceil(data_file.num_points * 0.1);
+        double num_sample_points =
+            ten_percent_points > MAX_SAMPLE_POINTS_FOR_WARMUP ? MAX_SAMPLE_POINTS_FOR_WARMUP : ten_percent_points;
+        double sample_sampling_rate = num_sample_points / data_file.num_points_total_;
+        gen_random_slice<T>(data_file_to_use.c_str(), sample_base_prefix, sample_sampling_rate);
+    }
+
+
     if (use_filters)
     {
         copy_file(labels_file_to_use, disk_labels_file);

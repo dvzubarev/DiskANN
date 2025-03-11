@@ -16,6 +16,7 @@ struct disk_builder_extra_opts_t{
 
     //When true only train index/encoders on provided data.
     bool skip_index_building = false;
+    bool generate_sample_from_base = false;
 
     size_t train_points_limit = 1'000'000;
 

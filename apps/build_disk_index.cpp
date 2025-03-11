@@ -82,6 +82,8 @@ int main(int argc, char **argv)
                                        "Load only train_points_limit from training data.");
         optional_configs.add_options()("skip_index_building", po::bool_switch()->default_value(false),
                                        "Only train index/encoder on data.");
+        optional_configs.add_options()("generate_sample_from_base", po::bool_switch()->default_value(false),
+                                       "One use of a sample is to warmup caches at the search time.");
 
         optional_configs.add_options()("base_points_limit",
                                        po::value<size_t>(&extra_opts.base_points_limit)->default_value(extra_opts.base_points_limit),
@@ -138,6 +140,8 @@ int main(int argc, char **argv)
             use_opq = true;
         if (vm["skip_index_building"].as<bool>())
             extra_opts.skip_index_building = true;
+        if (vm["generate_sample_from_base"].as<bool>())
+            extra_opts.generate_sample_from_base = true;
         if (vm["graph_nsg_use_gpu"].as<bool>())
             extra_opts.graph_nsg_use_gpu = true;
         if (vm["graph_vamana_unsaturate"].as<bool>())
