@@ -257,7 +257,10 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
             nns = prune_starter_nns(std::span(idxs.data() + i * C, idxs.data()+(i+1)*C), ph, R, opts.starters_nns_prune_alpha);
         }else{
             //assume that all ids fit into uint32.
-            nns.assign((location_t*)(idxs.data() + i * C), (location_t*)(idxs.data()+ R + i*C));
+            nns.resize(R);
+            std::transform(idxs.data() + i * C, idxs.data() + R + i * C, nns.begin(),
+                           [](int64_t idx){ return static_cast<uint32_t>(idx);});
+
         }
 
         starters_graph.set_neighbours(i, nns);
