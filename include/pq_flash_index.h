@@ -34,6 +34,8 @@ struct search_extra_args{
     std::span<int64_t> starter_idxs;
     std::span<float> starter_dists;
 
+    size_t starters_max_degree;
+
 };
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex

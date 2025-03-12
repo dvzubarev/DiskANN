@@ -84,6 +84,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("starters_nns_max_cands",
                                        po::value<uint32_t>(&extra_opts.starters_nns_max_cands),
                                        "It defines the number of candidates for each starter. From those candidates R neighbors is chosen.");
+        optional_configs.add_options()("starters_nns_degree",
+                                       po::value<uint32_t>(&extra_opts.starters_nns_degree),
+                                       "It defines the number of neighbors that is selected for each starter."
+                                       "If it is 0, then use value of max_degree (R) option.");
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
                                        "Load only train_points_limit from training data.");

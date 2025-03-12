@@ -1153,7 +1153,6 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
         auto starters_graph_file = this->_disk_index_file + "_starters.bin_graph.bin";
         _pstarters_graph->load(starters_graph_file, _starters_num);
-        diskann::cout<<"Load starters graph..."<< std::endl;
     }
 
 
@@ -1763,10 +1762,18 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(const float* query_float,
                                                        const search_extra_args& extra_args)
 {
     if (!extra_args.starter_idxs.empty()){
+        auto max_sz = _pstarters_graph->get_max_range_of_graph();
+        if (extra_args.starters_max_degree) {
+            max_sz = std::min(max_sz, extra_args.starters_max_degree);
+        }
+
+        std::vector <float> starters_dist_scratch(max_sz);
         for (auto starter_id : extra_args.starter_idxs){
             auto nnbs = _pstarters_graph->get_neighbours(starter_id);
-            compute_dists(nnbs.data(), nnbs.size(), dist_scratch);
-            for (auto [idx, dist] : std::views::zip(nnbs, std::span(dist_scratch, nnbs.size()))){
+
+            auto sz = std::min(max_sz, nnbs.size());
+            compute_dists(nnbs.data(), sz, starters_dist_scratch.data());
+            for (auto [idx, dist] : std::views::zip(nnbs, std::span(starters_dist_scratch.data(), sz))){
                 retset.insert(Neighbor(idx, dist));
             }
         }

@@ -218,11 +218,16 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
     std::vector<float> dist(C * starters_num);
     std::vector<int64_t> idxs(C * starters_num);
 
+    if (opts.starters_nns_degree) {
+        R = opts.starters_nns_degree;
+    }
+
     if( C < R ){
         throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 
-    diskann::cout<<"Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points<<" all points"<<std::endl;
+    diskann::cout<<"Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points
+    <<" all points to select R="<<R<<" neighbors."<<std::endl;
     if (not use_gpu){
         faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, data_file.num_points, C, dist.data(), idxs.data());
     }else{

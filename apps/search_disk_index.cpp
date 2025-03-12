@@ -43,6 +43,17 @@
 
 namespace po = boost::program_options;
 
+struct search_disk_extra_opts{
+    uint32_t batch_size = 1;
+    bool precompute_on_gpu = false;
+    bool unpack_faiss_codes = false;
+
+    uint32_t starters_topk = 3;
+    uint32_t starters_degree = 0;
+
+};
+
+
 void print_stats(std::string category, std::vector<float> percentiles, std::vector<float> results)
 {
     diskann::cout << std::setw(20) << category << ": " << std::flush;
@@ -103,13 +114,13 @@ class BatchedSearch<float, float, uint32_t>{
 public:
     BatchedSearch(faiss::IndexFlatCodes* storage,
                   starters_t&& starters,
-                  uint32_t batch_size,
-                  bool precompute_on_gpu,
+                  const search_disk_extra_opts& opts,
                   const float* query,
                   size_t query_num,
                   size_t dim,
                   diskann::QueryStats* stats):
-                      batch_size_(batch_size),
+                      opts_(opts),
+                      batch_size_(opts.batch_size),
                       query_(query),
                       query_num_(query_num),
                       query_dim_(dim),
@@ -139,7 +150,7 @@ public:
             for (auto& lut : lut_slots_)
                 lut.resize(batch_size_ * NCb_);
 
-            if (!precompute_on_gpu)
+            if (!opts.precompute_on_gpu)
                 precompute_func_ = [this, iaq](size_t i0, size_t i1, float* lut){
                     iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
                 };
@@ -351,6 +362,7 @@ public:
                 if(compute_starters_){
                     args.starter_idxs = std::span(starter_idxs_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
                     args.starter_dists = std::span(starter_dists_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
+                    args.starters_max_degree = opts_.starters_degree;
                 }
 
 
@@ -374,6 +386,7 @@ public:
     }
 
 
+    search_disk_extra_opts opts_;
     uint32_t batch_size_;
 
     const float* query_;
@@ -421,15 +434,6 @@ public:
 };
 
 // * Search functions
-
-struct search_disk_extra_opts{
-    uint32_t batch_size = 1;
-    bool precompute_on_gpu = false;
-    bool unpack_faiss_codes = false;
-
-    uint32_t starters_topk = 3;
-
-};
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
@@ -641,8 +645,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
         if (extra_opts.batch_size > 1){
             faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
-            BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters),
-                                            extra_opts.batch_size, extra_opts.precompute_on_gpu,
+            BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters), extra_opts,
                                             query, query_num, query_aligned_dim, stats);
 
             if (extra_opts.unpack_faiss_codes){
@@ -827,7 +830,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("unpack_faiss_codes", po::bool_switch()->default_value(false),
                                        "Unpack compressed vectors to uint16_t codes to speed up search.");
         optional_configs.add_options()("starters_topk", po::value<uint32_t>(&extra_opts.starters_topk)->default_value(extra_opts.starters_topk),
-                                       "When starters selection is knn on centroids select k most similar centroids.");
+                                       "For each query vector perform knn on starters and select k most similar of them to start search from their neighbors.");
+        optional_configs.add_options()("starters_degree", po::value<uint32_t>(&extra_opts.starters_degree)->default_value(extra_opts.starters_degree),
+                                       "Limit max number of neighbors for a starter to this number. "
+                                       "If 0 use all neighbours.");
 
 
         optional_configs.add_options()(
