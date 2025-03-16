@@ -88,6 +88,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.starters_nns_degree),
                                        "It defines the number of neighbors that is selected for each starter."
                                        "If it is 0, then use value of max_degree (R) option.");
+        optional_configs.add_options()("starters_clust_spherical", po::bool_switch()->default_value(false),
+                                       "Propagated to faiss::ClusteringParameters.");
+
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
                                        "Load only train_points_limit from training data.");
@@ -157,6 +160,8 @@ int main(int argc, char **argv)
             extra_opts.graph_nsg_use_gpu = true;
         if (vm["graph_vamana_unsaturate"].as<bool>())
             extra_opts.graph_vamana_unsaturate = true;
+        if (vm["starters_clust_spherical"].as<bool>())
+            extra_opts.starters_clust_spherical = true;
 
     }
     catch (const std::exception &ex)
