@@ -1011,7 +1011,7 @@ inline void prefetch_vector_l2(const char *vec, size_t vecsize)
 // NOTE: Implementation in utils.cpp.
 void block_convert(std::ofstream &writr, std::ifstream &readr, float *read_buf, uint64_t npts, uint64_t ndims);
 
-DISKANN_DLLEXPORT void normalize_data_file(const std::string &inFileName, const std::string &outFileName);
+DISKANN_DLLEXPORT void normalize_data_file(const std::string &inFileName, const std::string &outFileName, size_t points_limit=0);
 
 inline std::string get_tag_string(std::uint64_t tag)
 {

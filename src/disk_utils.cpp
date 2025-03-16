@@ -1231,7 +1231,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
                      "apart from the interim indices created by DiskANN and the final index."
                   << std::endl;
         data_file_to_use = prepped_base;
-        diskann::normalize_data_file(base_file, prepped_base);
+        diskann::normalize_data_file(base_file, prepped_base, real_points_limit(extra_opts));
         diskann::cout << timer.elapsed_seconds_for_step("preprocessing data for cosine") << std::endl;
         created_temp_file_for_processed_data = true;
     }

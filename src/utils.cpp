@@ -94,7 +94,7 @@ void block_convert(std::ofstream &writr, std::ifstream &readr, float *read_buf, 
     writr.write((char *)read_buf, npts * ndims * sizeof(float));
 }
 
-void normalize_data_file(const std::string &inFileName, const std::string &outFileName)
+void normalize_data_file(const std::string &inFileName, const std::string &outFileName, size_t points_limit)
 {
     std::ifstream readr(inFileName, std::ios::binary);
     std::ofstream writr(outFileName, std::ios::binary);
@@ -102,6 +102,10 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
     int npts_s32, ndims_s32;
     readr.read((char *)&npts_s32, sizeof(int32_t));
     readr.read((char *)&ndims_s32, sizeof(int32_t));
+
+    if (points_limit && npts_s32 > points_limit) {
+        npts_s32 = points_limit;
+    }
 
     writr.write((char *)&npts_s32, sizeof(int32_t));
     writr.write((char *)&ndims_s32, sizeof(int32_t));
@@ -115,7 +119,7 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
     size_t nblks = ROUND_UP(npts, blk_size) / blk_size;
     diskann::cout << "# blks: " << nblks << std::endl;
 
-    float *read_buf = new float[npts * ndims];
+    float *read_buf = new float[blk_size * ndims];
     for (size_t i = 0; i < nblks; i++)
     {
         size_t cblk_size = std::min(npts - i * blk_size, blk_size);

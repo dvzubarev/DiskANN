@@ -38,4 +38,8 @@ struct disk_builder_extra_opts_t{
     float graph_vamana_alpha = defaults::ALPHA;
 };
 
+inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){
+    return opts.skip_index_building ? opts.train_points_limit : opts.base_points_limit;
+}
+
 } // namespace diskann
