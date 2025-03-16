@@ -462,10 +462,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     uint32_t *gt_ids = nullptr;
     float *gt_dists = nullptr;
     size_t query_num, query_dim, query_aligned_dim, gt_num, gt_dim;
-    diskann::load_aligned_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim, query_aligned_dim);
-    if (query_dim != query_aligned_dim and extra_opts.batch_size > 1){
-        throw diskann::ANNException("query_dim != query_aligned_dim not supported when batch_size>1", -1);
+    if(extra_opts.batch_size > 1){
+        diskann::load_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim);
+        query_aligned_dim = query_dim;
+    }else{
+        diskann::load_aligned_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim, query_aligned_dim);
     }
+
 
     // load compressed query vectors if they exist
     CT *compressed_query = nullptr;
