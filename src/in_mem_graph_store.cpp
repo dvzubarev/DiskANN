@@ -31,6 +31,10 @@ const std::vector<location_t> &InMemGraphStore::get_neighbours(const location_t 
     return _graph.at(i);
 }
 
+std::vector<location_t>& InMemGraphStore::neighbours(const location_t i)
+{
+    return _graph.at(i);
+}
 void InMemGraphStore::add_neighbour(const location_t i, location_t neighbour_id)
 {
     _graph[i].emplace_back(neighbour_id);

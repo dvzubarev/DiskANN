@@ -14,6 +14,8 @@
 #include "in_mem_graph_store.h"
 #include "faiss_graph_builders.h"
 
+#include <unordered_set>
+
 
 namespace diskann{
 
@@ -127,13 +129,34 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
 
 }
 
+struct starters_stat_t{
+    uint32_t total_unique_points_assigned = 0;
+    uint32_t unique_points_assigned = 0;
+    uint32_t pruned_total = 0;
+    double avg_dist_between_center = 0.;
+    double avg_dist_between_nns = 0.;
+    uint32_t total_dists = 0;
+
+};
+
+std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
+{
+    os << "total unique points assigned: "<<stat.total_unique_points_assigned<<", unique points after prune: "
+    <<stat.unique_points_assigned<<", pruned total: "<<stat.pruned_total
+    <<"\n avg dist between center: "<<stat.avg_dist_between_center/stat.total_dists <<", avg dist between nns: "<<stat.avg_dist_between_nns / stat.total_dists
+    <<", total dists: "<<stat.total_dists;
+    return os;
+}
+
+
+
 //It holds distances between current starter and all its neighbours.
 //Also this helper is used to calculate distances between neighbours.
 struct prune_helper_t
 {
 
-    prune_helper_t(float* data, size_t dim, std::span<float> cur_starter_dists)
-    : data_(data), dim_(dim), dists_(cur_starter_dists)
+    prune_helper_t(float* data, size_t dim, std::span<float> cur_starter_dists, std::span<float> center)
+    : data_(data), dim_(dim), dists_(cur_starter_dists), center_(center), buf_(2 * dim)
     {
         assert(std::is_sorted(dists_.begin(), dists_.end()));
     }
@@ -146,23 +169,32 @@ struct prune_helper_t
     float dist_between_nns(size_t base_idx1, size_t base_idx2)const
     {
         float dist;
-        faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1, data_ + base_idx2, dim_, 1);
+        // float* buf1 = buf_.data();
+        // float* buf2 = buf1 + dim_;
+        // for (int i = 0; i < dim_; i++)
+        //     buf1[i] = data_ + base_idx1
+
+        faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1 * dim_, data_ + base_idx2 * dim_, dim_, 1);
         return dist;
     }
 
     float* data_;
     std::span<float> dists_;
+    std::span<float> center_;
     size_t dim_;
+    mutable std::vector<float> buf_;
 
 };
 
 //adapted from index::occlude_list
-std::vector<location_t> prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R, float alpha = 1.2){
+void prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R,
+                       std::vector<location_t>& result,
+                       starters_stat_t& stat, float alpha = 1.2)
+{
     if (pool.size() == 0)
-        return std::vector<location_t>();
+        return;
 
 
-    std::vector<location_t> result;
     std::vector<float> occlude_factor;
     // Initialize occlude_factor to pool.size() many 0.0f values for correctness
     occlude_factor.insert(occlude_factor.end(), pool.size(), 0.0f);
@@ -174,6 +206,7 @@ std::vector<location_t> prune_starter_nns(std::span<int64_t> pool, const prune_h
         {
             if (occlude_factor[iter - pool.begin()] > cur_alpha)
             {
+                stat.pruned_total += 1;
                 continue;
             }
             // Set the entry to float::max so that is not considered again
@@ -188,13 +221,82 @@ std::vector<location_t> prune_starter_nns(std::span<int64_t> pool, const prune_h
                 if (occlude_factor[t] > alpha)
                     continue;
                 float djk = ph.dist_between_nns(*iter2, *iter);
+                stat.avg_dist_between_nns += djk;
+                stat.total_dists += 1;
+                stat.avg_dist_between_center += ph.get_nn_dist(t);
                 occlude_factor[t] = (djk == 0) ? std::numeric_limits<float>::max()
-                                               : std::max(occlude_factor[t], ph.get_nn_dist(t) / djk);
+                                    : std::max(occlude_factor[t], ph.get_nn_dist(t) / djk);
             }
         }
         cur_alpha *= 1.2f;
     }
-    return result;
+}
+
+
+auto assign_most_similar_from_vecs(float* starter_vecs, size_t starters_num, uint32_t dim,
+                                   size_t C,
+                                   float* base_vecs, size_t base_num,
+                                   faiss::gpu::StandardGpuResources* gpu_res = nullptr)
+{
+    std::vector<float> dist(C * starters_num);
+    std::vector<int64_t> idxs(C * starters_num);
+
+    if (not gpu_res){
+        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, base_num, C, dist.data(), idxs.data());
+    }else{
+        int device = faiss::gpu::getCurrentDevice();
+
+        faiss::gpu::GpuDistanceParams args;
+        args.k = C;
+        args.dims = dim;
+        args.vectors = base_vecs;
+        args.numVectors = base_num;
+        args.queries = starter_vecs;
+        args.numQueries = starters_num;
+        args.outDistances = dist.data();
+        args.outIndices = idxs.data();
+        args.device = device;
+        size_t vec_limit = 7'000'000'000;
+        size_t query_limit = 2'000'000'000;
+        faiss::gpu::bfKnn_tiling(gpu_res, args, vec_limit, query_limit);
+    }
+
+    return std::tuple(dist, idxs);
+}
+
+
+auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::unordered_set<int64_t>& skip, size_t sample_num)
+{
+
+    assert(skip.size() < vecs_num);
+    size_t real_num = vecs_num - skip.size();
+    sample_num = std::min(real_num, sample_num);
+    double sampling_rate = (double)sample_num / (double)real_num;
+
+    diskann::cout<<"Try to sample num="<<sample_num<<" points; skip points="<< skip.size()<<"; sampling_rate="<<sampling_rate<<std::endl;
+    float *vecs = new float[sample_num * dim];
+
+    std::random_device rd; // Will be used to obtain a seed for the random number engine
+    auto x = rd();
+    std::mt19937 generator(x); // Standard mersenne_twister_engine seeded with rd()
+    std::uniform_real_distribution<float> distribution(0, 1);
+
+    size_t sampled = 0;
+    std::vector<uint32_t> mapping(sample_num);
+    for (int i=0; i < vecs_num && sampled < sample_num; ++i) {
+        if (skip.find(i) != skip.end()) {
+            continue;
+        }
+        float sample = distribution(generator);
+        if (sample < sampling_rate)
+        {
+            std::memcpy(vecs + sampled * dim, base_vecs + i * dim, dim * sizeof(float));
+            mapping[sampled++] = i;
+        }
+
+    }
+    return std::tuple(vecs, mapping);
+
 
 }
 
@@ -213,9 +315,6 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
 
     size_t C = opts.starters_nns_max_cands;
-    std::vector<float> dist(C * starters_num);
-    std::vector<int64_t> idxs(C * starters_num);
-
     if (opts.starters_nns_degree) {
         R = opts.starters_nns_degree;
     }
@@ -223,47 +322,83 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
     if( C < R ){
         throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
+    std::unordered_set<int64_t> unique_idxs;
 
-    diskann::cout<<"Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<data_file.num_points
-    <<" all points to select R="<<R<<" neighbors."<<std::endl;
-    if (not use_gpu){
-        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, data_file.num_points, C, dist.data(), idxs.data());
-    }else{
-        auto gpu_res = get_faiss_gpu_res();
-        int device = faiss::gpu::getCurrentDevice();
+    size_t max_iters = 3;
+    if (opts.starters_nns_prune_alpha == 0)
+        //No point in multiple iterations, since iter 0 will fill all neighbors for each starter.
+        max_iters = 1;
 
-        faiss::gpu::GpuDistanceParams args;
-        args.k = C;
-        args.dims = dim;
-        args.vectors = base_vecs;
-        args.numVectors = data_file.num_points;
-        args.queries = starter_vecs;
-        args.numQueries = starters_num;
-        args.outDistances = dist.data();
-        args.outIndices = idxs.data();
-        args.device = device;
-        faiss::gpu::bfKnn(gpu_res.get(), args);
-    }
-
+    float* vecs = base_vecs;
+    size_t vecs_num = data_file.num_points;
+    std::unique_ptr<float[]> vecs_guard;
+    std::vector<uint32_t> vecs_mapping(data_file.num_points);
+    std::iota(std::begin(vecs_mapping), std::end(vecs_mapping), 0);
 
     InMemGraphStore starters_graph(starters_num, R);
-    for (auto i=0; i < starters_num; ++i){
 
-        std::vector<location_t> nns;
-        if (opts.starters_nns_prune_alpha >= 1) {
-            prune_helper_t ph(base_vecs, data_file.dim, std::span(dist.data() + i * C, dist.data()+(i+1)*C));
-            nns = prune_starter_nns(std::span(idxs.data() + i * C, idxs.data()+(i+1)*C), ph, R, opts.starters_nns_prune_alpha);
-        }else{
-            //assume that all ids fit into uint32.
-            nns.resize(R);
-            std::transform(idxs.data() + i * C, idxs.data() + R + i * C, nns.begin(),
-                           [](int64_t idx){ return static_cast<uint32_t>(idx);});
+    for (int i = 0; i < max_iters && C > 0; ++i) {
 
+        diskann::cout<<"Iter="<<i<<"; Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<vecs_num
+        <<" all points to select R="<<R<<" neighbors."<<std::endl;
+
+        starters_stat_t iter_stat;
+        std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
+        if (use_gpu)
+            gpu_res = get_faiss_gpu_res();
+        auto [dist, idxs] = assign_most_similar_from_vecs(starter_vecs, starters_num, dim, C, vecs, vecs_num, gpu_res.get());
+        //map idxs to global base vec idxs
+        for (auto i = 0; i<idxs.size(); ++i) {
+            idxs[i] = vecs_mapping[idxs[i]];
         }
+        std::unordered_set<int64_t> iter_unique_idxs(idxs.begin(), idxs.end());
+        iter_stat.total_unique_points_assigned = iter_unique_idxs.size();
+        unique_idxs.insert(iter_unique_idxs.begin(), iter_unique_idxs.end());
 
-        starters_graph.set_neighbours(i, nns);
+        //prune
+        std::unordered_set<location_t> unique_staters(starters_num * R);
+        for (auto i=0; i < starters_num; ++i){
+
+            auto& nns = starters_graph.neighbours(i);
+            auto nns_offset = nns.size();
+            if (opts.starters_nns_prune_alpha >= 1) {
+                prune_helper_t ph(base_vecs, dim,
+                                  std::span(dist.data() + i * C, dist.data()+(i+1)*C),
+                                  std::span(starter_vecs + i * dim, dim));
+                prune_starter_nns(std::span(idxs.data() + i * C, idxs.data()+(i+1)*C),
+                                  ph, R,
+                                  nns, iter_stat,
+                                  opts.starters_nns_prune_alpha);
+
+            }else{
+                //assume that all ids fit into uint32.
+                nns.resize(R);
+                std::transform(idxs.data() + i * C, idxs.data() + R + i * C, nns.begin(),
+                               [](int64_t idx){ return static_cast<uint32_t>(idx);});
+
+            }
+            unique_staters.insert(nns.begin() + nns_offset, nns.end());
+        }
+        iter_stat.unique_points_assigned = unique_staters.size();
+
+        std::cout<<"Starters Stat:"<<std::endl;
+        std::cout<<iter_stat<<std::endl;
+
+        print_graph_stat(starters_graph, starters_num, "End of starters assign iter");
+        diskann::cout<<std::endl;
+
+
+        //sample vecs for the next iteration
+        C = C / 2;
+        size_t sample_num = std::min(3 * starters_num * C, 10'000'000ul);
+
+        auto [sampled_vecs, sampled_mapping] = sample_points(base_vecs, data_file.num_points, data_file.dim, unique_idxs, sample_num);
+        vecs_guard.reset(sampled_vecs);
+        vecs_num = sampled_mapping.size();
+        vecs = sampled_vecs;
+        vecs_mapping = std::move(sampled_mapping);
+
     }
-    print_graph_stat(starters_graph, starters_num, "Starters built with degree");
 
     starters_graph.store(out_data_file, starters_num, 0, 0);
 }
