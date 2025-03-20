@@ -225,7 +225,7 @@ public:
 
         //Init faiss resources
         gpu_res_.setTempMemory(2u * 1024 * 1024 * 1024);
-        gpu_res_.setPinnedMemory(1u * 1024 * 1024 * 1024);
+        gpu_res_.setPinnedMemory(3u * 1024 * 1024 * 1024);
 
         int device = faiss::gpu::getCurrentDevice();
         //init devices for faiss
