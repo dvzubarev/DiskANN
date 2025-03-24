@@ -90,6 +90,8 @@ int main(int argc, char **argv)
                                        "If it is 0, then use value of max_degree (R) option.");
         optional_configs.add_options()("starters_clust_spherical", po::bool_switch()->default_value(false),
                                        "Propagated to faiss::ClusteringParameters.");
+        optional_configs.add_options()("starters_diversify", po::bool_switch()->default_value(false),
+                                       "Make each starter more unique.");
 
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
@@ -162,6 +164,8 @@ int main(int argc, char **argv)
             extra_opts.graph_vamana_unsaturate = true;
         if (vm["starters_clust_spherical"].as<bool>())
             extra_opts.starters_clust_spherical = true;
+        if (vm["starters_diversify"].as<bool>())
+            extra_opts.starters_diversify = true;
 
     }
     catch (const std::exception &ex)

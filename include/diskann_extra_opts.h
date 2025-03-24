@@ -17,6 +17,7 @@ struct disk_builder_extra_opts_t{
     float starters_nns_prune_alpha = 0.0;
     uint32_t starters_nns_max_cands = 512;
     uint32_t starters_nns_degree = 0;
+    bool starters_diversify = false;
 
     //When true only train index/encoders on provided data.
     bool skip_index_building = false;
