@@ -174,11 +174,6 @@ struct prune_helper_t
     float dist_between_nns(size_t base_idx1, size_t base_idx2)const
     {
         float dist;
-        // float* buf1 = buf_.data();
-        // float* buf2 = buf1 + dim_;
-        // for (int i = 0; i < dim_; i++)
-        //     buf1[i] = data_ + base_idx1
-
         faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1 * dim_, data_ + base_idx2 * dim_, dim_, 1);
         return dist;
     }
@@ -502,13 +497,14 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
             }
 
             int diversified_times = 0;
+            prune_helper_t ph(base_vecs, dim,
+                              std::span(dist.data() + i * C, dist.data()+(i+1)*C),
+                              std::span(starter_vecs + i * dim, dim));
             while(diversified_times < 50){
 
                 nns.clear();
                 if (opts.starters_nns_prune_alpha >= 1) {
-                    prune_helper_t ph(base_vecs, dim,
-                                      std::span(dist.data() + i * C, dist.data()+(i+1)*C),
-                                      std::span(starter_vecs + i * dim, dim));
+
                     prune_starter_nns(pool,
                                       ph, this_level_r,
                                       nns, iter_stat,
