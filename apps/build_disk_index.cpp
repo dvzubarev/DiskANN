@@ -95,6 +95,14 @@ int main(int argc, char **argv)
                                        "Propagated to faiss::ClusteringParameters.");
         optional_configs.add_options()("starters_diversify", po::bool_switch()->default_value(false),
                                        "Make each starter more unique.");
+        optional_configs.add_options()("starters_collect_vec_lvls",
+                                       po::value<uint32_t>(&extra_opts.starters_collect_vec_lvls)->default_value(extra_opts.starters_collect_vec_lvls),
+                                       "When == 1, then assign most similar vectors to each clusters."
+                                       "Similar vector will selected from C(=starters_nns_max_cands)."
+                                       "When > 1 assign to the cluster vectors with different level of similarity."
+                                       "With each level vectors become less similar to the centroid of the cluster."
+                                       "First level will have R1=3*R/2 vectors, other (R - R1)/(starters_collect_vec_lvls - 1)."
+                                       "For each level starting from 2 C is decreased as follows: C=C/2.");
 
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),

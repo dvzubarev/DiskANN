@@ -145,10 +145,13 @@ struct starters_stat_t{
 
 std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
 {
+    float avg_c_dist = stat.total_dists ? stat.avg_dist_between_center/stat.total_dists : 0.;
+    float avg_nn_dist = stat.total_dists ? stat.avg_dist_between_nns/stat.total_dists : 0.;
+
     os << "total unique points assigned: "<<stat.total_unique_points_assigned<<", unique points after prune: "
     <<stat.unique_points_assigned<<", pruned total: "<<stat.pruned_total
     <<", diversified: "<< stat.diversified_centers<<", excl by div: "<<stat.diversified_excluded
-    <<"\n avg dist between center: "<<stat.avg_dist_between_center/stat.total_dists <<", avg dist between nns: "<<stat.avg_dist_between_nns / stat.total_dists
+    <<"\n avg dist between center: "<<avg_c_dist<<", avg dist between nns: "<<avg_nn_dist
     <<", total dists: "<<stat.total_dists;
     return os;
 }
@@ -320,10 +323,7 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
     size_t C = opts.starters_nns_max_cands;
     std::unordered_set<int64_t> unique_idxs;
 
-    size_t max_iters = 3;
-    if (opts.starters_nns_prune_alpha == 0)
-        //No point in multiple iterations, since iter 0 will fill all neighbors for each starter.
-        max_iters = 1;
+    size_t max_iters = opts.starters_collect_vec_lvls;
 
     float* vecs = base_vecs;
     size_t vecs_num = data_file.num_points;
@@ -335,7 +335,7 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
     std::vector<std::vector<int64_t>> idxs_per_level;
     for (int i = 0; i < max_iters && C > 0; ++i) {
 
-        diskann::cout<<"Iter="<<i<<"; Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<vecs_num
+        diskann::cout<<"AsignStarters: Level="<<i+1<<"; Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<vecs_num
         <<" all points."<<std::endl;
 
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
@@ -473,7 +473,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
         //prune
         std::unordered_set<location_t> unique_staters(starters_num * R);
         size_t this_level_r = Rs[i];
-        diskann::cout<<"Iter="<<i<<"; C="<<C<<", Start pruning; R="<<this_level_r<<std::endl;
+        diskann::cout<<"AssignStarters: Level="<<i+1<<"; C="<<C<<", Start pruning; R="<<this_level_r<<std::endl;
 
         for (int i = 0; i < starters_num ; ++i) {
             this_iter_results[i].clear();
@@ -511,7 +511,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                                    std::views::filter([](int64_t i){return i != -1;}) |
                                    //assume that all ids fit into uint32.
                                    std::views::transform([](int64_t idx){ return static_cast<uint32_t>(idx);}) |
-                                   std::views::take(R))
+                                   std::views::take(this_level_r))
                     {
                         nns.push_back(vp);
                     }
@@ -533,7 +533,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
         }
         iter_stat.unique_points_assigned = unique_staters.size();
 
-        std::cout<<"Iter="<<i<<"; Starters Stat:"<<std::endl;
+        std::cout<<"AssignStarters: Level="<<i+1<<"; Starters Stat:"<<std::endl;
         std::cout<<iter_stat<<std::endl;
 
         print_graph_stat(starters_graph, starters_num, "End of starters assign iter");

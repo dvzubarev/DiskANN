@@ -19,6 +19,7 @@ struct disk_builder_extra_opts_t{
     uint32_t starters_nns_degree = 0;
     bool starters_diversify = false;
     uint32_t starters_occ_limit = 500;
+    uint32_t starters_collect_vec_lvls = 1;
 
     //When true only train index/encoders on provided data.
     bool skip_index_building = false;
