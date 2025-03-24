@@ -74,20 +74,23 @@ int main(int argc, char **argv)
                                        po::value<float>(&extra_opts.graph_vamana_alpha)->default_value(extra_opts.graph_vamana_alpha),
                                        "Pruning parameter alpha.");
         optional_configs.add_options()("create_n_starters",
-                                       po::value<uint32_t>(&extra_opts.create_n_starters),
+                                       po::value<uint32_t>(&extra_opts.create_n_starters)->default_value(extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
                                        " If create_n_starters is zero do nothing.");
         optional_configs.add_options()("starters_nns_prune_alpha",
-                                       po::value<float>(&extra_opts.starters_nns_prune_alpha),
+                                       po::value<float>(&extra_opts.starters_nns_prune_alpha)->default_value(extra_opts.starters_nns_prune_alpha),
                                        "Pruning parameter alpha. Pruning is used when assigning nearest neighbors to each starter."
                                        "If 0 - do not do any pruning.");
         optional_configs.add_options()("starters_nns_max_cands",
-                                       po::value<uint32_t>(&extra_opts.starters_nns_max_cands),
+                                       po::value<uint32_t>(&extra_opts.starters_nns_max_cands)->default_value(extra_opts.starters_nns_max_cands),
                                        "It defines the number of candidates for each starter. From those candidates R neighbors is chosen.");
         optional_configs.add_options()("starters_nns_degree",
-                                       po::value<uint32_t>(&extra_opts.starters_nns_degree),
+                                       po::value<uint32_t>(&extra_opts.starters_nns_degree)->default_value(extra_opts.starters_nns_degree),
                                        "It defines the number of neighbors that is selected for each starter."
                                        "If it is 0, then use value of max_degree (R) option.");
+        optional_configs.add_options()("starters_occ_limit",
+                                       po::value<uint32_t>(&extra_opts.starters_occ_limit)->default_value(extra_opts.starters_occ_limit),
+                                       "One starter may appear only in up to <starters_occ_limit> clusters.");
         optional_configs.add_options()("starters_clust_spherical", po::bool_switch()->default_value(false),
                                        "Propagated to faiss::ClusteringParameters.");
         optional_configs.add_options()("starters_diversify", po::bool_switch()->default_value(false),

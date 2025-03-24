@@ -493,7 +493,13 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
             auto& nns = this_iter_results[i];
             auto pool = std::span(idxs.data() + i * C, idxs.data()+(i+1)*C);
-
+            //limit the frequence of individial starter across clusters.
+            //No point to populate centroids with the same stater.
+            for (auto& idx : pool){
+                if (starters_inv_index[idx].size() > opts.starters_occ_limit) {
+                    idx = -1;
+                }
+            }
 
             int diversified_times = 0;
             while(diversified_times < 50){
