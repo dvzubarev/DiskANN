@@ -141,6 +141,18 @@ struct starters_stat_t{
     uint32_t diversified_centers = 0;
     uint32_t diversified_excluded = 0;
 
+    uint32_t max_rank = 0;
+    uint32_t min_rank = -1;
+    double avg_rank = 0.;
+    uint32_t total_ranks = 0;
+
+    void on_starter_rank(uint32_t rank){
+        max_rank = std::max(rank, max_rank);
+        min_rank = std::min(rank, min_rank);
+        avg_rank += rank;
+        total_ranks += 1;
+
+    }
 };
 
 std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
@@ -151,6 +163,7 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
     os << "total unique points assigned: "<<stat.total_unique_points_assigned<<", unique points after prune: "
     <<stat.unique_points_assigned<<", pruned total: "<<stat.pruned_total
     <<", diversified: "<< stat.diversified_centers<<", excl by div: "<<stat.diversified_excluded
+    <<"\n (cluster stat) Starters max rank: "<<stat.max_rank<<", min rank: "<<stat.min_rank<<", avg rank: "<<stat.avg_rank/stat.total_ranks
     <<"\n avg dist between center: "<<avg_c_dist<<", avg dist between nns: "<<avg_nn_dist
     <<", total dists: "<<stat.total_dists;
     return os;
@@ -190,12 +203,12 @@ struct prune_helper_t
 };
 
 //adapted from index::occlude_list
-void prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R,
+int32_t prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R,
                        std::vector<location_t>& result,
                        starters_stat_t& stat, float alpha = 1.2)
 {
     if (pool.size() == 0)
-        return;
+        return 0;
 
 
     std::vector<float> occlude_factor;
@@ -203,6 +216,7 @@ void prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t
     occlude_factor.insert(occlude_factor.end(), pool.size(), 0.0f);
 
     float cur_alpha = 1;
+    int32_t last_rank = 0;
     while (cur_alpha <= alpha && result.size() < R)
     {
         for (auto iter = pool.begin(); result.size() < R && iter != pool.end(); ++iter)
@@ -220,6 +234,7 @@ void prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t
             occlude_factor[iter - pool.begin()] = std::numeric_limits<float>::max();
 
             result.push_back(*iter);
+            last_rank = std::max(last_rank, (int32_t)(iter - pool.begin()));
 
             // Update occlude factor for points from iter+1 to pool.end()
             for (auto iter2 = iter + 1; iter2 != pool.end(); iter2++)
@@ -240,6 +255,7 @@ void prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t
         }
         cur_alpha *= 1.2f;
     }
+    return last_rank;
 }
 
 
@@ -496,15 +512,17 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
             prune_helper_t ph(base_vecs, dim,
                               std::span(dist.data() + i * C, dist.data()+(i+1)*C),
                               std::span(starter_vecs + i * dim, dim));
+
+            int32_t last_rank = -1;
             while(diversified_times < 50){
 
                 nns.clear();
                 if (opts.starters_nns_prune_alpha >= 1) {
 
-                    prune_starter_nns(pool,
-                                      ph, this_level_r,
-                                      nns, iter_stat,
-                                      opts.starters_nns_prune_alpha);
+                    last_rank = prune_starter_nns(pool,
+                                                  ph, this_level_r,
+                                                  nns, iter_stat,
+                                                  opts.starters_nns_prune_alpha);
 
                 }else{
                     for (auto vp : pool |
@@ -515,6 +533,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                     {
                         nns.push_back(vp);
                     }
+
                 }
 
                 if (opts.starters_diversify && diversify_staters(opts, this_iter_results, starters_inv_index, i, nns, pool, iter_stat)){
@@ -523,6 +542,18 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                     break;
                 }
             }
+
+            if (nns.empty())
+                iter_stat.on_starter_rank(0);
+            else{
+                if (last_rank == -1)
+                    iter_stat.on_starter_rank(std::find(pool.begin() + nns.size() - 1, pool.end(), nns.back()) - pool.begin());
+                else
+                    iter_stat.on_starter_rank(last_rank);
+            }
+
+
+
 
             for (const auto& nidx : nns){
                 starters_inv_index[nidx].push_back(i);
