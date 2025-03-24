@@ -376,30 +376,50 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
 
 auto diversify_staters(const disk_builder_extra_opts_t& opts,
                        const std::vector<std::vector<location_t>>& cur_results,
+                       const std::unordered_map<location_t, std::vector<int>>& starters_inv_index,
                        int cur_centroid_num,
                        std::vector<location_t>& cur_starters,
                        std::span<int64_t> cur_pool,
                        starters_stat_t& stat)
 {
     std::sort(std::begin(cur_starters), std::end(cur_starters));
-    std::vector<location_t> inter(cur_starters.size());
+
     bool pool_changed = false;
-    for (int i=0; i < cur_centroid_num; ++i) {
-        auto& iter = cur_results[i];
-        auto inter_end = std::set_intersection(cur_starters.begin(), cur_starters.end(), iter.begin(), iter.end(), inter.begin());
-        double inter_sz = inter_end - inter.begin();
-        if (inter_sz / cur_starters.size() > 0.4) {
+    std::unordered_map<int, uint32_t> fast_inter_map(cur_centroid_num);
+    for (location_t idx : cur_starters){
+        auto iter = starters_inv_index.find(idx);
+        if (iter == starters_inv_index.end()) {
+            continue;
+        }
+        for (int c : iter->second){
+            fast_inter_map[c] += 1;
+        }
+    }
+
+    std::vector<location_t> inter(cur_starters.size());
+    std::unordered_set<int64_t> nullified_starters(cur_starters.size() * 2);
+    for(auto [center, inter_sz] : fast_inter_map){
+        if ((float)inter_sz / cur_starters.size() > 0.4) {
             pool_changed = true;
             stat.diversified_centers += 1;
+
+            auto& iter = cur_results[center];
+            auto inter_end = std::set_intersection(cur_starters.begin(), cur_starters.end(), iter.begin(), iter.end(), inter.begin());
+            nullified_starters.insert(inter.begin(), inter_end);
             for (auto& pv : cur_pool) {
                 if(std::binary_search(inter.begin(), inter_end, pv)){
                     pv = -1;
                 }
             }
+            if ((float)nullified_starters.size() / (float)cur_starters.size() > 0.95 ) {
+                return pool_changed;
+            }
+
 
         }
 
     }
+
     return pool_changed;
 
 }
@@ -446,6 +466,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
     for (int i = 0; i < starters_num ; ++i) {
         this_iter_results[i].reserve(R);
     }
+    std::unordered_map<location_t, std::vector<int>> starters_inv_index(starters_num * C);
 
 
     for (int i = 0; i < max_iters; ++i, C /= 2) {
@@ -466,6 +487,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
         for (int i = 0; i < starters_num ; ++i) {
             this_iter_results[i].clear();
         }
+        starters_inv_index.clear();
 
         for (auto i=0; i < starters_num; ++i){
 
@@ -474,7 +496,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
 
             int diversified_times = 0;
-            while(diversified_times < 1000){
+            while(diversified_times < 50){
 
                 nns.clear();
                 if (opts.starters_nns_prune_alpha >= 1) {
@@ -497,13 +519,16 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                     }
                 }
 
-                if (opts.starters_diversify && diversify_staters(opts, this_iter_results, i, nns, pool, iter_stat)){
+                if (opts.starters_diversify && diversify_staters(opts, this_iter_results, starters_inv_index, i, nns, pool, iter_stat)){
                     ++diversified_times;
                 }else{
                     break;
                 }
             }
 
+            for (const auto& nidx : nns){
+                starters_inv_index[nidx].push_back(i);
+            }
             unique_staters.insert(nns.begin(), nns.end());
             auto& graph_nns = starters_graph.neighbours(i);
             graph_nns.insert(graph_nns.end(), nns.begin(), nns.end());
