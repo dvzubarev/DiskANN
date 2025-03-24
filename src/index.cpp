@@ -1508,7 +1508,8 @@ void Index<T, TagT, LabelT>::set_start_points_at_random(T radius, uint32_t rando
 template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::build_with_data_populated(const std::vector<TagT> &tags)
 {
-    diskann::cout << "Starting index build with " << _nd << " points... " << std::endl;
+    diskann::cout << "Starting index build with " << _nd << " points"<<" alpha="<<_indexingAlpha<<", maxC="<<_indexingMaxC
+    <<", L="<<_indexingQueueSize<<", R="<<_indexingRange<< std::endl;
 
     if (_nd < 1)
         throw ANNException("Error: Trying to build an index with 0 points", -1, __FUNCSIG__, __FILE__, __LINE__);

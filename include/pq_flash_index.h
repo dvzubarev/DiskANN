@@ -132,6 +132,7 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                 NeighborPriorityQueue &retset,
                                                 tsl::robin_set<uint64_t> &visited,
                                                 float *dist_scratch,
+                                                QueryStats *stats,
                                                 const bool use_filter, const LabelT &filter_label,
                                                 const search_extra_args& extra_args);
 

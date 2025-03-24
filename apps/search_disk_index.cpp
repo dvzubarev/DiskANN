@@ -617,6 +617,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
     double best_recall = 0.0;
 
+    double starters_diversification = -1;
     for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
     {
         uint32_t L = Lvec[test_id];
@@ -756,8 +757,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             diskann::cout << std::setw(16) << recall;
         }
         diskann::cout << std::endl;
+        if (starters_diversification == -1)
+            starters_diversification = diskann::get_starters_diversification(stats, query_num);
         delete[] stats;
     }
+
+    diskann::cout<<"Starters diversification across all queries: "
+    <<starters_diversification<<std::endl;
 
     diskann::cout << "Done searching. Now saving results " << std::endl;
     uint64_t test_id = 0;

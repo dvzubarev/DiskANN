@@ -1758,7 +1758,9 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(const float* query_float,
                                                        NeighborPriorityQueue &retset,
                                                        tsl::robin_set<uint64_t> &visited,
                                                        float *dist_scratch,
-                                                       const bool use_filter, const LabelT &filter_label,
+                                                       QueryStats *stats,
+                                                       const bool use_filter,
+                                                       const LabelT &filter_label,
                                                        const search_extra_args& extra_args)
 {
     if (!extra_args.starter_idxs.empty()){
@@ -1766,18 +1768,25 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(const float* query_float,
         if (extra_args.starters_max_degree) {
             max_sz = std::min(max_sz, extra_args.starters_max_degree);
         }
+        std::unordered_set<location_t> unique_starters(max_sz * extra_args.starter_idxs.size());
 
         std::vector <float> starters_dist_scratch(max_sz);
         for (auto starter_id : extra_args.starter_idxs){
             auto nnbs = _pstarters_graph->get_neighbours(starter_id);
 
             auto sz = std::min(max_sz, nnbs.size());
+            if (stats) {
+                stats->n_total_starters += sz;
+            }
             compute_dists(nnbs.data(), sz, starters_dist_scratch.data());
             for (auto [idx, dist] : std::views::zip(nnbs, std::span(starters_dist_scratch.data(), sz))){
                 retset.insert(Neighbor(idx, dist));
+                unique_starters.insert(idx);
             }
         }
-
+        if (stats){
+            stats->n_unique_starters += unique_starters.size();
+        }
 
     } else{
         uint32_t best_medoid = 0;
@@ -1867,7 +1876,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     float *query_float = pq_query_scratch->aligned_query_float;
     float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
 
-    init_search_starters(query_float, compute_dists, retset, visited, dist_scratch,
+    init_search_starters(query_float, compute_dists, retset, visited, dist_scratch, stats,
                          use_filter, filter_label, extra_args);
 
 
