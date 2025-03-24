@@ -193,8 +193,9 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
         throw std::runtime_error("FaissIndexBuilding: Inner_product is not supported for now!");
     }
 
-    std::unique_ptr<float[]> base_data_guard = load_vecs_from_data_file(data_file);
-    float* base_data = base_data_guard.get();
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    float* base_data = mmaped_data_file.buf();
+
 
     InMemGraphStore graph(data_file.num_points, params.max_degree);
 

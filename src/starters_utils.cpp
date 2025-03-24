@@ -438,12 +438,8 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
     size_t max_iters = idxs_per_level.size();
     assert (idxs_per_level.size() == dists_per_level.size());
 
-    //TODO use memmap here
-    std::unique_ptr<float[]> base_vecs_guard = load_vecs_from_data_file(data_file);
-    float* base_vecs = base_vecs_guard.get();
-    // float* vecs = base_vecs;
-    size_t vecs_num = data_file.num_points;
-    // std::unique_ptr<float[]> vecs_guard;
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    float* base_vecs = mmaped_data_file.buf();
 
     InMemGraphStore starters_graph(starters_num, R);
 

@@ -13,19 +13,44 @@ namespace diskann{
 
 struct fbin_file_t{
     fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
+    fbin_file_t(const fbin_file_t& f);
+    fbin_file_t(fbin_file_t&& f);
     ~fbin_file_t();
+
+    fbin_file_t& operator=(const fbin_file_t& f);
+    fbin_file_t& operator=(fbin_file_t&& f);
+
 
     double p_val()const{
         return std::min(1.0, (double)points_limit_ / (double)num_points_total_);
     }
 
-    const std::string path;
+    std::string path;
     size_t num_points;
     size_t dim;
 
     size_t points_limit_;
     size_t num_points_total_;
     bool own_file_ = false;
+
+private:
+    void assign(const fbin_file_t& f);
+};
+
+struct mmaped_fbin_file_t: fbin_file_t{
+    mmaped_fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
+    mmaped_fbin_file_t(const fbin_file_t& f);
+    mmaped_fbin_file_t(fbin_file_t&& f);
+    ~mmaped_fbin_file_t();
+
+    float* buf()const{
+        //skip header
+        return (float*)buf_ + 2;
+    }
+private:
+    void init_buf();
+    char * buf_ = nullptr;
+    size_t fileSize_;
 
 
 };

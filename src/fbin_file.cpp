@@ -1,5 +1,7 @@
 #include "fbin_file.h"
 
+#include <sys/mman.h>
+
 namespace diskann{
 
 fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, const size_t hard_limit, bool own_file)
@@ -21,10 +23,82 @@ fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, con
     }
 
 }
+
+fbin_file_t::fbin_file_t(const fbin_file_t& f){
+    this->operator=(f);
+}
+
+fbin_file_t::fbin_file_t(fbin_file_t&& f){
+    this->operator=(std::move(f));
+}
+
 fbin_file_t::~fbin_file_t()
 {
     if (own_file_) {
         std::remove(path.c_str());
+    }
+}
+
+fbin_file_t& fbin_file_t::operator=(const fbin_file_t& f){
+    if (f.own_file_) {
+        throw std::runtime_error("fbin_file_t: Copy is unsupported when own_file == true");
+    }
+    assign(f);
+    return *this;
+}
+fbin_file_t& fbin_file_t::operator=(fbin_file_t&& f){
+    own_file_ = f.own_file_;
+    f.own_file_ = false;
+    assign(f);
+    return *this;
+}
+
+void fbin_file_t::assign(const fbin_file_t& f){
+    path = f.path;
+    points_limit_ = f.points_limit_;
+    num_points_total_ = f.num_points_total_;
+    dim = f.dim;
+    num_points = f.num_points;
+}
+
+
+mmaped_fbin_file_t::mmaped_fbin_file_t(const std::string& path, const size_t points_limit,
+                                       const size_t hard_limit, bool own_file)
+:fbin_file_t(path, points_limit, hard_limit, own_file)
+{
+    init_buf();
+}
+
+mmaped_fbin_file_t::mmaped_fbin_file_t(fbin_file_t&& f):fbin_file_t(std::move(f)){
+        init_buf();
+}
+mmaped_fbin_file_t::mmaped_fbin_file_t(const fbin_file_t& f):fbin_file_t(f){
+        init_buf();
+}
+
+void mmaped_fbin_file_t::init_buf(){
+    int fd = open(path.c_str(), O_RDONLY);
+    if (fd <= 0)
+    {
+        std::cerr << "Failed to open: "<< path << std::endl;
+        return;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0)
+    {
+        std::cerr << "Failed to fstat: "<<path << std::endl;
+        return;
+    }
+    fileSize_ = sb.st_size;
+    buf_ = (char *)mmap(NULL, fileSize_, PROT_READ, MAP_PRIVATE, fd, 0);
+
+    close(fd);
+
+
+}
+mmaped_fbin_file_t::~mmaped_fbin_file_t(){
+    if (buf_) {
+        munmap(buf_, fileSize_);
     }
 }
 
