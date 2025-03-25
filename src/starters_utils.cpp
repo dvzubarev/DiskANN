@@ -50,7 +50,7 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     diskann::save_bin(out_file, kMeans.centroids.data(), opts.create_n_starters, dim);
 }
 
-void prepend_starters(float* starter_vecs, size_t starters_num, uint32_t dim,
+void prepend_starters(float* center_vecs, size_t centers_num, uint32_t dim,
                       const std::string & data_file_to_use,
                       const std::string& out_data_file)
 {
@@ -65,11 +65,11 @@ void prepend_starters(float* starter_vecs, size_t starters_num, uint32_t dim,
     if (dim != basedim){
         throw diskann::ANNException("Starters dim does not match with base vectors dim!", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
-    uint32_t total_vec_num = starters_num + basenpts;
+    uint32_t total_vec_num = centers_num + basenpts;
 
     base_writer.write((char*)&total_vec_num, sizeof(uint32_t));
     base_writer.write((char*)&dim, sizeof(uint32_t));
-    base_writer.write((char*)starter_vecs, starters_num * dim * sizeof(float));
+    base_writer.write((char*)center_vecs, centers_num * dim * sizeof(float));
 
     size_t fsize = basenpts * basedim * sizeof(float);
     if ( fsize != base_reader.get_file_size() - 8 ){
@@ -113,13 +113,13 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
         return opts.create_n_starters;
     }else if (file_exists(starters_vecs_path)){
         size_t vec_num, vec_dim;
-        float* starter_vecs;
+        float* center_vecs;
         std::unique_ptr<float[]> starter_vecs_guard;
-        diskann::load_bin<float>(starters_vecs_path, starter_vecs, vec_num, vec_dim);
-        starter_vecs_guard.reset(starter_vecs);
+        diskann::load_bin<float>(starters_vecs_path, center_vecs, vec_num, vec_dim);
+        starter_vecs_guard.reset(center_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<starters_vecs_path<< std::endl;
         new_data_file = starters_vecs_path + "_with_data.fbin";
-        prepend_starters(starter_vecs, vec_num, vec_dim, data_file_to_use, new_data_file);
+        prepend_starters(center_vecs, vec_num, vec_dim, data_file_to_use, new_data_file);
         diskann::cout<< "Starters " << vec_num << " were prepended to "
         <<data_file_to_use<<" and saved to "<<new_data_file<<std::endl;
         return vec_num;
@@ -132,7 +132,7 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
 
 struct starters_stat_t{
     uint32_t total_unique_points_assigned = 0;
-    uint32_t unique_points_assigned = 0;
+    uint32_t unique_starters_assigned = 0;
     uint32_t pruned_total = 0;
     double avg_dist_between_center = 0.;
     double avg_dist_between_nns = 0.;
@@ -160,8 +160,8 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
     float avg_c_dist = stat.total_dists ? stat.avg_dist_between_center/stat.total_dists : 0.;
     float avg_nn_dist = stat.total_dists ? stat.avg_dist_between_nns/stat.total_dists : 0.;
 
-    os << "total unique points assigned: "<<stat.total_unique_points_assigned<<", unique points after prune: "
-    <<stat.unique_points_assigned<<", pruned total: "<<stat.pruned_total
+    os << "total unique points assigned: "<<stat.total_unique_points_assigned<<", unique starters after prune: "
+    <<stat.unique_starters_assigned<<", pruned total: "<<stat.pruned_total
     <<", diversified: "<< stat.diversified_centers<<", excl by div: "<<stat.diversified_excluded
     <<"\n (cluster stat) Starters max rank: "<<stat.max_rank<<", min rank: "<<stat.min_rank<<", avg rank: "<<stat.avg_rank/stat.total_ranks
     <<"\n avg dist between center: "<<avg_c_dist<<", avg dist between nns: "<<avg_nn_dist
@@ -259,16 +259,16 @@ int32_t prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, siz
 }
 
 
-auto assign_most_similar_from_vecs(float* starter_vecs, size_t starters_num, uint32_t dim,
+auto assign_most_similar_from_vecs(float* center_vecs, size_t centers_num, uint32_t dim,
                                    size_t C,
                                    float* base_vecs, size_t base_num,
                                    faiss::gpu::StandardGpuResources* gpu_res = nullptr)
 {
-    std::vector<float> dist(C * starters_num);
-    std::vector<int64_t> idxs(C * starters_num);
+    std::vector<float> dist(C * centers_num);
+    std::vector<int64_t> idxs(C * centers_num);
 
     if (not gpu_res){
-        faiss::knn_L2sqr(starter_vecs, base_vecs, dim, starters_num, base_num, C, dist.data(), idxs.data());
+        faiss::knn_L2sqr(center_vecs, base_vecs, dim, centers_num, base_num, C, dist.data(), idxs.data());
     }else{
         int device = faiss::gpu::getCurrentDevice();
 
@@ -277,8 +277,8 @@ auto assign_most_similar_from_vecs(float* starter_vecs, size_t starters_num, uin
         args.dims = dim;
         args.vectors = base_vecs;
         args.numVectors = base_num;
-        args.queries = starter_vecs;
-        args.numQueries = starters_num;
+        args.queries = center_vecs;
+        args.numQueries = centers_num;
         args.outDistances = dist.data();
         args.outIndices = idxs.data();
         args.device = device;
@@ -326,12 +326,14 @@ auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::uno
 
 }
 
+//This function is not used for now.
+//It was used for calculating NNs from different samples of datapoints that do not intersect between each other.
+//It might be helpful to generate NNs with different levels of similarity to the given centroid vectors.
 auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
-                                float* starter_vecs, size_t starters_num, uint32_t dim,
+                                float* center_vecs, size_t centers_num, uint32_t dim,
                                 const fbin_file_t& data_file,
                                 bool use_gpu=true)
 {
-    //TODO do not load all points from data_file_to_use at once.
     std::unique_ptr<float[]> base_vecs_guard = load_vecs_from_data_file(data_file);
     float* base_vecs = base_vecs_guard.get();
 
@@ -351,13 +353,13 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
     std::vector<std::vector<int64_t>> idxs_per_level;
     for (int i = 0; i < max_iters && C > 0; ++i) {
 
-        diskann::cout<<"AsignStarters: Level="<<i+1<<"; Calculate k="<<C<<" nearest points for "<<starters_num<<" starters among "<<vecs_num
+        diskann::cout<<"AsignStarters: Level="<<i+1<<"; Calculate k="<<C<<" nearest points for "<<centers_num<<" starters among "<<vecs_num
         <<" all points."<<std::endl;
 
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
         if (use_gpu)
             gpu_res = get_faiss_gpu_res();
-        auto [dist, idxs] = assign_most_similar_from_vecs(starter_vecs, starters_num, dim, C, vecs, vecs_num, gpu_res.get());
+        auto [dist, idxs] = assign_most_similar_from_vecs(center_vecs, centers_num, dim, C, vecs, vecs_num, gpu_res.get());
         //map idxs to global base vec idxs
         for (auto i = 0; i<idxs.size(); ++i) {
             idxs[i] = vecs_mapping[idxs[i]];
@@ -369,7 +371,7 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
 
         //sample vecs for the next iteration
         C = C / 2;
-        size_t sample_num = std::min(3 * starters_num * C, 10'000'000ul);
+        size_t sample_num = std::min(3 * centers_num * C, 10'000'000ul);
         if (unique_idxs.size() == data_file.num_points)
             break;
 
@@ -434,84 +436,155 @@ auto diversify_staters(const disk_builder_extra_opts_t& opts,
     return pool_changed;
 
 }
+struct assign_helper_t{
+    assign_helper_t(const disk_builder_extra_opts_t& opts, size_t centers_num, size_t R)
+    :opts_(opts),
+    this_iter_results(centers_num),
+    starters_inv_index(centers_num * opts.starters_nns_max_cands)
+    {
+        auto realR = R;
+        if (opts.starters_nns_degree) {
+            realR = opts.starters_nns_degree;
+        }
+
+        size_t C = opts.starters_nns_max_cands;
+        if( C < R ){
+            throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
+        }
+
+
+        init_Rs(realR);
+        init_Cs(C)  ;
+
+        for (int i = 0; i < centers_num ; ++i) {
+            this_iter_results[i].reserve(R);
+        }
+
+    }
+
+
+    void init_Rs(size_t R){
+        size_t max_levels = opts_.starters_collect_vec_lvls;
+        size_t firstR = max_levels == 1 ? R : std::ceil(2.0 * (float)R/3.0);
+        Rs_[0] = firstR;
+        if(max_levels > 10)
+            throw diskann::ANNException("Unsupported max_iters", -1, __FUNCSIG__, __FILE__, __LINE__);
+
+        auto cum = firstR;
+        size_t rest = std::ceil((float)(R - firstR) / (max_levels - 1));
+        for (int i = 1; i < max_levels; ++i, cum += rest){
+            Rs_[i] = std::min(rest, R - cum);
+        }
+    }
+    void init_Cs(size_t init_C){
+        size_t cum = 0;
+        size_t C = init_C;
+        for(int i = 0; i < opts_.starters_collect_vec_lvls; ++i, C/=2){
+            cum += C;
+            Cs_[i] = cum;
+        }
+    }
+
+
+    void level_reset(){
+        for (auto& res : this_iter_results) {
+            res.clear();
+        }
+        starters_inv_index.clear();
+    }
+
+    size_t level_R(int level){
+        return Rs_[level];
+    }
+    size_t level_C(int level){
+        return level < 0 ? 0 : Cs_[level];
+    }
+
+    size_t topk_for_knn() {
+        return Cs_[max_levels()-1];
+    }
+
+    size_t max_levels(){
+        return opts_.starters_collect_vec_lvls;
+    }
+
+    template <typename T>
+    auto span_for_centroid(int level, int center_num, T* data){
+        auto k = topk_for_knn();
+        T* start = data + k * center_num;
+        auto lvl_offs = level_C(level-1);
+        auto lvl_len = level_C(level) - lvl_offs;
+        return std::span(start + lvl_offs, lvl_len);
+    }
+
+    std::vector<std::vector<location_t>> this_iter_results;
+    std::unordered_map<location_t, std::vector<int>> starters_inv_index;
+
+    size_t Rs_[10] = {};
+    size_t Cs_[10] = {};
+    // size_t realR_;
+    const disk_builder_extra_opts_t& opts_;
+
+};
+
 void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
-                               float* starter_vecs, size_t starters_num, uint32_t dim,
+                               float* center_vecs, size_t centers_num, uint32_t dim,
                                size_t R,
                                const fbin_file_t& data_file,
                                const std::string& out_data_file,
                                bool use_gpu=true)
 {
-    size_t C = opts.starters_nns_max_cands;
-    if (opts.starters_nns_degree) {
-        R = opts.starters_nns_degree;
-    }
+    assign_helper_t helper{opts, centers_num, R};
 
-    if( C < R ){
-        throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
-
-    auto [dists_per_level, idxs_per_level] =  collect_starter_candidates(opts, starter_vecs, starters_num, dim, data_file, use_gpu);
-    size_t max_iters = idxs_per_level.size();
-    assert (idxs_per_level.size() == dists_per_level.size());
+    size_t topk = helper.topk_for_knn();
+    diskann::cout<<"AsignStarters: Calculate k="<<topk<<" nearest points for "<<centers_num<<" starters among "<<data_file.num_points
+    <<" all points."<<std::endl;
 
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
     float* base_vecs = mmaped_data_file.buf();
 
-    InMemGraphStore starters_graph(starters_num, R);
-
-    size_t firstR = max_iters == 1 ? R : std::ceil(2.0 * (float)R/3.0);
-    size_t Rs[10] = {firstR};
-    if(max_iters > 10)
-        throw diskann::ANNException("Unsupported max_iters", -1, __FUNCSIG__, __FILE__, __LINE__);
-
-    auto cum = firstR;
-    size_t rest = std::ceil((float)(R - firstR) / (max_iters - 1));
-    for (int i = 1; i < max_iters; ++i, cum += rest){
-        Rs[i] = std::min(rest, R - cum);
-    }
-    std::vector<std::vector<location_t>> this_iter_results(starters_num);
-    for (int i = 0; i < starters_num ; ++i) {
-        this_iter_results[i].reserve(R);
-    }
-    std::unordered_map<location_t, std::vector<int>> starters_inv_index(starters_num * C);
+    std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
+    if (use_gpu)
+        gpu_res = get_faiss_gpu_res();
+    auto [all_dist, all_idxs] = assign_most_similar_from_vecs(center_vecs, centers_num, dim, topk,
+                                                              base_vecs, data_file.num_points, gpu_res.get());
 
 
-    for (int i = 0; i < max_iters; ++i, C /= 2) {
+    InMemGraphStore starters_graph(centers_num, R);
 
+    for (int lvl = 0; lvl < helper.max_levels(); ++lvl) {
 
         starters_stat_t iter_stat;
-        std::vector<int64_t>& idxs = idxs_per_level[i];
-        std::vector<float>& dist = dists_per_level[i];
 
-        std::unordered_set<int64_t> iter_unique_idxs(idxs.begin(), idxs.end());
-        iter_stat.total_unique_points_assigned = iter_unique_idxs.size();
+        std::unordered_set<int64_t> unique_pool_idxs(topk * centers_num);
+        std::unordered_set<location_t> unique_staters(centers_num * R);
+        size_t this_level_r = helper.level_R(lvl);
+        diskann::cout<<"AssignStarters: Level="<<lvl+1<<"; C="<<helper.level_C(lvl)-helper.level_C(lvl-1)
+        <<", Start pruning; R="<<this_level_r<<std::endl;
 
-        //prune
-        std::unordered_set<location_t> unique_staters(starters_num * R);
-        size_t this_level_r = Rs[i];
-        diskann::cout<<"AssignStarters: Level="<<i+1<<"; C="<<C<<", Start pruning; R="<<this_level_r<<std::endl;
+        helper.level_reset();
 
-        for (int i = 0; i < starters_num ; ++i) {
-            this_iter_results[i].clear();
-        }
-        starters_inv_index.clear();
+        for (int cn=0; cn < centers_num; ++cn){
 
-        for (auto i=0; i < starters_num; ++i){
+            auto idxs_pool = helper.span_for_centroid(lvl, cn, all_idxs.data());
+            auto dist = helper.span_for_centroid(lvl, cn, all_dist.data());
 
-            auto& nns = this_iter_results[i];
-            auto pool = std::span(idxs.data() + i * C, idxs.data()+(i+1)*C);
+            unique_pool_idxs.insert(idxs_pool.cbegin(), idxs_pool.cend());
+
+            auto& nns = helper.this_iter_results[cn];
+
+
             //limit the frequence of individial starter across clusters.
             //No point to populate centroids with the same stater.
-            for (auto& idx : pool){
-                if (starters_inv_index[idx].size() > opts.starters_occ_limit) {
+            for (auto& idx : idxs_pool){
+                if (helper.starters_inv_index[idx].size() > opts.starters_occ_limit) {
                     idx = -1;
                 }
             }
 
             int diversified_times = 0;
-            prune_helper_t ph(base_vecs, dim,
-                              std::span(dist.data() + i * C, dist.data()+(i+1)*C),
-                              std::span(starter_vecs + i * dim, dim));
+            prune_helper_t ph(base_vecs, dim, dist,
+                              std::span(center_vecs + cn * dim, dim));
 
             int32_t last_rank = -1;
             while(diversified_times < 50){
@@ -519,13 +592,13 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                 nns.clear();
                 if (opts.starters_nns_prune_alpha >= 1) {
 
-                    last_rank = prune_starter_nns(pool,
+                    last_rank = prune_starter_nns(idxs_pool,
                                                   ph, this_level_r,
                                                   nns, iter_stat,
                                                   opts.starters_nns_prune_alpha);
 
                 }else{
-                    for (auto vp : pool |
+                    for (auto vp : idxs_pool |
                                    std::views::filter([](int64_t i){return i != -1;}) |
                                    //assume that all ids fit into uint32.
                                    std::views::transform([](int64_t idx){ return static_cast<uint32_t>(idx);}) |
@@ -536,7 +609,8 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
                 }
 
-                if (opts.starters_diversify && diversify_staters(opts, this_iter_results, starters_inv_index, i, nns, pool, iter_stat)){
+                if (opts.starters_diversify && diversify_staters(opts, helper.this_iter_results,
+                                                                 helper.starters_inv_index, cn, nns, idxs_pool, iter_stat)){
                     ++diversified_times;
                 }else{
                     break;
@@ -547,31 +621,31 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                 iter_stat.on_starter_rank(0);
             else{
                 if (last_rank == -1)
-                    iter_stat.on_starter_rank(std::find(pool.begin() + nns.size() - 1, pool.end(), nns.back()) - pool.begin());
+                    iter_stat.on_starter_rank(std::find(idxs_pool.begin() + nns.size() - 1, idxs_pool.end(), nns.back()) -
+                                              idxs_pool.begin());
                 else
                     iter_stat.on_starter_rank(last_rank);
             }
 
 
-
-
             for (const auto& nidx : nns){
-                starters_inv_index[nidx].push_back(i);
+                helper.starters_inv_index[nidx].push_back(cn);
             }
             unique_staters.insert(nns.begin(), nns.end());
-            auto& graph_nns = starters_graph.neighbours(i);
+            auto& graph_nns = starters_graph.neighbours(cn);
             graph_nns.insert(graph_nns.end(), nns.begin(), nns.end());
         }
-        iter_stat.unique_points_assigned = unique_staters.size();
+        iter_stat.total_unique_points_assigned = unique_pool_idxs.size();
+        iter_stat.unique_starters_assigned = unique_staters.size();
 
-        std::cout<<"AssignStarters: Level="<<i+1<<"; Starters Stat:"<<std::endl;
+        std::cout<<"AssignStarters: Level="<<lvl+1<<"; Starters Stat:"<<std::endl;
         std::cout<<iter_stat<<std::endl;
 
-        print_graph_stat(starters_graph, starters_num, "End of starters assign iter");
+        print_graph_stat(starters_graph, centers_num, "End of starters assign iter");
         diskann::cout<<std::endl;
     }
 
-    starters_graph.store(out_data_file, starters_num, 0, 0);
+    starters_graph.store(out_data_file, centers_num, 0, 0);
 }
 
 
@@ -596,13 +670,13 @@ uint32_t create_or_assign_starters (const fbin_file_t& data_file,
         return opts.create_n_starters;
     }else if (file_exists(starters_vecs_path)){
         size_t vec_num, vec_dim;
-        float* starter_vecs;
+        float* center_vecs;
         std::unique_ptr<float[]> starter_vecs_guard;
-        diskann::load_bin<float>(starters_vecs_path, starter_vecs, vec_num, vec_dim);
-        starter_vecs_guard.reset(starter_vecs);
+        diskann::load_bin<float>(starters_vecs_path, center_vecs, vec_num, vec_dim);
+        starter_vecs_guard.reset(center_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<starters_vecs_path<< std::endl;
         auto out_file = starters_vecs_path + "_graph.bin";
-        assign_points_to_starters(opts, starter_vecs, vec_num, vec_dim, R, data_file, out_file);
+        assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;
         return vec_num;
