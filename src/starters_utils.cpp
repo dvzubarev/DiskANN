@@ -31,7 +31,7 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     diskann::cout << "Clusterize (spherical? "<<opts.starters_clust_spherical<<") " << num_train << " vecs ("<< dim<<" dim) using faiss K-means." << std::endl;
 
     faiss::ClusteringParameters cp;
-    cp.niter = 10;
+    cp.niter = 20;
     cp.nredo = 1;
     cp.verbose = true;
     cp.spherical = opts.starters_clust_spherical;

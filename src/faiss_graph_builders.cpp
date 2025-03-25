@@ -32,8 +32,6 @@ void build_hnsw_index(float* vecs, size_t num_vecs, uint32_t dim,
 
     Timer timer;
 
-    //TODO try to avoid copying data here
-    //faiss copies vecs them to the storage
     index.add((faiss::idx_t)num_vecs, vecs);
 
     //TODO is it better to use medoid here?
@@ -138,18 +136,17 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
                           faiss::METRIC_L2);
     index.verbose = true;
 
-    //use exact knn for building
+    //use exact knn for building index on rather small datasets.
     index.build_type = 0;
+    if(num_vecs > 5'000'000)
+        //otherwise use NNDescent.
+        index.build_type = 1;
     /// K of KNN graph for building
     index.GK = std::min(512u, params.max_degree * 2);
     index.nsg.L = params.search_list_size;
     index.nsg.C = params.max_occlusion_size;
 
     Timer timer;
-    //TODO try to avoid copying data here
-    //faiss copies vecs them to the storage
-
-
     index.add((faiss::idx_t)num_vecs, vecs);
 
     entry_point = index.nsg.enterpoint;
