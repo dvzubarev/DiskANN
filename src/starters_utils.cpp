@@ -9,6 +9,7 @@
 #include <faiss/utils/distances.h>
 #include <faiss/gpu/StandardGpuResources.h>
 #include <faiss/gpu/GpuDistance.h>
+#include <faiss/gpu/GpuIndexFlat.h>
 
 
 #include "in_mem_graph_store.h"
@@ -23,7 +24,8 @@ namespace diskann{
 void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
                       const diskann::Metric compareMetric,
                       const disk_builder_extra_opts_t& opts,
-                      const std::string& out_file)
+                      const std::string& out_file,
+                      bool use_gpu = true)
 {
     if (compareMetric == diskann::Metric::INNER_PRODUCT){
         throw std::runtime_error("FaissClusterize: Inner_product is not supported for now!");
@@ -39,9 +41,15 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     cp.max_points_per_centroid = 256;
     faiss::Clustering kMeans(dim, opts.create_n_starters, cp);
     try{
-        //Support Gpu index?
-        faiss::IndexFlat index(dim, faiss::METRIC_L2);
-        kMeans.train(num_train, vecs, index);
+        if (!use_gpu){
+            faiss::IndexFlat index(dim, faiss::METRIC_L2);
+            kMeans.train(num_train, vecs, index);
+        }else{
+            diskann::cout<<"Clusterize on GPU"<<std::endl;
+            std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
+            faiss::gpu::GpuIndexFlatL2 index(gpu_res.get(), dim);
+            kMeans.train(num_train, vecs, index);
+        }
     }catch(const std::exception& e){
         diskann::cerr<<"Unexpected error while clustering:"<<e.what()<<std::endl;
         throw diskann::ANNException("Clustering fatal error", -1, __FUNCSIG__, __FILE__, __LINE__);
