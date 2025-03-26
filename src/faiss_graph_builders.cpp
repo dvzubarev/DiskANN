@@ -136,11 +136,8 @@ void build_nsg_index(float* vecs, size_t num_vecs, uint32_t dim,
                           faiss::METRIC_L2);
     index.verbose = true;
 
-    //use exact knn for building index on rather small datasets.
+    //use exact knn for building index.
     index.build_type = 0;
-    if(num_vecs > 5'000'000)
-        //otherwise use NNDescent.
-        index.build_type = 1;
     /// K of KNN graph for building
     index.GK = std::min(512u, params.max_degree * 2);
     index.nsg.L = params.search_list_size;
