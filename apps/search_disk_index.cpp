@@ -48,6 +48,7 @@ struct search_disk_extra_opts{
     bool precompute_on_gpu = false;
     bool unpack_faiss_codes = false;
 
+    bool enable_starters = true;
     uint32_t starters_topk = 3;
     uint32_t starters_degree = 0;
 
@@ -74,7 +75,7 @@ void print_stats(std::string category, std::vector<float> percentiles, std::vect
 
 struct starters_t{
     std::unique_ptr<float[]> vecs;
-    size_t vecs_num;
+    size_t vecs_num = 0;
     size_t dim;
 
     //select k starters
@@ -586,8 +587,10 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
     //load starters
     starters_t starters;
-    starters.k = extra_opts.starters_topk;
-    starters.vecs = _pFlashIndex->get_starter_vecs(starters.vecs_num, starters.dim);
+    if (extra_opts.enable_starters) {
+        starters.k = extra_opts.starters_topk;
+        starters.vecs = _pFlashIndex->get_starter_vecs(starters.vecs_num, starters.dim);
+    }
 
 
     diskann::cout.setf(std::ios_base::fixed, std::ios_base::floatfield);
@@ -838,6 +841,9 @@ int main(int argc, char **argv)
                                        "Precompute distance for batched queries on gpu (for batch_size > 1).");
         optional_configs.add_options()("unpack_faiss_codes", po::bool_switch()->default_value(false),
                                        "Unpack compressed vectors to uint16_t codes to speed up search.");
+
+        optional_configs.add_options()("disable_starters", po::bool_switch()->default_value(false),
+                                       "Do not use starters even if they are stored along with index.");
         optional_configs.add_options()("starters_topk", po::value<uint32_t>(&extra_opts.starters_topk)->default_value(extra_opts.starters_topk),
                                        "For each query vector perform knn on starters and select k most similar of them to start search from their neighbors.");
         optional_configs.add_options()("starters_degree", po::value<uint32_t>(&extra_opts.starters_degree)->default_value(extra_opts.starters_degree),
@@ -889,6 +895,8 @@ int main(int argc, char **argv)
             extra_opts.precompute_on_gpu = true;
         if (vm["unpack_faiss_codes"].as<bool>())
             extra_opts.unpack_faiss_codes = true;
+        if (vm["disable_starters"].as<bool>())
+            extra_opts.enable_starters = false;
 
     }
     catch (const std::exception &ex)
