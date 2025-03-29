@@ -41,13 +41,13 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     cp.max_points_per_centroid = 256;
     faiss::Clustering kMeans(dim, opts.create_n_starters, cp);
     try{
-        if (!use_gpu){
-            faiss::IndexFlat index(dim, faiss::METRIC_L2);
-            kMeans.train(num_train, vecs, index);
-        }else{
+        if (use_gpu and gpu_avail()){
             diskann::cout<<"Clusterize on GPU"<<std::endl;
             std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
             faiss::gpu::GpuIndexFlatL2 index(gpu_res.get(), dim);
+            kMeans.train(num_train, vecs, index);
+        }else{
+            faiss::IndexFlat index(dim, faiss::METRIC_L2);
             kMeans.train(num_train, vecs, index);
         }
     }catch(const std::exception& e){

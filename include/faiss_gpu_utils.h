@@ -7,6 +7,7 @@
 
 namespace diskann{
 
+bool gpu_avail();
 std::unique_ptr<faiss::gpu::StandardGpuResources> get_faiss_gpu_res();
 
 }
