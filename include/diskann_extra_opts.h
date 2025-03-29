@@ -32,6 +32,7 @@ struct disk_builder_extra_opts_t{
 
     //graph options
     std::string graph = "vamana";
+    uint32_t graph_max_candidates_size = defaults::MAX_OCCLUSION_SIZE;
     //nsg
     bool graph_nsg_use_gpu = false;
     size_t graph_nsg_query_mem_limit = 0;
@@ -40,6 +41,13 @@ struct disk_builder_extra_opts_t{
     //vamana
     bool graph_vamana_unsaturate = false;
     float graph_vamana_alpha = defaults::ALPHA;
+
+
+    //cagra
+    std::string graph_cagra_build_type = "nndescent";
+    uint32_t graph_cagra_ivfpq_nprobes = 20;
+
+    float graph_vamana_gpu_max_fraction = 0.06;
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){

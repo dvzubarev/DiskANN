@@ -12,7 +12,7 @@
 }:
 stdenv.mkDerivation {
   pname = "diskann";
-  version = "0.1.1";
+  version = "0.1.2";
   inherit src;
 
   hardeningDisable = [ "all" ];
@@ -26,6 +26,8 @@ stdenv.mkDerivation {
     "-DMKL_PATH=${mkl}/lib"
     "-DMKL_INCLUDE_PATH=${mkl}/include"
   ];
+  #for cuvs
+  CXXFLAGS="-DLIBCUDACXX_ENABLE_EXPERIMENTAL_MEMORY_RESOURCE";
 
   enableParallelBuilding=true;
 }

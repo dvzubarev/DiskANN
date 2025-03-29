@@ -10,7 +10,7 @@ bool gpu_avail(){
     return numDev > 0;
 }
 
-std::unique_ptr<faiss::gpu::StandardGpuResources> get_faiss_gpu_res(){
+std::unique_ptr<faiss::gpu::StandardGpuResources> get_faiss_gpu_res(size_t temp_mem, size_t pin_mem){
     int numDev = -1;
     cudaError_t err = cudaGetDeviceCount(&numDev);
     if (err != cudaSuccess)
@@ -18,9 +18,8 @@ std::unique_ptr<faiss::gpu::StandardGpuResources> get_faiss_gpu_res(){
 
 
     auto faiss_gpu_res = std::make_unique<faiss::gpu::StandardGpuResources>();
-    faiss_gpu_res->setTempMemory(2u * 1024 * 1024 * 1024);
-    // faiss_gpu_res->setPinnedMemory(1u * 1024 * 1024 * 1024);
-    faiss_gpu_res->setPinnedMemory(0u);
+    faiss_gpu_res->setTempMemory(temp_mem);
+    faiss_gpu_res->setPinnedMemory(pin_mem);
     return faiss_gpu_res;
 }
 

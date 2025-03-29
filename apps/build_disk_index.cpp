@@ -56,8 +56,8 @@ int main(int argc, char **argv)
                                        "Faiss index factory string");
         optional_configs.add_options()("graph",
                                        po::value<std::string>(&extra_opts.graph),
-                                       "Build this type of graph, supported: vamana,"
-                                       " hnsw (only 0layer is used), nsg. By default: vamana.");
+                                       "Build this type of graph, supported: vamana, vamana_gpu,"
+                                       " hnsw (only 0layer is used), nsg, cagra. By default: vamana.");
         optional_configs.add_options()("graph_nsg_use_gpu",
                                        po::bool_switch()->default_value(false),
                                        "Speed up some building steps using gpu. ");
@@ -73,6 +73,16 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_vamana_alpha",
                                        po::value<float>(&extra_opts.graph_vamana_alpha)->default_value(extra_opts.graph_vamana_alpha),
                                        "Pruning parameter alpha.");
+        optional_configs.add_options()("graph_cagra_build_type",
+                                       po::value<std::string>(&extra_opts.graph_cagra_build_type)->default_value(extra_opts.graph_cagra_build_type),
+                                       "Cagra knn graph build type. Supported values: nndescent, ivfpq.");
+        optional_configs.add_options()("graph_cagra_ivfpq_nprobes",
+                                       po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_nprobes)->default_value(extra_opts.graph_cagra_ivfpq_nprobes),
+                                       "This flag has effect when cagra build type == ivfpq. It is nprobe of the IVF method.");
+        optional_configs.add_options()("graph_vamana_gpu_max_fraction",
+                                       po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
+                                       "Maximum fraction of dataset inserted per batch.");
+
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters)->default_value(extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."

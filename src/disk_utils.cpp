@@ -652,6 +652,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                                                   .with_filter_list_size(Lf)
                                                   .with_saturate_graph(!extra_opts.graph_vamana_unsaturate)
                                                   .with_alpha(extra_opts.graph_vamana_alpha)
+                                                  .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
                                                   .with_num_threads(num_threads)
                                                   .build();
         using TagT = uint32_t;
@@ -1376,7 +1377,9 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
                                                       labels_to_medoids_path, universal_label, Lf);
     }else{
         IndexWriteParameters params = diskann::IndexWriteParametersBuilder(L, R)
-                                                  .with_saturate_graph(true)
+                                                  .with_saturate_graph(!extra_opts.graph_vamana_unsaturate)
+                                                  .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
+                                                  .with_alpha(extra_opts.graph_vamana_alpha)
                                                   .with_num_threads(num_threads)
                                                   .build();
 

@@ -2,7 +2,12 @@
 
 #include <faiss/IndexHNSW.h>
 #include <faiss/IndexNSG.h>
+#include <faiss/gpu/GpuIndexCagra.h>
+
 #include <faiss/gpu/GpuDistance.h>
+#include <cuvs/neighbors/vamana.hpp>
+#include <raft/core/host_mdarray.hpp>
+#include <raft/core/device_resources.hpp>
 
 
 
@@ -16,6 +21,193 @@
 #include <memory>
 
 namespace diskann{
+
+
+//Adaptation of the method with the same name
+uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim)
+{
+    // allocate and init centroid
+    float *center = new float[dim];
+    for (size_t j = 0; j < dim; j++)
+        center[j] = 0;
+
+    for (size_t i = 0; i < num_vecs; i++)
+        for (size_t j = 0; j < dim; j++)
+            center[j] += vecs[i * dim + j];
+
+    for (size_t j = 0; j < dim; j++)
+        center[j] /= (float)num_vecs;
+
+    // compute all to one distance
+    float *distances = new float[num_vecs];
+
+    // TODO: REFACTOR. Removing pragma might make this slow. Must revisit.
+    //  Problem is that we need to pass num_threads here, it is not clear
+    //  if data store must be aware of threads!
+    // #pragma omp parallel for schedule(static, 65536)
+    for (int64_t i = 0; i < (int64_t)num_vecs; i++)
+    {
+        // extract point and distance reference
+        float &dist = distances[i];
+        const float *cur_vec = vecs + (i * (size_t)dim);
+        dist = 0;
+        float diff = 0;
+        for (size_t j = 0; j < dim; j++)
+        {
+            diff = (center[j] - (float)cur_vec[j]) * (center[j] - (float)cur_vec[j]);
+            dist += diff;
+        }
+    }
+    // find imin
+    uint32_t min_idx = 0;
+    float min_dist = distances[0];
+    for (uint32_t i = 1; i < num_vecs; i++)
+    {
+        if (distances[i] < min_dist)
+        {
+            min_idx = i;
+            min_dist = distances[i];
+        }
+    }
+
+    delete[] distances;
+    delete[] center;
+    return min_idx;
+}
+
+void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
+                       const diskann::Metric compareMetric,
+                       const disk_builder_extra_opts_t& opts,
+                       const IndexWriteParameters& params,
+                       uint32_t& entry_point,
+                       InMemGraphStore& out_graph)
+{
+
+    faiss::gpu::GpuIndexCagraConfig cfg;
+    if (opts.graph_cagra_build_type == "nndescent") {
+        cfg.build_algo = faiss::gpu::graph_build_algo::NN_DESCENT;
+    }else if(opts.graph_cagra_build_type == "ivfpq"){
+        cfg.build_algo = faiss::gpu::graph_build_algo::IVF_PQ;
+        cfg.ivf_pq_search_params = new faiss::gpu::IVFPQSearchCagraConfig{.n_probes = opts.graph_cagra_ivfpq_nprobes};
+    }else{
+        throw std::runtime_error("FaissIndexBuilding: Unknown cagra build method: " + opts.graph_cagra_build_type);
+    }
+
+    cfg.nn_descent_niter=30;
+    cfg.intermediate_graph_degree = std::min(3 * params.max_degree, params.max_occlusion_size);
+    cfg.graph_degree = params.max_degree;
+    cfg.store_dataset = false;
+
+    try{
+        auto gpu_res = get_faiss_gpu_res(0);
+        faiss::gpu::GpuIndexCagra index(gpu_res.get(), dim, faiss::METRIC_L2, cfg);
+        index.verbose = true;
+
+        Timer timer;
+        index.train((faiss::idx_t)num_vecs, vecs);
+
+        diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
+
+        assert(index.ntotal == num_vecs);
+        auto graph = index.get_knngraph();
+
+        std::vector<location_t> nns;
+        nns.reserve(params.max_degree);
+
+        for (faiss::idx_t i = 0; i < num_vecs; i++) {
+            for (size_t j = 0; j < params.max_degree; j++) {
+                auto nn = graph[i * params.max_degree + j];
+                if (nn != -1)
+                    nns.push_back(nn);
+            }
+            out_graph.set_neighbours(i, nns);
+            nns.clear();
+        }
+        entry_point = calculate_medoid(vecs, num_vecs, dim);
+    } catch (std::bad_alloc& e) {
+        std::cerr<<"Insufficient GPU memory to construct VAMANA index with dataset on GPU.";
+    } catch (raft::logic_error& e) {
+        std::cerr<<"Likely OOM GPU Error.";
+    }
+
+
+
+}
+void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim,
+                      const diskann::Metric compareMetric,
+                      const disk_builder_extra_opts_t& opts,
+                      const IndexWriteParameters& params,
+                      uint32_t& entry_point,
+                      InMemGraphStore& out_graph)
+{
+    auto gpu_res = get_faiss_gpu_res(0);
+    auto resources = gpu_res->getResources();
+    auto device = 0;
+    resources->initializeForDevice(device);
+    faiss::gpu::DeviceScope scope(device);
+    const raft::device_resources& raft_handle = resources->getRaftHandleCurrentDevice();
+
+    auto index_params = cuvs::neighbors::vamana::index_params();
+    index_params.graph_degree = params.max_degree;
+    index_params.visited_size = params.search_list_size;
+    index_params.alpha = params.alpha;
+    index_params.queue_size = params.max_occlusion_size;
+    index_params.max_fraction = opts.graph_vamana_gpu_max_fraction;
+    index_params.reverse_batchsize = 10'000;
+
+    try{
+        Timer timer;
+        //It seems that host pointer is not supported
+        // auto dataset = raft::make_host_matrix_view<const float, int64_t>(vecs, num_vecs, dim);
+        auto device_data = raft::make_device_matrix<float>(raft_handle, num_vecs, (size_t)dim);
+        raft::copy(device_data.data_handle(),
+                   vecs,
+                   num_vecs * dim,
+                   raft_handle.get_stream());
+        raft::resource::sync_stream(raft_handle);
+        auto dataset = raft::make_device_matrix_view<const float, uint32_t>(device_data.data_handle(), num_vecs, dim);
+
+        auto index = cuvs::neighbors::vamana::index<float, uint32_t>{
+            cuvs::neighbors::vamana::build(raft_handle, index_params, dataset)};
+        diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
+
+        auto device_graph = index.graph();
+
+        auto graph = raft::make_host_matrix<uint32_t, uint32_t>(device_graph.extent(0), device_graph.extent(1));
+
+        raft::copy(graph.data_handle(),
+                   device_graph.data_handle(),
+                   device_graph.size(),
+                   raft_handle.get_stream());
+        raft::resource::sync_stream(raft_handle);
+
+        std::vector<location_t> nns;
+        nns.reserve(params.max_degree);
+
+        entry_point = calculate_medoid(vecs, num_vecs, dim);
+
+        for (size_t i = 0; i < num_vecs; i++) {
+            for (size_t j = 0; j < params.max_degree; j++) {
+                auto nn = graph(i, j);
+                if (nn != raft::upper_bound<uint32_t>())
+                    nns.push_back(nn);
+
+            }
+            //FIX nodes without connections
+            if (nns.empty()) {
+                nns.push_back(entry_point);
+            }
+            out_graph.set_neighbours(i, nns);
+            nns.clear();
+        }
+
+    } catch (std::bad_alloc& e) {
+        std::cerr<<"Insufficient GPU memory to construct VAMANA index with dataset on GPU.";
+    } catch (raft::logic_error& e) {
+        std::cerr<<"Likely OOM GPU Error.";
+    }
+
+}
 
 void build_hnsw_index(float* vecs, size_t num_vecs, uint32_t dim,
                       const diskann::Metric compareMetric,
@@ -203,8 +395,17 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
         diskann::cout << "Build NSG index from " << data_file.path << std::endl;
         build_nsg_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
                         params, entry_point, graph);
+    }else if(opts.graph == "cagra"){
+        diskann::cout << "Build CAGRA index from " << data_file.path << std::endl;
+        build_cagra_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
+                        params, entry_point, graph);
     }
-    else{
+    else if(opts.graph == "vamana_gpu"){
+        diskann::cout << "Build vamana with CUVs implementation from " << data_file.path << std::endl;
+        build_vamana_gpu(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
+                         params, entry_point, graph);
+    }else
+    {
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
     }
 
