@@ -23,7 +23,6 @@
           faiss-git=pkgs.faiss-clang-git;
           llvmPackages=pkgs.llvmPackages;
         };
-        # ccls_18 = prev.ccls.override({llvmPackages=final.llvmPackages_18;});
       };
 
       packages.x86_64-linux = {
@@ -35,21 +34,21 @@
 
       devShells.x86_64-linux = {
         #dev env with clang compiler
-        default = pkgs.mkShell.override { stdenv = pkgs.llvmPackages.stdenv; } {
+        default = pkgs.mkShell.override {  } {
 
-          inputsFrom = [ pkgs.diskann_clang ];
+          inputsFrom = [ (pkgs.callPackage ./nix {src=self; llvm-env=true;}) ];
           buildInputs = [
             pkgs.time
             pkgs.ccls
             #for llvm-symbolizer
             pkgs.llvmPackages.libllvm
             pkgs.gdb
+            pkgs.cudaPackages.cuda_sanitizer_api
           ];
 
           shellHook = ''
           export OMP_PATH=${pkgs.mkl}/lib
           export MKL_PREFIX=${pkgs.mkl}
-          export CXXFLAGS="-DLIBCUDACXX_ENABLE_EXPERIMENTAL_MEMORY_RESOURCE"
           export PATH=$(pwd)/build/apps:$(pwd)/build/apps/utils:$PATH
           export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/nvidia/current/:$LD_LIBRARY_PATH
           export PYTHONPATH=$(pwd):$PYTHONPATH

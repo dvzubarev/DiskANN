@@ -22,6 +22,7 @@ else()
     add_library(${PROJECT_NAME} ${CPP_SOURCES})
     # add_library(${PROJECT_NAME}_s STATIC ${CPP_SOURCES})
     target_link_libraries(${PROJECT_NAME} faiss faiss_gpu_objs)
+    target_include_directories(${PROJECT_NAME} PRIVATE ${LIBAIO_INCLUDE_DIR})
 endif()
 
 if (NOT MSVC)
