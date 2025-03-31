@@ -17,6 +17,7 @@
     in {
       overlays.default = final: prev: {
         diskann = final.callPackage ./nix {src=self;};
+        diskann_cu11 = final.callPackage ./nix { src=self; faiss-git=final.faiss-cu11-git; };
         diskann_clang = final.callPackage ./nix {
           src=self;
           stdenv = pkgs.llvmPackages.stdenv;
@@ -28,7 +29,8 @@
       packages.x86_64-linux = {
         inherit (pkgs)
           faiss-git
-          diskann;
+          diskann
+          diskann_cu11;
         default = pkgs.diskann;
       };
 
