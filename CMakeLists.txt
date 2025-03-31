@@ -101,7 +101,7 @@ if (MSVC)
 endif()
 
 if(NOT MSVC)
-    find_package(Boost COMPONENTS program_options)
+    find_package(Boost COMPONENTS program_options CONFIG REQUIRED)
 endif()
 
 # For Windows, fall back to nuget version if find_package didn't find it.

@@ -52,6 +52,9 @@
           export PATH=$(pwd)/build/apps:$(pwd)/build/apps/utils:$PATH
           export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/nvidia/current/:$LD_LIBRARY_PATH
           export PYTHONPATH=$(pwd):$PYTHONPATH
+
+          echo "%compile_commands.json" > .ccls
+          echo "--gcc-toolchain=${pkgs.stdenv.cc.cc.outPath}" >> .ccls
           '';
         };
       };
