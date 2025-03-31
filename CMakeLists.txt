@@ -90,6 +90,8 @@ else()
     endif()
 endif()
 
+find_package(CUDAToolkit REQUIRED)
+find_package(cuvs)
 find_package(faiss REQUIRED)
 
 # DiskANN core uses header-only libraries. Only DiskANN tools need program_options which has a linker library,
