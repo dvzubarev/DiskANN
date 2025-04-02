@@ -266,7 +266,11 @@ if (MSVC)
 
     set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS libtcmalloc_minimal_for_exe)
 elseif(NOT PYBIND)
-    set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "-ltcmalloc")
+    # set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "-ltcmalloc")
+    #Do not link with tcmalloc since it results in segfaults in some cases.
+    #For example, when using cagra index from faiss_avx2 library (compiled with cuvs).
+    #To enable tcmalloc, one has to set LD_PRELOAD variable when starting build_disk_index.
+    set(DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS "")
 endif()
 
 if (DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS)
