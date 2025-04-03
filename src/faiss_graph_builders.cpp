@@ -125,9 +125,11 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         }
         entry_point = calculate_medoid(vecs, num_vecs, dim);
     } catch (std::bad_alloc& e) {
-        std::cerr<<"Insufficient GPU memory to construct VAMANA index with dataset on GPU.";
+        std::cerr<<"Insufficient GPU memory to construct Cagra index with dataset on GPU.";
+        throw std::runtime_error("FaissIndexBuilding:cagra GPU OOM !");
     } catch (raft::logic_error& e) {
         std::cerr<<"Likely OOM GPU Error.";
+        throw std::runtime_error("FaissIndexBuilding:cagra GPU OOM !");
     }
 
 
@@ -203,8 +205,10 @@ void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim,
 
     } catch (std::bad_alloc& e) {
         std::cerr<<"Insufficient GPU memory to construct VAMANA index with dataset on GPU.";
+        throw std::runtime_error("FaissIndexBuilding:vamana GPU OOM !");
     } catch (raft::logic_error& e) {
         std::cerr<<"Likely OOM GPU Error.";
+        throw std::runtime_error("FaissIndexBuilding:vamana GPU OOM !");
     }
 
 }
