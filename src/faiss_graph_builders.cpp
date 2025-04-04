@@ -6,6 +6,7 @@
 
 #include <faiss/gpu/GpuDistance.h>
 #include <cuvs/neighbors/vamana.hpp>
+#include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
 
@@ -74,6 +75,13 @@ uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim)
     delete[] center;
     return min_idx;
 }
+const raft::device_resources& _init_raft_handle(faiss::gpu::StandardGpuResources* gpu_res){
+    auto resources = gpu_res->getResources();
+    auto device = 0;
+    resources->initializeForDevice(device);
+    return resources->getRaftHandleCurrentDevice();
+
+}
 
 void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
                        const diskann::Metric compareMetric,
@@ -84,46 +92,79 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
 {
 
     faiss::gpu::GpuIndexCagraConfig cfg;
+    auto index_params = cuvs::neighbors::cagra::index_params();
+    index_params.attach_dataset_on_build = false;
+    index_params.guarantee_connectivity = opts.graph_cagra_ensure_conn;
+    index_params.graph_degree = params.max_degree;
+    size_t mf, mt;
+    cudaMemGetInfo(&mf, &mt);
+    double peak_usage_mem_b = mf - ( 2 << 30 );
+    //see https://docs.rapids.ai/api/cuvs/stable/indexes/cagra/#build-peak-memory-usage
+    size_t max_intermediate_degree =(peak_usage_mem_b / (double) num_vecs - 4) / (sizeof(uint32_t) + 1);
+    // size_t temp_inter = std::min(3 * params.max_degree, params.max_occlusion_size);
+    size_t temp_inter = params.max_occlusion_size;
+    index_params.intermediate_graph_degree = std::min(max_intermediate_degree, temp_inter);
+
+    diskann::cout << "Cagra:  guarantee_connectivity="<<index_params.guarantee_connectivity
+    <<", graph_degree="<<params.max_degree<<std::endl;
+    diskann::cout << "Cagra: intermediate_degree="<<index_params.intermediate_graph_degree<<
+    ", max_intermediate_degree="<<max_intermediate_degree
+    <<", requested_intermediate_degree="<<temp_inter<< std::endl;
+
     if (opts.graph_cagra_build_type == "nndescent") {
-        cfg.build_algo = faiss::gpu::graph_build_algo::NN_DESCENT;
+        cuvs::neighbors::cagra::graph_build_params::nn_descent_params
+        graph_build_params(index_params.intermediate_graph_degree);
+
+        graph_build_params.max_iterations = opts.graph_cagra_nndescent_iters;
+        index_params.graph_build_params = graph_build_params;
+        diskann::cout << "Cagra: knn-build algo=nndescent, max_iters="<<graph_build_params.max_iterations<<std::endl;
     }else if(opts.graph_cagra_build_type == "ivfpq"){
-        cfg.build_algo = faiss::gpu::graph_build_algo::IVF_PQ;
-        cfg.ivf_pq_search_params = new faiss::gpu::IVFPQSearchCagraConfig{.n_probes = opts.graph_cagra_ivfpq_nprobes};
+        cuvs::neighbors::cagra::graph_build_params::ivf_pq_params
+                graph_build_params;
+        cuvs::neighbors::ivf_pq::search_params sp;
+        sp.n_probes = opts.graph_cagra_ivfpq_nprobes;
+        graph_build_params.search_params = sp;
+        index_params.graph_build_params = graph_build_params;
+        diskann::cout << "Cagra: knn-build algo=ivf-pq, n_probes="<<sp.n_probes<<std::endl;
     }else{
         throw std::runtime_error("FaissIndexBuilding: Unknown cagra build method: " + opts.graph_cagra_build_type);
     }
 
-    cfg.nn_descent_niter=30;
-    cfg.intermediate_graph_degree = std::min(3 * params.max_degree, params.max_occlusion_size);
-    cfg.graph_degree = params.max_degree;
-    cfg.store_dataset = false;
-
     try{
-        auto gpu_res = get_faiss_gpu_res(0);
-        faiss::gpu::GpuIndexCagra index(gpu_res.get(), dim, faiss::METRIC_L2, cfg);
-        index.verbose = true;
-
         Timer timer;
-        index.train((faiss::idx_t)num_vecs, vecs);
 
+        auto gpu_res = get_faiss_gpu_res(0);
+        const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
+        // faiss::gpu::DeviceScope scope(device);
+
+        auto dataset = raft::make_host_matrix_view<const float, uint32_t>(vecs, num_vecs, (size_t)dim);
+        auto index = cuvs::neighbors::cagra::index<float, uint32_t>{
+            cuvs::neighbors::cagra::build(raft_handle, index_params, dataset)};
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
-        assert(index.ntotal == num_vecs);
-        auto graph = index.get_knngraph();
+        auto device_graph = index.graph();
+
+        auto graph = raft::make_host_matrix<uint32_t, uint32_t>(device_graph.extent(0), device_graph.extent(1));
+        raft::copy(graph.data_handle(),
+                   device_graph.data_handle(),
+                   device_graph.size(),
+                   raft_handle.get_stream());
+        raft::resource::sync_stream(raft_handle);
 
         std::vector<location_t> nns;
         nns.reserve(params.max_degree);
 
-        for (faiss::idx_t i = 0; i < num_vecs; i++) {
+        entry_point = calculate_medoid(vecs, num_vecs, dim);
+
+        for (size_t i = 0; i < num_vecs; i++) {
             for (size_t j = 0; j < params.max_degree; j++) {
-                auto nn = graph[i * params.max_degree + j];
-                if (nn != -1)
-                    nns.push_back(nn);
+                auto nn = graph(i, j);
+                nns.push_back(nn);
+
             }
             out_graph.set_neighbours(i, nns);
             nns.clear();
         }
-        entry_point = calculate_medoid(vecs, num_vecs, dim);
     } catch (std::bad_alloc& e) {
         std::cerr<<"Insufficient GPU memory to construct Cagra index with dataset on GPU.";
         throw std::runtime_error("FaissIndexBuilding:cagra GPU OOM !");
@@ -143,11 +184,8 @@ void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim,
                       InMemGraphStore& out_graph)
 {
     auto gpu_res = get_faiss_gpu_res(0);
-    auto resources = gpu_res->getResources();
-    auto device = 0;
-    resources->initializeForDevice(device);
-    faiss::gpu::DeviceScope scope(device);
-    const raft::device_resources& raft_handle = resources->getRaftHandleCurrentDevice();
+    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
+    // faiss::gpu::DeviceScope scope(device);
 
     auto index_params = cuvs::neighbors::vamana::index_params();
     index_params.graph_degree = params.max_degree;
