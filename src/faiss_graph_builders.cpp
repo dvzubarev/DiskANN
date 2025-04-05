@@ -98,12 +98,12 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     index_params.graph_degree = params.max_degree;
     size_t mf, mt;
     cudaMemGetInfo(&mf, &mt);
-    double peak_usage_mem_b = mf - ( 2 << 30 );
+    double peak_usage_mem_b = mf - ( 2ul << 30 );
     //see https://docs.rapids.ai/api/cuvs/stable/indexes/cagra/#build-peak-memory-usage
     size_t max_intermediate_degree =(peak_usage_mem_b / (double) num_vecs - 4) / (sizeof(uint32_t) + 1);
     // size_t temp_inter = std::min(3 * params.max_degree, params.max_occlusion_size);
     size_t temp_inter = params.max_occlusion_size;
-    index_params.intermediate_graph_degree = std::min(max_intermediate_degree, temp_inter);
+    index_params.intermediate_graph_degree = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
 
     diskann::cout << "Cagra:  guarantee_connectivity="<<index_params.guarantee_connectivity
     <<", graph_degree="<<params.max_degree<<std::endl;
@@ -111,7 +111,15 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     ", max_intermediate_degree="<<max_intermediate_degree
     <<", requested_intermediate_degree="<<temp_inter<< std::endl;
 
+    auto gpu_res = get_faiss_gpu_res(0);
+    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
+    // faiss::gpu::DeviceScope scope(device);
+
+
     if (opts.graph_cagra_build_type == "nndescent") {
+        if (not cuvs::neighbors::nn_descent::has_enough_device_memory(raft_handle, raft::matrix_extent<int64_t>(num_vecs, dim))) {
+            throw std::runtime_error("Not enough GPU memory for nndescent.");
+        }
         cuvs::neighbors::cagra::graph_build_params::nn_descent_params
         graph_build_params(index_params.intermediate_graph_degree);
 
@@ -119,13 +127,16 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         index_params.graph_build_params = graph_build_params;
         diskann::cout << "Cagra: knn-build algo=nndescent, max_iters="<<graph_build_params.max_iterations<<std::endl;
     }else if(opts.graph_cagra_build_type == "ivfpq"){
-        cuvs::neighbors::cagra::graph_build_params::ivf_pq_params
-                graph_build_params;
-        cuvs::neighbors::ivf_pq::search_params sp;
-        sp.n_probes = opts.graph_cagra_ivfpq_nprobes;
-        graph_build_params.search_params = sp;
+        cuvs::neighbors::cagra::graph_build_params::ivf_pq_params graph_build_params(raft::matrix_extent<int64_t>(num_vecs, dim));
+        if (opts.graph_cagra_ivfpq_nprobes) {
+            graph_build_params.search_params.n_probes = opts.graph_cagra_ivfpq_nprobes;
+        }
+
         index_params.graph_build_params = graph_build_params;
-        diskann::cout << "Cagra: knn-build algo=ivf-pq, n_probes="<<sp.n_probes<<std::endl;
+
+        diskann::cout << "Cagra: knn-build algo=ivf-pq, nlist="<<graph_build_params.build_params.n_lists
+        <<", pqdim="<<graph_build_params.build_params.pq_dim<<", pqbits="<<graph_build_params.build_params.pq_bits
+        <<", n_probes="<<graph_build_params.search_params.n_probes<<std::endl;
     }else{
         throw std::runtime_error("FaissIndexBuilding: Unknown cagra build method: " + opts.graph_cagra_build_type);
     }
@@ -133,9 +144,6 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     try{
         Timer timer;
 
-        auto gpu_res = get_faiss_gpu_res(0);
-        const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
-        // faiss::gpu::DeviceScope scope(device);
 
         auto dataset = raft::make_host_matrix_view<const float, uint32_t>(vecs, num_vecs, (size_t)dim);
         auto index = cuvs::neighbors::cagra::index<float, uint32_t>{
