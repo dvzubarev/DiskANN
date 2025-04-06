@@ -9,7 +9,8 @@
   gperftools,
   faiss-git,
   llvmPackages,
-  llvm-env?false
+  llvm-env?false,
+  debug?false,
 }:
 stdenv.mkDerivation {
   pname = "diskann";
@@ -27,6 +28,7 @@ stdenv.mkDerivation {
     "-DMKL_PATH=${mkl}/lib"
     "-DMKL_INCLUDE_PATH=${mkl}/include"
   ];
+  cmakeBuildType = if debug then "Debug" else "Release";
 
   enableParallelBuilding=true;
 }

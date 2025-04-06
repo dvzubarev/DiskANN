@@ -17,7 +17,9 @@
     in {
       overlays.default = final: prev: {
         diskann = final.callPackage ./nix {src=self;};
+        diskann_debug = final.callPackage ./nix {src=self; debug=true;};
         diskann_cu11 = final.callPackage ./nix { src=self; faiss-git=final.faiss-cu11-git; };
+        diskann_cu11_debug = final.callPackage ./nix { src=self; faiss-git=final.faiss-cu11-git; debug=true; };
         diskann_clang = final.callPackage ./nix {
           src=self;
           stdenv = pkgs.llvmPackages.stdenv;
