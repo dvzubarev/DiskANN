@@ -9,6 +9,52 @@
 
 namespace diskann
 {
+
+template <typename T>
+cache_t<T>::cache_t(size_t dim, uint32_t degree)
+:max_sz_(3000), cached_(0), dim_(dim), degree_(degree){
+
+    nhood_cache_buf_.resize(max_sz_ * degree);
+    coord_cache_buf_.resize(max_sz_ * dim);
+}
+template <typename T>
+void cache_t<T>::clear(){
+    coord_cache_.clear();
+    nhood_cache_.clear();
+    cached_ = 0;
+}
+template <typename T>
+bool cache_t<T>::insert(uint32_t idx, const T* coord, const uint32_t* nns, uint32_t nns_num){
+    if (cached_ >= max_sz_)
+        return false;
+    T* cb = coord_cache_buf_.data() + cached_ * dim_;
+    std::memcpy(cb, coord, dim_ * sizeof(float));
+    uint32_t* nb = nhood_cache_buf_.data() + cached_ * degree_;
+    std::memcpy(nb, nns, nns_num * sizeof(uint32_t));
+
+    auto [it, inserted] = coord_cache_.insert(std::pair(idx, cb));
+    nhood_cache_.insert(std::pair(idx, std::pair(nns_num, nb)));
+    if (inserted)
+        ++cached_;
+
+    return true;
+}
+template <typename T>
+std::span<const T> cache_t<T>::lookup_coord(uint32_t idx) const{
+    auto fit = coord_cache_.find(idx);
+    if (fit == coord_cache_.end()) {
+        return std::span<const T>();
+    }
+    return std::span(fit->second, dim_);
+}
+template <typename T>
+std::span<const uint32_t> cache_t<T>::lookup_nns(uint32_t idx) const{
+    auto fit = nhood_cache_.find(idx);
+    if (fit == nhood_cache_.end()) {
+        return std::span<const uint32_t>();
+    }
+    return std::span(fit->second.second, fit->second.first);
+}
 //
 // Functions to manage scratch space for in-memory index based search
 //
@@ -143,9 +189,12 @@ template <typename T> void BasicScrath<T>::reset()
 
 template <typename T, typename CT>
 SSDThreadData<T, CT>::SSDThreadData(size_t aligned_dim, size_t aligned_compressed_dim,
+                                    uint32_t degree,
                                     faiss::IndexFlatCodes* faiss_storage,
                                     size_t visited_reserve) : scratch(aligned_dim, visited_reserve),
-                                                              compressed_data_scratch(aligned_compressed_dim)
+                                                              compressed_data_scratch(aligned_compressed_dim),
+                                                              cache(aligned_dim, degree)
+
 
 
 {
@@ -161,6 +210,7 @@ SSDThreadData<T, CT>::SSDThreadData(size_t aligned_dim, size_t aligned_compresse
 template <typename T, typename CT> void SSDThreadData<T, CT>::clear()
 {
     scratch.reset();
+    cache.clear();
 }
 
 template <typename T> PQScratch<T>::PQScratch(size_t graph_degree, size_t aligned_dim)
@@ -217,4 +267,7 @@ template DISKANN_DLLEXPORT class SSDThreadData<uint8_t>;
 template DISKANN_DLLEXPORT class SSDThreadData<float>;
 template DISKANN_DLLEXPORT class SSDThreadData<float, uint8_t>;
 
+template DISKANN_DLLEXPORT class cache_t<int8_t>;
+template DISKANN_DLLEXPORT class cache_t<uint8_t>;
+template DISKANN_DLLEXPORT class cache_t<float>;
 } // namespace diskann

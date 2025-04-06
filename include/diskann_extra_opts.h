@@ -21,6 +21,9 @@ struct disk_builder_extra_opts_t{
     uint32_t starters_occ_limit = 1000;
     uint32_t starters_collect_vec_lvls = 1;
 
+    std::string block_assigning_algo = "none";
+    uint32_t block_assigning_clust_topk = 1;
+
     //When true only train index/encoders on provided data.
     bool skip_index_building = false;
     bool generate_sample_from_base = false;

@@ -22,6 +22,31 @@ namespace diskann
 {
 template <typename T> class PQScratch;
 
+template <typename T>
+struct cache_t{
+
+    cache_t(size_t dim, uint32_t degree);
+
+    std::span<const T> lookup_coord(uint32_t idx) const;
+    std::span<const uint32_t> lookup_nns(uint32_t idx) const;
+    bool insert(uint32_t idx, const T* coord, const uint32_t* nns, uint32_t nns_num);
+    void clear();
+
+    // nhood_cache; the uint32_t in nhood_Cache are offsets into nhood_cache_buf
+    std::vector<uint32_t> nhood_cache_buf_;
+    tsl::robin_map<uint32_t, std::pair<uint32_t, uint32_t *>> nhood_cache_;
+
+    // coord_cache; The T* in coord_cache are offsets into coord_cache_buf
+    std::vector<T> coord_cache_buf_;
+    tsl::robin_map<uint32_t, T*> coord_cache_;
+    size_t max_sz_;
+    size_t cached_;
+
+    size_t dim_;
+    uint32_t degree_;
+
+};
+
 //
 // AbstractScratch space for in-memory index based search
 //
@@ -171,10 +196,12 @@ template <typename T, typename CT=T> class SSDThreadData
   public:
     SSDQueryScratch<T> scratch;
     BasicScrath<CT> compressed_data_scratch;
+    cache_t<T> cache;
     std::unique_ptr<faiss::FlatCodesDistanceComputer> faiss_dist_comp;
     IOContext ctx;
 
     SSDThreadData(size_t aligned_dim, size_t aligned_compressed_dim,
+                  uint32_t degree,
                   faiss::IndexFlatCodes* faiss_storage, size_t visited_reserve);
     void clear();
 };

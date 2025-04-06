@@ -122,6 +122,18 @@ int main(int argc, char **argv)
                                        "First level will have R1=3*R/2 vectors, other (R - R1)/(starters_collect_vec_lvls - 1)."
                                        "For each level starting from 2 C is decreased as follows: C=C/2.");
 
+        optional_configs.add_options()("block_assigning_algo", po::value<std::string>(&extra_opts.block_assigning_algo)->default_value(extra_opts.block_assigning_algo),
+                                       "Specify algorithm for creating blocks of points that similar to each other."
+                                       "It may help to improve search performance by increasing locality of similar points stored on disk."
+                                       "Possible values: none, nns, clust."
+                                       "none - do not group points into blocks."
+                                       "nns - put neighbors of a points into blocks."
+                                       "clust - create blocks based on clusters.");
+        optional_configs.add_options()("block_assigning_clust_topk",
+                                       po::value<uint32_t>(&extra_opts.block_assigning_clust_topk)->default_value(extra_opts.block_assigning_clust_topk),
+                                       "Assign each point to k cluters.");
+
+
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
                                        "Load only train_points_limit from training data.");
@@ -197,6 +209,7 @@ int main(int argc, char **argv)
             extra_opts.starters_clust_spherical = true;
         if (vm["starters_diversify"].as<bool>())
             extra_opts.starters_diversify = true;
+
 
     }
     catch (const std::exception &ex)

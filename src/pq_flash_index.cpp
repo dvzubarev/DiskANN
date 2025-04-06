@@ -111,6 +111,10 @@ template <typename T, typename CT, typename LabelT> PQFlashIndex<T, CT, LabelT>:
 
 template <typename T, typename CT, typename LabelT> inline uint64_t PQFlashIndex<T, CT, LabelT>::get_node_sector(uint64_t node_id)
 {
+    if (this->_idx2block_map) {
+        //the first sector is meta.
+        return 1 + this->_idx2block_map[node_id];
+    }
     return 1 + (_nnodes_per_sector > 0 ? node_id / _nnodes_per_sector
                                        : node_id * DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN));
 }
@@ -143,6 +147,7 @@ void PQFlashIndex<T, CT, LabelT>::setup_thread_data(uint64_t nthreads, uint64_t 
         {
             SSDThreadData<T, CT> *data = new SSDThreadData<T, CT>(this->_aligned_dim,
                                                                   this->_aligned_compressed_vec_dim,
+                                                                  this->_max_degree,
                                                                   this->_faiss_storage.get(),
                                                                   visited_reserve);
             this->reader->register_thread();
@@ -1175,6 +1180,27 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     diskann::cout << ", max node len (bytes): " << _max_node_len;
     diskann::cout << ", max node degree: " << _max_degree << std::endl;
 
+    auto idx2block_path = this->_disk_index_file + "_idx2block_map.ibin";
+    if (file_exists(idx2block_path)){
+        size_t map_num_points, map_dim;
+        uint32_t* pd;
+        diskann::cout<<"Load idx2block and block2idxs mappings."<<std::endl;
+        load_bin<uint32_t>(idx2block_path, pd, map_num_points, map_dim);
+        _idx2block_map.reset(pd);
+        if(map_num_points != this->_num_points)
+            throw ANNException("Map num points does not equal to total points",
+                               -1, __FUNCSIG__, __FILE__, __LINE__);
+
+        auto block2idx_path = this->_disk_index_file + "_block2idx_map.ibin";
+        size_t temp_blocks_n, nnodes_per_block;
+        uint32_t* bd;
+        load_bin<uint32_t>(block2idx_path, bd, temp_blocks_n, nnodes_per_block);
+        _block2idx_map.reset(bd);
+        if(nnodes_per_block != this->_nnodes_per_sector)
+            throw ANNException("Invalid nnodes per block!",
+                               -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
 #ifdef EXEC_ENV_OLS
     delete[] bytes;
 #else
@@ -1860,6 +1886,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     Timer io_timer, cpu_timer;
 
     auto query_scratch = &(req_data->scratch);
+    cache_t<T>& cache = req_data->cache;
+
     T *aligned_query_T = query_scratch->aligned_query_T();
     // pointers to buffers for data
     T *data_buf = query_scratch->coord_scratch;
@@ -1916,8 +1944,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         {
             auto nbr = retset.closest_unexpanded();
             num_seen++;
-            auto iter = _nhood_cache.find(nbr.id);
-            if (iter != _nhood_cache.end())
+
+            auto iter = cache.nhood_cache_.find(nbr.id);
+            if (iter != cache.nhood_cache_.end())
             {
                 cached_nhoods.push_back(std::make_pair(nbr.id, iter->second));
                 if (stats != nullptr)
@@ -1973,7 +2002,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         // process cached nhoods
         for (auto &cached_nhood : cached_nhoods)
         {
-            auto global_cache_iter = _coord_cache.find(cached_nhood.first);
+            auto global_cache_iter = cache.coord_cache_.find(cached_nhood.first);
             T *node_fp_coords_copy = global_cache_iter->second;
             float cur_expanded_dist;
             if (!_use_disk_index_pq)
@@ -2036,13 +2065,52 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         for (auto &frontier_nhood : frontier_nhoods)
         {
 #endif
-            char *node_disk_buf = offset_to_node(frontier_nhood.second, frontier_nhood.first);
-            uint32_t *node_buf = offset_to_node_nhood(node_disk_buf);
-            uint64_t nnbrs = (uint64_t)(*node_buf);
-            //If frontier_nhood.first < _starters_num then this is an
-            //auxiliary starter point. We do not return such points, so it
-            //is not needed to calculate distance on uncompressed vectors.
-            T *node_fp_coords = offset_to_node_coords(node_disk_buf);
+
+            //save everything for cur_idx in those vars
+            char *node_disk_buf = nullptr;
+            uint32_t *node_buf;
+            uint64_t nnbrs;
+            T *node_fp_coords;
+
+
+            char* block = frontier_nhood.second;
+            uint32_t cur_idx = frontier_nhood.first;
+
+            std::vector<uint32_t> block_idxs;
+            block_idxs.reserve(_nnodes_per_sector);
+            if(this->_block2idx_map){
+                // get_node_sector returns +1 block num, cuz there is a meta block at the beginning of the index file.
+                // We need here logical block num.
+                size_t cur_offs = (get_node_sector(cur_idx) - 1) * _nnodes_per_sector;
+                size_t cur_len = std::min(this->_nnodes_per_sector, this->get_num_points() - cur_offs);
+                // std::span<uint32_t> block_idxs = std::span<uint32_t>(this->_block2idx_map.get() + cur_offs, cur_len);
+                block_idxs.assign(this->_block2idx_map.get() + cur_offs, _block2idx_map.get() + cur_offs + cur_len);
+            }else{
+                auto start_idx = (get_node_sector(cur_idx) - 1) * _nnodes_per_sector;
+                for (int i = 0; i< _nnodes_per_sector; ++i){
+                    if (start_idx + i >= get_num_points())
+                        break;
+                    block_idxs.push_back(start_idx + i);
+                }
+            }
+
+            for (auto bidx : block_idxs){
+                uint32_t nns = *(uint32_t*)(block + _disk_bytes_per_point);
+                if (bidx == cur_idx){
+                    node_disk_buf = block;
+                    node_buf = offset_to_node_nhood(node_disk_buf);
+                    nnbrs = (uint64_t)(*node_buf);
+                    node_fp_coords = offset_to_node_coords(node_disk_buf);
+                }else{
+                    cache.insert(bidx, (const T*)block,
+                                 (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
+                                 nns);
+                }
+                block = block + _max_node_len;
+            }
+
+            assert(node_disk_buf);
+
             memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
             float cur_expanded_dist;
             if (!_use_disk_index_pq)

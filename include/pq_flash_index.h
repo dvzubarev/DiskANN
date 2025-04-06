@@ -234,6 +234,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     uint64_t _disk_bytes_per_point = 0; // Number of bytes
 
     std::string _disk_index_file;
+
+    std::unique_ptr<uint32_t[]> _idx2block_map;
+    std::unique_ptr<uint32_t[]> _block2idx_map;
     std::vector<std::pair<uint32_t, uint32_t>> _node_visit_counter;
 
     //starters support

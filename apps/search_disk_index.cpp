@@ -597,7 +597,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     diskann::cout.precision(2);
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
-    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Beamwidth" << std::setw(16) << "QPS" << std::setw(19)
+    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits" << std::setw(16) << "QPS" << std::setw(19)
     << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(20) << "Precompute (μs)" << std::setw(16)
     << "CPU (μs)";
     if (print_io_time){
@@ -740,6 +740,8 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
 
         auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
                                                          [](const diskann::QueryStats &stats) { return stats.io_us; });
+        auto mean_cache_hits = diskann::get_mean_stats<float>(stats, query_num,
+                                                              [](const diskann::QueryStats &stats) { return stats.n_cache_hits; });
 
         double recall = 0;
         if (calc_recall_flag)
@@ -749,7 +751,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             best_recall = std::max(recall, best_recall);
         }
 
-        diskann::cout << std::setw(6) << L << std::setw(12) << optimized_beamwidth << std::setw(16) << qps
+        diskann::cout << std::setw(6) << L << std::setw(12) << mean_cache_hits << std::setw(16) << qps
         << std::setw(16) << mean_latency << std::setw(16) << mean_ios
         << std::setw(20) << mean_precompute_cpuus << std::setw(16) << mean_cpuus;
         if (print_io_time){
@@ -782,7 +784,10 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::save_bin<float>(cur_result_path, query_result_dists[test_id++].data(), query_num, recall_at);
     }
 
-    diskann::aligned_free(query);
+    if(extra_opts.batch_size > 1)
+        delete[] query;
+    else
+        diskann::aligned_free(query);
     diskann::aligned_free(compressed_query);
     delete [] gt_ids;
     delete [] gt_dists;

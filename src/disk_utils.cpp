@@ -26,6 +26,12 @@
 namespace diskann
 {
 
+template <typename T>
+uint32_t calc_nodes_per_block(uint32_t RDegree, size_t dim){
+    auto max_node_len = (((uint64_t)RDegree + 1) * sizeof(uint32_t)) + (dim * sizeof(T));
+    return defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
+}
+
 void add_new_file_to_single_index(std::string index_file, std::string new_file)
 {
     std::unique_ptr<uint64_t[]> metadata;
@@ -852,6 +858,117 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
+                        const blocks_mapping_t& block_mapping, uint32_t starters_num)
+{
+    uint32_t npts, ndims;
+
+    // amount to read or write in one shot
+    size_t read_blk_size = 64 * 1024 * 1024;
+    size_t write_blk_size = read_blk_size;
+    // auto preader = open_cached_ifstream(data_file, read_blk_size);
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    float* base_vecs = mmaped_data_file.buf();
+
+    size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
+
+
+    cached_ofstream diskann_writer(output_file, write_blk_size);
+
+    InMemGraphStore graph(data_file.num_points, 0);
+    auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
+    assert (temp_num == data_file.num_points);
+
+    uint32_t width_u32 = graph.get_max_observed_degree();
+    uint64_t medoid, max_node_len, nnodes_per_sector;
+    medoid = (uint64_t)medoid_u32;
+    auto vamana_frozen_loc = medoid;
+    max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
+    nnodes_per_sector = calc_nodes_per_block<T>(width_u32, ndims_64);
+    if (nnodes_per_sector == 0) {
+        throw ANNException("nnodes_per_sector == 0 unsupported for now", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    diskann::cout << "medoid: " << medoid << "B" << std::endl;
+    diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
+    diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
+
+    // defaults::SECTOR_LEN buffer for each sector
+    std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
+    std::unique_ptr<char[]> multisector_buf = std::make_unique<char[]>(ROUND_UP(max_node_len, defaults::SECTOR_LEN));
+    std::unique_ptr<char[]> node_buf = std::make_unique<char[]>(max_node_len);
+
+    // number of sectors (1 for meta data)
+    uint64_t n_sectors = ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector;
+    uint64_t n_data_nodes_per_sector = 0;
+
+    uint64_t disk_index_file_size = (n_sectors +  1) * defaults::SECTOR_LEN;
+
+    std::vector<uint64_t> output_file_meta;
+    output_file_meta.push_back(npts_64);
+    output_file_meta.push_back(ndims_64);
+    output_file_meta.push_back(medoid);
+    output_file_meta.push_back(max_node_len);
+    output_file_meta.push_back(nnodes_per_sector);
+    output_file_meta.push_back(vamana_frozen_num);
+    output_file_meta.push_back(vamana_frozen_loc);
+    output_file_meta.push_back(starters_num);
+    auto append_reorder_data=false;
+    output_file_meta.push_back((uint64_t)append_reorder_data);
+    output_file_meta.push_back(disk_index_file_size);
+    //TODO WRITE BLOCK SIZE
+
+    diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+
+    diskann::cout << "# sectors: " << n_sectors << std::endl;
+
+    // Write multiple nodes per sector
+    for (uint64_t sector = 0; sector < n_sectors; sector++)
+    {
+        if (sector % 100000 == 0)
+        {
+            diskann::cout << "Sector #" << sector << "written" << std::endl;
+        }
+        memset(sector_buf.get(), 0, defaults::SECTOR_LEN);
+        std::span<const uint32_t> block_idxs = block_mapping.block_idxs(sector);
+        int node_num = 0;
+        for (auto idx : block_idxs){
+            assert (idx != blocks_mapping_t::EMPTY);
+            memset(node_buf.get(), 0, max_node_len);
+            float* node_coords = base_vecs + ((uint64_t) ndims_64 * idx);
+            memcpy(node_buf.get(), node_coords, ndims_64 * sizeof(T));
+
+            // write nnbrs
+
+            auto& nns = graph.neighbours(idx);
+            uint32_t nns_num = (std::min)((uint32_t)nns.size(), width_u32);
+            *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = nns_num;
+
+            // write nhood next
+            memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
+                   (std::min)(nns_num, width_u32) * sizeof(uint32_t));
+
+            // get offset into sector_buf
+            char *sector_node_buf = sector_buf.get() + (node_num * max_node_len);
+
+            // copy node buf into sector_node_buf
+            memcpy(sector_node_buf, node_buf.get(), max_node_len);
+            node_num++;
+        }
+        // flush sector to disk
+        diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+    }
+
+
+    diskann_writer.close();
+    diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), output_file_meta.size(), 1, 0);
+    //save mappings
+    diskann::save_bin(output_file + "_idx2block_map.ibin", block_mapping.idx2block_.data(), data_file.num_points, 1);
+    diskann::save_bin(output_file + "_block2idx_map.ibin", block_mapping.block2idx_.data(), n_sectors, nnodes_per_sector);
+    diskann::cout << "Output disk index file written to " << output_file << std::endl;
+}
+
+template <typename T>
+void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
                         const std::string reorder_data_file, uint32_t starters_num)
 {
     uint32_t npts, ndims;
@@ -1393,7 +1510,17 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     timer.reset();
     if (!use_disk_pq)
     {
-        diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "", starters_num);
+        if (extra_opts.block_assigning_algo != "none"){
+            blocks_mapping_t blocks_mapping = assign_points_to_blocks(data_file, starters_path,
+                                                                      mem_index_path,
+                                                                      diskann::Metric::L2,
+                                                                      calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
+            diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
+
+            diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping, starters_num);
+        }else{
+            diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "", starters_num);
+        }
     }
     else
     {
@@ -1457,6 +1584,10 @@ template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const fbin_file_t& d
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
                                                           const std::string reorder_data_file,
+                                                          uint32_t starters_num);
+template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
+                                                          const std::string output_file,
+                                                          const blocks_mapping_t& block_mapping,
                                                           uint32_t starters_num);
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,

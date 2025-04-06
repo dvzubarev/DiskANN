@@ -32,6 +32,8 @@ typedef int FileHandle;
 #include "windows_customizations.h"
 #include "diskann_extra_opts.h"
 #include "fbin_file.h"
+#include "assign_to_blocks.h"
+
 
 namespace diskann
 {
@@ -109,5 +111,10 @@ DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const st
                                           const std::string output_file,
                                           const std::string reorder_data_file = std::string(""),
                                           uint32_t starters_num=0);
+template <typename T>
+DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,
+                                          const std::string output_file,
+                                          const blocks_mapping_t& block_mapping,
+                                          uint32_t starters_num);
 
 } // namespace diskann

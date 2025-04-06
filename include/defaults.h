@@ -21,7 +21,7 @@ const float GRAPH_SLACK_FACTOR = 1.3f;
 
 // SSD Index related limits
 const uint64_t MAX_GRAPH_DEGREE = 512;
-const uint64_t SECTOR_LEN = 4096;
+const uint64_t SECTOR_LEN = 32 * 4096;
 const uint64_t MAX_N_SECTOR_READS = 128;
 
 // following constants should always be specified, but are useful as a
