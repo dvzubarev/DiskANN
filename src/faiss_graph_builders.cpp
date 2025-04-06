@@ -145,18 +145,18 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         Timer timer;
 
 
-        auto dataset = raft::make_host_matrix_view<const float, uint32_t>(vecs, num_vecs, (size_t)dim);
+        auto dataset = raft::make_host_matrix_view<const float, int64_t>(vecs, num_vecs, (size_t)dim);
         auto index = cuvs::neighbors::cagra::index<float, uint32_t>{
             cuvs::neighbors::cagra::build(raft_handle, index_params, dataset)};
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
         auto device_graph = index.graph();
 
-        auto graph = raft::make_host_matrix<uint32_t, uint32_t>(device_graph.extent(0), device_graph.extent(1));
+        auto graph = raft::make_host_matrix<uint32_t, int64_t, raft::row_major>(device_graph.extent(0), device_graph.extent(1));
         raft::copy(graph.data_handle(),
                    device_graph.data_handle(),
                    device_graph.size(),
-                   raft_handle.get_stream());
+                   raft::resource::get_cuda_stream(raft_handle));
         raft::resource::sync_stream(raft_handle);
 
         std::vector<location_t> nns;
@@ -164,6 +164,8 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
 
         entry_point = calculate_medoid(vecs, num_vecs, dim);
 
+        assert (num_vecs == index.size());
+        assert (params.max_degree == index.graph_degree());
         for (size_t i = 0; i < num_vecs; i++) {
             for (size_t j = 0; j < params.max_degree; j++) {
                 auto nn = graph(i, j);
