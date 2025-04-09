@@ -132,7 +132,11 @@ int main(int argc, char **argv)
         optional_configs.add_options()("block_assigning_clust_topk",
                                        po::value<uint32_t>(&extra_opts.block_assigning_clust_topk)->default_value(extra_opts.block_assigning_clust_topk),
                                        "Assign each point to k cluters.");
-
+        optional_configs.add_options()("block_size",
+                                       po::value<uint32_t>(&extra_opts.block_size)->default_value(extra_opts.block_size),
+                                       "Block is an access unit of the graph stored on the disc."
+                                       "It contains original vector and neighbors of the nodes."
+                                       "Nodes are assigned to the block either sequentially or by the algorithm specified in block_assigning_algo.");
 
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
@@ -249,6 +253,9 @@ int main(int argc, char **argv)
             return -1;
         }
     }
+
+    diskann::defaults::init_block_size(extra_opts.block_size);
+    diskann::cout<<"Block size is set to "<<diskann::defaults::SECTOR_LEN<<std::endl;
 
     std::string params = std::string(std::to_string(R)) + " " + std::string(std::to_string(L)) + " " +
                          std::string(std::to_string(B)) + " " + std::string(std::to_string(M)) + " " +

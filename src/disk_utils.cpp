@@ -904,6 +904,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     uint64_t disk_index_file_size = (n_sectors +  1) * defaults::SECTOR_LEN;
 
     std::vector<uint64_t> output_file_meta;
+    output_file_meta.push_back(defaults::SECTOR_LEN);
     output_file_meta.push_back(npts_64);
     output_file_meta.push_back(ndims_64);
     output_file_meta.push_back(medoid);
@@ -915,7 +916,6 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     auto append_reorder_data=false;
     output_file_meta.push_back((uint64_t)append_reorder_data);
     output_file_meta.push_back(disk_index_file_size);
-    //TODO WRITE BLOCK SIZE
 
     diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
 
@@ -1067,6 +1067,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     uint64_t disk_index_file_size = (n_sectors + n_reorder_sectors + 1) * defaults::SECTOR_LEN;
 
     std::vector<uint64_t> output_file_meta;
+    output_file_meta.push_back(defaults::SECTOR_LEN);
     output_file_meta.push_back(npts_64);
     output_file_meta.push_back(ndims_64);
     output_file_meta.push_back(medoid);

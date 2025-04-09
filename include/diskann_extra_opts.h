@@ -23,6 +23,7 @@ struct disk_builder_extra_opts_t{
 
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;
+    uint32_t block_size = 4096;
 
     //When true only train index/encoders on provided data.
     bool skip_index_building = false;

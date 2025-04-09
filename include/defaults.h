@@ -21,7 +21,8 @@ const float GRAPH_SLACK_FACTOR = 1.3f;
 
 // SSD Index related limits
 const uint64_t MAX_GRAPH_DEGREE = 512;
-const uint64_t SECTOR_LEN = 32 * 4096;
+//Experiment with block size, change block size at runtime.
+extern uint64_t SECTOR_LEN;
 const uint64_t MAX_N_SECTOR_READS = 128;
 
 // following constants should always be specified, but are useful as a
@@ -30,5 +31,10 @@ const uint32_t MAX_DEGREE = 64;
 const uint32_t BUILD_LIST_SIZE = 100;
 const uint32_t SATURATE_GRAPH = false;
 const uint32_t SEARCH_LIST_SIZE = 100;
+
+inline void init_block_size(uint64_t value){
+    SECTOR_LEN = value;
+}
 } // namespace defaults
+
 } // namespace diskann

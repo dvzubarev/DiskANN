@@ -1112,6 +1112,15 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     READ_U32(index_metadata, nr);
     READ_U32(index_metadata, nc);
 
+    uint64_t block_size;
+    READ_U64(index_metadata, block_size);
+    if (block_size > 128 * 4096){
+        throw ANNException("Unsupported block_size: " + std::to_string(block_size),
+                           -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    defaults::init_block_size(block_size);
+    diskann::cout<<"Block size is set to "<<defaults::SECTOR_LEN<<std::endl;
+
     uint64_t disk_nnodes;
     uint64_t disk_ndims; // can be disk PQ dim if disk_PQ is set to true
     READ_U64(index_metadata, disk_nnodes);
