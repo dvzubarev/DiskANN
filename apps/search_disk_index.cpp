@@ -53,6 +53,7 @@ struct search_disk_extra_opts{
     uint32_t starters_degree = 0;
 
     uint32_t local_cache_max_size = 3000;
+    bool calc_dist_from_block_points = false;
 
 
 };
@@ -369,6 +370,7 @@ public:
                     args.starters_max_degree = opts_.starters_degree;
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
+                args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
 
 
                 flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
@@ -861,6 +863,10 @@ int main(int argc, char **argv)
                                        "Limit max number of neighbors for a starter to this number. "
                                        "If 0 use all neighbours.");
 
+        optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
+                                       "Add all points and their neighbour from the block to the search queue.");
+
+
 
         optional_configs.add_options()(
             "search_io_limit",
@@ -908,6 +914,8 @@ int main(int argc, char **argv)
             extra_opts.unpack_faiss_codes = true;
         if (vm["disable_starters"].as<bool>())
             extra_opts.enable_starters = false;
+        if (vm["calc_dist_from_block_points"].as<bool>())
+            extra_opts.calc_dist_from_block_points = true;
 
     }
     catch (const std::exception &ex)

@@ -2113,9 +2113,30 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                     nnbrs = (uint64_t)(*node_buf);
                     node_fp_coords = offset_to_node_coords(node_disk_buf);
                 }else{
-                    cache.insert(bidx, (const T*)block,
-                                 (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
-                                 nns);
+                    if (not extra_args.calc_dist_from_block_points) {
+                        cache.insert(bidx, (const T*)block,
+                                     (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
+                                     nns);
+                    }else{
+                        cpu_timer.reset();
+                        if (visited.insert(bidx).second) {
+                            auto distance = _dist_cmp->compare(aligned_query_T, (const T*)block, (uint32_t)this->_data_dim);
+                            full_retset.push_back(Neighbor(bidx, distance));
+                        }
+                        const uint32_t* nntemp = (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
+                        compute_dists(nntemp, nns, dist_scratch);
+                        if (stats != nullptr) {
+                            stats->n_cmps += (uint32_t)nns;
+                            stats->cpu_us += (float)cpu_timer.elapsed();
+                        }
+                        cpu_timer.reset();
+                        for (uint64_t m = 0; m < nns; ++m) {
+                            uint32_t id = nntemp[m];
+                            if (visited.insert(id).second)
+                                retset.insert(Neighbor(id, dist_scratch[m]));
+                        }
+                    }
+
                 }
                 block = block + _max_node_len;
             }
