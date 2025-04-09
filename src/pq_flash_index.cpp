@@ -1896,6 +1896,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     auto query_scratch = &(req_data->scratch);
     cache_t<T>& cache = req_data->cache;
+    cache.max_sz_ = extra_args.local_cache_max_size;
+    assert (cache.cached_ == 0);
 
     T *aligned_query_T = query_scratch->aligned_query_T();
     // pointers to buffers for data

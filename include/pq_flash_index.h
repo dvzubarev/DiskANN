@@ -36,6 +36,7 @@ struct search_extra_args{
 
     size_t starters_max_degree;
 
+    uint32_t local_cache_max_size;
 };
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex

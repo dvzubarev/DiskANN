@@ -52,6 +52,9 @@ struct search_disk_extra_opts{
     uint32_t starters_topk = 3;
     uint32_t starters_degree = 0;
 
+    uint32_t local_cache_max_size = 3000;
+
+
 };
 
 
@@ -365,6 +368,7 @@ public:
                     args.starter_dists = std::span(starter_dists_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
                     args.starters_max_degree = opts_.starters_degree;
                 }
+                args.local_cache_max_size = opts_.local_cache_max_size;
 
 
                 flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
@@ -839,6 +843,8 @@ int main(int argc, char **argv)
         optional_configs.add_options()("beamwidth,W", po::value<uint32_t>(&W)->default_value(2),
                                        program_options_utils::BEAMWIDTH);
         optional_configs.add_options()("num_nodes_to_cache", po::value<uint32_t>(&num_nodes_to_cache)->default_value(0),
+                                       program_options_utils::NUMBER_OF_NODES_TO_CACHE);
+        optional_configs.add_options()("local_cache_max_size", po::value<uint32_t>(&extra_opts.local_cache_max_size)->default_value(extra_opts.local_cache_max_size),
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
                                        "Process queries in batches. It has effect only when using with faiss indices.");
