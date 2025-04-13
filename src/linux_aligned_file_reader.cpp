@@ -91,7 +91,7 @@ void execute_io(io_context_t ctx, int fd, std::vector<AlignedRead> &read_reqs, u
 }
 } // namespace
 
-LinuxAlignedFileReader::LinuxAlignedFileReader()
+LinuxAlignedFileReader::LinuxAlignedFileReader(bool use_os_page_cache):use_os_page_cache_(use_os_page_cache)
 {
     this->file_desc = -1;
 }
@@ -198,7 +198,9 @@ void LinuxAlignedFileReader::deregister_all_threads()
 
 void LinuxAlignedFileReader::open(const std::string &fname)
 {
-    int flags = O_DIRECT | O_RDONLY | O_LARGEFILE;
+    int flags = O_RDONLY | O_LARGEFILE;
+    if (not use_os_page_cache_)
+        flags = flags | O_DIRECT;
     this->file_desc = ::open(fname.c_str(), flags);
     // error checks
     assert(this->file_desc != -1);

@@ -31,6 +31,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "linux_aligned_file_reader.h"
+#include "mem_utils.h"
+
 #else
 #ifdef USE_BING_INFRA
 #include "bing_aligned_file_reader.h"
@@ -54,6 +56,9 @@ struct search_disk_extra_opts{
 
     uint32_t local_cache_max_size = 3000;
     bool calc_dist_from_block_points = false;
+
+    bool use_os_page_cache = false;
+    double os_page_cache_loading_rate = 0.5;
 
 
 };
@@ -440,6 +445,15 @@ public:
    
 };
 
+void prepare_index_page_cache(const std::string& index_path_prefix, double sampling_rate){
+    auto disk_index_file = index_path_prefix + "_disk.index";
+    diskann::drop_page_cache(disk_index_file);
+    diskann::load_pages(disk_index_file, sampling_rate);
+    auto cached_ratio = diskann::cached_pages_percentage(disk_index_file);
+    diskann::cerr<<"after load cache: index file cached_pages_ratio="<<cached_ratio<<std::endl;
+
+}
+
 // * Search functions
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
@@ -524,7 +538,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     reader.reset(new diskann::BingAlignedFileReader());
 #endif
 #else
-    reader.reset(new LinuxAlignedFileReader());
+    reader.reset(new LinuxAlignedFileReader(extra_opts.use_os_page_cache));
 #endif
 
     std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>> _pFlashIndex(
@@ -629,6 +643,10 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     double starters_diversification = -1;
     for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
     {
+        if (extra_opts.use_os_page_cache) {
+            prepare_index_page_cache(index_path_prefix, extra_opts.os_page_cache_loading_rate);
+        }
+
         uint32_t L = Lvec[test_id];
 
         if (L < recall_at)
@@ -866,6 +884,13 @@ int main(int argc, char **argv)
         optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
                                        "Add all points and their neighbour from the block to the search queue.");
 
+        optional_configs.add_options()("use_os_page_cache", po::bool_switch()->default_value(false),
+                                       "When set to true do not pass O_DIRECT when opening index file.");
+
+        optional_configs.add_options()("os_page_cache_loading_rate", po::value<double>(&extra_opts.os_page_cache_loading_rate)->default_value(extra_opts.os_page_cache_loading_rate),
+                                       "When use_os_page_cache is true, preload a portion of pages before search."
+                                       "When this value is 0, drop cache for all pages, when 1 load all pages sequentially.");
+
 
 
         optional_configs.add_options()(
@@ -916,6 +941,8 @@ int main(int argc, char **argv)
             extra_opts.enable_starters = false;
         if (vm["calc_dist_from_block_points"].as<bool>())
             extra_opts.calc_dist_from_block_points = true;
+        if (vm["use_os_page_cache"].as<bool>())
+            extra_opts.use_os_page_cache = true;
 
     }
     catch (const std::exception &ex)

@@ -14,7 +14,7 @@ class LinuxAlignedFileReader : public AlignedFileReader
     io_context_t bad_ctx = (io_context_t)-1;
 
   public:
-    LinuxAlignedFileReader();
+    LinuxAlignedFileReader(bool use_os_page_cache);
     ~LinuxAlignedFileReader();
 
     IOContext &get_ctx();
@@ -34,6 +34,8 @@ class LinuxAlignedFileReader : public AlignedFileReader
     // process batch of aligned requests in parallel
     // NOTE :: blocking call
     void read(std::vector<AlignedRead> &read_reqs, IOContext &ctx, bool async = false);
+
+    bool use_os_page_cache_;
 };
 
 #endif

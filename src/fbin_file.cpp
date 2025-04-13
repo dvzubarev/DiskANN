@@ -87,6 +87,7 @@ void mmaped_fbin_file_t::init_buf(){
     if (fstat(fd, &sb) != 0)
     {
         std::cerr << "Failed to fstat: "<<path << std::endl;
+        close(fd);
         return;
     }
     fileSize_ = sb.st_size;
