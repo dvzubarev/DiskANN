@@ -95,6 +95,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.create_n_starters)->default_value(extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
                                        " If create_n_starters is zero do nothing.");
+        optional_configs.add_options()("starters_clusterize_algo",
+                                       po::value<std::string>(&extra_opts.starters_clusterize_algo)->default_value(extra_opts.starters_clusterize_algo),
+                                       "Clustering algorithm: kmeans (default), kmeans++, bal-kmeans (balanced K-means).");
         optional_configs.add_options()("starters_nns_prune_alpha",
                                        po::value<float>(&extra_opts.starters_nns_prune_alpha)->default_value(extra_opts.starters_nns_prune_alpha),
                                        "Pruning parameter alpha. Pruning is used when assigning nearest neighbors to each starter."

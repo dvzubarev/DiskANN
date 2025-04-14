@@ -14,7 +14,7 @@ class LinuxAlignedFileReader : public AlignedFileReader
     io_context_t bad_ctx = (io_context_t)-1;
 
   public:
-    LinuxAlignedFileReader(bool use_os_page_cache);
+    LinuxAlignedFileReader(bool use_os_page_cache=false);
     ~LinuxAlignedFileReader();
 
     IOContext &get_ctx();

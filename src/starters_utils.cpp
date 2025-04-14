@@ -11,6 +11,12 @@
 #include <faiss/gpu/GpuDistance.h>
 #include <faiss/gpu/GpuIndexFlat.h>
 
+#include <cuvs/cluster/kmeans.hpp>
+#include <raft/core/host_mdarray.hpp>
+#include <raft/core/device_mdarray.hpp>
+
+#include <raft/core/device_resources.hpp>
+
 
 #include "in_mem_graph_store.h"
 #include "faiss_graph_builders.h"
@@ -20,7 +26,6 @@
 
 
 namespace diskann{
-
 void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
                       const diskann::Metric compareMetric,
                       const disk_builder_extra_opts_t& opts,
@@ -38,7 +43,7 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     cp.verbose = true;
     cp.spherical = opts.starters_clust_spherical;
     cp.min_points_per_centroid = 20;
-    cp.max_points_per_centroid = 256;
+    cp.max_points_per_centroid = 1024;
     faiss::Clustering kMeans(dim, opts.create_n_starters, cp);
     try{
         if (use_gpu and gpu_avail()){
@@ -57,6 +62,101 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
 
     diskann::save_bin(out_file, kMeans.centroids.data(), opts.create_n_starters, dim);
 }
+
+void cuvs_clusterize(float* vecs, size_t num_train, uint32_t dim,
+                     const diskann::Metric compareMetric,
+                     const disk_builder_extra_opts_t& opts,
+                     const std::string& out_file, bool use_gpu = true)
+{
+    if (not use_gpu) {
+        throw diskann::ANNException("Kmeans++ or balanced kmeans works only on GPU.", -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+    if (not gpu_avail()) {
+        throw diskann::ANNException("GPU is not available for clustering.", -1, __FUNCSIG__, __FILE__, __LINE__);
+
+    }
+    std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
+    auto resources = gpu_res->getResources();
+    auto device = 0;
+    resources->initializeForDevice(device);
+    const raft::resources& raft_handle = resources->getRaftHandleCurrentDevice();
+
+    size_t mf, mt;
+    cudaMemGetInfo(&mf, &mt);
+    auto device_mem_needed = num_train * dim * 4 + opts.create_n_starters * dim * 4;
+    if (device_mem_needed > mf) {
+        auto possib_train_num = mf - opts.create_n_starters * dim * 4;
+        possib_train_num = possib_train_num / dim / 4;
+        throw diskann::ANNException("cuvs_clusters: reduce train size to " + std::to_string(possib_train_num),
+                                    -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    auto train_data = raft::make_device_matrix<float, int64_t>(raft_handle, num_train, dim);
+    raft::copy(train_data.data_handle(),
+               vecs,
+               num_train * dim,
+               raft::resource::get_cuda_stream(raft_handle));
+    auto centroids = raft::make_device_matrix<float, int64_t>(raft_handle, opts.create_n_starters, dim);
+
+
+    if (opts.starters_clusterize_algo == "kmeans++") {
+        diskann::cout << "Clusterize  " << num_train << " vecs ("<< dim<<" dim) using cuvs K-means++." << std::endl;
+
+        auto params = cuvs::cluster::kmeans::params();
+        params.n_clusters = opts.create_n_starters;
+        params.verbosity = rapids_logger::level_enum::debug;
+
+        auto inertia = raft::make_host_scalar<float>(0);
+        auto n_iter  = raft::make_host_scalar<int64_t>(0);
+
+        cuvs::cluster::kmeans::fit(raft_handle,
+                                   params,
+                                   raft::make_device_matrix_view<const float, int64_t>(train_data.data_handle(), num_train, dim),
+                                   std::nullopt,
+                                   raft::make_device_matrix_view<float, int64_t>(centroids.data_handle(), params.n_clusters, dim),
+                                   inertia.view(),
+                                   n_iter.view());
+        diskann::cout<<"Clustering done, num of iters="<<n_iter(0)<<", inertia="<<inertia(0)<<std::endl;
+
+
+    }else if(opts.starters_clusterize_algo == "bal-kmeans"){
+        diskann::cout << "Clusterize  " << num_train << " vecs ("<< dim<<" dim) using balanced K-means." << std::endl;
+
+        auto params = cuvs::cluster::kmeans::balanced_params();
+        params.n_iters = 20;
+        params.metric = cuvs::distance::DistanceType::L2Expanded;
+        cuvs::cluster::kmeans::fit(raft_handle,
+                                   params,
+                                   raft::make_device_matrix_view<const float, int64_t>(train_data.data_handle(), num_train, dim),
+                                   raft::make_device_matrix_view<float, int64_t>(centroids.data_handle(), opts.create_n_starters, dim));
+    }
+    auto host_centrs = raft::make_host_matrix<float, int64_t>(opts.create_n_starters, dim);
+    raft::copy(host_centrs.data_handle(),
+               centroids.data_handle(),
+               centroids.size(),
+               raft::resource::get_cuda_stream(raft_handle));
+    raft::resource::sync_stream(raft_handle);
+
+
+    diskann::save_bin(out_file, host_centrs.data_handle(), opts.create_n_starters, dim);
+}
+
+void dispatch_clusterize(float* vecs, size_t num_train, uint32_t dim,
+                         const diskann::Metric compareMetric,
+                         const disk_builder_extra_opts_t& opts,
+                         const std::string& out_file,
+                         bool use_gpu)
+{
+    if (opts.starters_clusterize_algo == "kmeans") {
+        faiss_clusterize(vecs, num_train, dim, compareMetric, opts, out_file, use_gpu);
+    }else if(opts.starters_clusterize_algo == "kmeans++" || opts.starters_clusterize_algo == "bal-kmeans"){
+        cuvs_clusterize(vecs, num_train, dim, compareMetric, opts, out_file, use_gpu);
+    }else{
+        throw diskann::ANNException("Unknown clusterize algo: " + opts.starters_clusterize_algo, -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+}
+
 
 void prepend_starters(float* center_vecs, size_t centers_num, uint32_t dim,
                       const std::string & data_file_to_use,
@@ -116,7 +216,7 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
         diskann::load_bin<float>(data_file_to_use, train_data, vec_num, vec_dim);
         train_data_guard.reset(train_data);
         //TODO add timer
-        faiss_clusterize(train_data, vec_num, vec_dim, compareMetric, opts, starters_vecs_path);
+        dispatch_clusterize(train_data, vec_num, vec_dim, compareMetric, opts, starters_vecs_path, true);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< starters_vecs_path<< " file";
         return opts.create_n_starters;
     }else if (file_exists(starters_vecs_path)){
@@ -673,7 +773,7 @@ uint32_t create_or_assign_starters (const fbin_file_t& data_file,
         std::unique_ptr<float[]> train_data_guard {load_vecs_from_data_file(data_file)};
         float* train_data = train_data_guard.get();
         //TODO add timer
-        faiss_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, starters_vecs_path);
+        dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, starters_vecs_path, true);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< starters_vecs_path<< " file";
         return opts.create_n_starters;
     }else if (file_exists(starters_vecs_path)){
