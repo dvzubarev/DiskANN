@@ -2140,6 +2140,13 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 }
                 block = block + _max_node_len;
             }
+            if (_nnodes_per_sector == 0){
+                //one node does not fit into the block
+                node_disk_buf = offset_to_node(block, cur_idx);
+                node_buf = offset_to_node_nhood(node_disk_buf);
+                nnbrs = (uint64_t)(*node_buf);
+                node_fp_coords = offset_to_node_coords(node_disk_buf);
+            }
 
             assert(node_disk_buf);
 
