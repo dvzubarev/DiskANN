@@ -60,6 +60,9 @@ struct search_disk_extra_opts{
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
 
+    uint32_t faiss_gpu_pinned_mem_gb = 0;
+    uint32_t faiss_gpu_temp_mem_gb = 0;
+
 
 };
 
@@ -165,7 +168,7 @@ public:
                     iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
                 };
             else{
-                device_ = init_gpu();
+                device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
                 //put codebooks on gpu
                 size_t szb = 4 * NCb_ * query_dim_;
                 alloc_on_gpu(&cbs_on_dev_ptr_, iaq->aq->codebooks.data(), szb);
@@ -203,7 +206,7 @@ public:
                 throw diskann::ANNException("Starters dim and query dim does not match", -1);
             }
             if( device_ == -1 ){
-                device_ = init_gpu();
+                device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
             }
             compute_starters_ = true;
             starters_num_ = starters.vecs_num;
@@ -227,15 +230,15 @@ public:
     }
 
 
-    int init_gpu(){
+    int init_gpu(uint32_t faiss_gpu_pinned_mem_gb, uint32_t faiss_gpu_temp_mem_gb){
         int numDev = -1;
         cudaError_t err = cudaGetDeviceCount(&numDev);
         if (err != cudaSuccess)
             throw diskann::ANNException("precompute_on_gpu flag is set, but GPU returns err code " + std::to_string(err), -1);
 
         //Init faiss resources
-        gpu_res_.setTempMemory(2u * 1024 * 1024 * 1024);
-        gpu_res_.setPinnedMemory(3u * 1024 * 1024 * 1024);
+        gpu_res_.setTempMemory(faiss_gpu_temp_mem_gb * 1024 * 1024 * 1024);
+        gpu_res_.setPinnedMemory(faiss_gpu_pinned_mem_gb * 1024 * 1024 * 1024);
 
         int device = faiss::gpu::getCurrentDevice();
         //init devices for faiss
@@ -890,6 +893,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("os_page_cache_loading_rate", po::value<double>(&extra_opts.os_page_cache_loading_rate)->default_value(extra_opts.os_page_cache_loading_rate),
                                        "When use_os_page_cache is true, preload a portion of pages before search."
                                        "When this value is 0, drop cache for all pages, when 1 load all pages sequentially.");
+        optional_configs.add_options()("faiss_gpu_pinned_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_pinned_mem_gb)->default_value(extra_opts.faiss_gpu_pinned_mem_gb),
+                                       "Propagated to faiss::gpu::StandardGpuResources::setPinnedMemory()");
+        optional_configs.add_options()("faiss_gpu_temp_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_temp_mem_gb)->default_value(extra_opts.faiss_gpu_temp_mem_gb),
+                                       "Propagated to faiss::gpu::StandardGpuResources::setTempMemory()");
 
 
 
