@@ -84,6 +84,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_cagra_ivfpq_nprobes",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_nprobes)->default_value(extra_opts.graph_cagra_ivfpq_nprobes),
                                        "This flag has effect when cagra build type == ivfpq. It is nprobe of the IVF method.");
+        optional_configs.add_options()("graph_cagra_ivfpq_pq_dim",
+                                       po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_pq_dim)->default_value(extra_opts.graph_cagra_ivfpq_pq_dim),
+                                       "This flag has effect when cagra build type == ivfpq. It is PQ dim in IVF-PQ method.");
         optional_configs.add_options()("graph_cagra_nndescent_iters",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_nndescent_iters)->default_value(extra_opts.graph_cagra_nndescent_iters),
                                        "This flag has effect when cagra build type == nndescent. Number of iterations of nndescent method."),

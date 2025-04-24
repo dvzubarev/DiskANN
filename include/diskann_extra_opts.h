@@ -53,6 +53,7 @@ struct disk_builder_extra_opts_t{
     bool graph_cagra_ensure_conn = false;
     uint32_t graph_cagra_nndescent_iters = 30;
     uint32_t graph_cagra_ivfpq_nprobes = 0;
+    uint32_t graph_cagra_ivfpq_pq_dim = 0;
 
     float graph_vamana_gpu_max_fraction = 0.06;
 };

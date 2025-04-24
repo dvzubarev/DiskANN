@@ -131,18 +131,9 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         if (opts.graph_cagra_ivfpq_nprobes) {
             graph_build_params.search_params.n_probes = opts.graph_cagra_ivfpq_nprobes;
         }
-        //from cuvs::neighbors::ivf_pq::index<T>::calculate_pq_dim
-        auto temp_dim = dim;
-        if (temp_dim >= 128) { temp_dim /= 2; }
-        // Round it down to 32 to improve performance.
-        auto r = raft::round_down_safe<uint32_t>(temp_dim, 32);
-        if (r > 0) graph_build_params.build_params.pq_dim = r;
-        // If the dimensionality is really low, round it to the closest power-of-two
-        r = 1;
-        while ((r << 1) <= dim) {
-          r = r << 1;
-        }
-        graph_build_params.build_params.pq_dim = r;
+        graph_build_params.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
+        graph_build_params.build_params.pq_bits = 8;
+        graph_build_params.build_params.kmeans_trainset_fraction = 0.25;
 
         index_params.graph_build_params = graph_build_params;
 
