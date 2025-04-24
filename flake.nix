@@ -2,7 +2,7 @@
   description = "DiskAnn";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/bd3bac8bfb542dbde7ffffb6987a1a1f9d41699f";
+    nixpkgs.url = "nixpkgs/99eada0c920f5639d6b64d40592ff28cadcf381a";
     faiss.url = "github:dvzubarev/faiss";
   };
 
