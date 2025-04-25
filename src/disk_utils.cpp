@@ -1455,7 +1455,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     }else{
         diskann::cout << "Compressing " << data_file.dim << "-dimensional data data with faiss ("
         << extra_opts.faiss_index << ")"<< std::endl;
-        faiss_generate_mcq_data<T>(data_file, pq_pivots_path, pq_compressed_vectors_path,
+        faiss_generate_mcq_data<T>(extra_opts, data_file, pq_pivots_path, pq_compressed_vectors_path,
                                    compareMetric, extra_opts.faiss_index, extra_opts.skip_index_building);
     }
 

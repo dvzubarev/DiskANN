@@ -190,7 +190,8 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
 
 
 template <typename T>
-void faiss_generate_mcq_data(const fbin_file_t& data_file,
+void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
+                             const fbin_file_t& data_file,
                              const std::string &mcq_path,
                              const std::string &mcq_compressed_vectors_path,
                              const diskann::Metric compareMetric,
@@ -203,9 +204,13 @@ void faiss_generate_mcq_data(const fbin_file_t& data_file,
 
     if (!file_exists(mcq_path))
     {
+        size_t requested_train_size = opts.faiss_index_trainset_size;
+        if (requested_train_size == 0)
+            requested_train_size = data_file.num_points;
+        double p_val = (double)requested_train_size / (double)data_file.num_points_total_;
         // instantiates train_data with random sample updates train_size
-        gen_random_slice<T>(data_file.path.c_str(), data_file.p_val(), train_data, train_size, train_dim);
-        diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
+        gen_random_slice<T>(data_file.path.c_str(), p_val, train_data, train_size, train_dim);
+        diskann::cout << "Training Faisss quantizer with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = false;
         std::string factory_str = faiss_factory_str;
@@ -235,20 +240,23 @@ void faiss_generate_mcq_data(const fbin_file_t& data_file,
 }
 
 
-template void faiss_generate_mcq_data<float>(const fbin_file_t& data_file,
+template void faiss_generate_mcq_data<float>(const disk_builder_extra_opts_t& opts,
+                                             const fbin_file_t& data_file,
                                              const std::string &mcq_pivots_path,
                                              const std::string &mcq_compressed_vectors_path,
                                              const diskann::Metric compareMetric,
                                              const std::string& faiss_factory_str,
                                              bool skip_encoding);
 
-template void faiss_generate_mcq_data<uint8_t>(const fbin_file_t& data_file,
+template void faiss_generate_mcq_data<uint8_t>(const disk_builder_extra_opts_t& opts,
+                                               const fbin_file_t& data_file,
                                                const std::string &mcq_pivots_path,
                                                const std::string &mcq_compressed_vectors_path,
                                                const diskann::Metric compareMetric,
                                                const std::string& faiss_factory_str,
                                                bool skip_encoding);
-template void faiss_generate_mcq_data<int8_t>(const fbin_file_t& data_file,
+template void faiss_generate_mcq_data<int8_t>(const disk_builder_extra_opts_t& opts,
+                                              const fbin_file_t& data_file,
                                               const std::string &mcq_pivots_path,
                                               const std::string &mcq_compressed_vectors_path,
                                               const diskann::Metric compareMetric,

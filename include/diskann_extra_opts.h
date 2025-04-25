@@ -10,6 +10,8 @@ namespace diskann {
 struct disk_builder_extra_opts_t{
 
     std::string faiss_index;
+    //If 0 use train_points_limit
+    size_t faiss_index_trainset_size = 0;
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;
@@ -59,6 +61,7 @@ struct disk_builder_extra_opts_t{
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){
+    //If skip_index_building is true, it is a train phase
     return opts.skip_index_building ? opts.train_points_limit : opts.base_points_limit;
 }
 
