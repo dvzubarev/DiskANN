@@ -395,7 +395,7 @@ auto assign_most_similar_from_vecs(float* center_vecs, size_t centers_num, uint3
         faiss::gpu::bfKnn_tiling(gpu_res, args, vec_limit, query_limit);
     }
 
-    return std::tuple(dist, idxs);
+    return std::tuple(std::move(dist), std::move(idxs));
 }
 
 
@@ -429,7 +429,7 @@ auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::uno
         }
 
     }
-    return std::tuple(vecs, mapping);
+    return std::tuple(std::move(vecs), std::move(mapping));
 
 
 }

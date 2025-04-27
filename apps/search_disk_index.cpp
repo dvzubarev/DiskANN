@@ -56,6 +56,7 @@ struct search_disk_extra_opts{
 
     uint32_t local_cache_max_size = 3000;
     bool calc_dist_from_block_points = false;
+    bool use_all_cached_orig_vecs = false;
 
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
@@ -379,6 +380,7 @@ public:
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+                args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
 
 
                 flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
@@ -886,6 +888,8 @@ int main(int argc, char **argv)
 
         optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
                                        "Add all points and their neighbour from the block to the search queue.");
+        optional_configs.add_options()("use_all_cached_orig_vecs", po::bool_switch()->default_value(false),
+                                       "Add all original vectors from the loaded blocks to the final neighbors list(full_retset).");
 
         optional_configs.add_options()("use_os_page_cache", po::bool_switch()->default_value(false),
                                        "When set to true do not pass O_DIRECT when opening index file.");
@@ -948,6 +952,8 @@ int main(int argc, char **argv)
             extra_opts.enable_starters = false;
         if (vm["calc_dist_from_block_points"].as<bool>())
             extra_opts.calc_dist_from_block_points = true;
+        if (vm["use_all_cached_orig_vecs"].as<bool>())
+            extra_opts.use_all_cached_orig_vecs = true;
         if (vm["use_os_page_cache"].as<bool>())
             extra_opts.use_os_page_cache = true;
 

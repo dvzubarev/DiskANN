@@ -15,7 +15,7 @@ cache_t<T>::cache_t(size_t dim, uint32_t degree)
 :max_sz_(3000), cached_(0), dim_(dim), degree_(degree){
 
     nhood_cache_buf_.resize(max_sz_ * degree);
-    coord_cache_buf_.resize(max_sz_ * dim);
+    coord_cache_buf_.resize(max_sz_ * dim, 0);
 }
 template <typename T>
 void cache_t<T>::clear(){
@@ -24,19 +24,22 @@ void cache_t<T>::clear(){
     cached_ = 0;
 }
 template <typename T>
-bool cache_t<T>::insert(uint32_t idx, const T* coord, const uint32_t* nns, uint32_t nns_num){
+bool cache_t<T>::insert(uint32_t idx, const T* coord, uint32_t coord_dim, const uint32_t* nns, uint32_t nns_num){
     if (cached_ >= max_sz_)
         return false;
+    auto fit = coord_cache_.find(idx);
+    if (fit != std::end(coord_cache_)) {
+        return false;
+    }
+    //dim_ is aligned_dim
     T* cb = coord_cache_buf_.data() + cached_ * dim_;
-    std::memcpy(cb, coord, dim_ * sizeof(float));
+    std::memcpy(cb, coord, coord_dim * sizeof(float));
     uint32_t* nb = nhood_cache_buf_.data() + cached_ * degree_;
     std::memcpy(nb, nns, nns_num * sizeof(uint32_t));
 
-    auto [it, inserted] = coord_cache_.insert(std::pair(idx, cb));
+    coord_cache_.insert(std::pair(idx, cb));
     nhood_cache_.insert(std::pair(idx, std::pair(nns_num, nb)));
-    if (inserted)
-        ++cached_;
-
+    ++cached_;
     return true;
 }
 template <typename T>

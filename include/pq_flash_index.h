@@ -38,6 +38,7 @@ struct search_extra_args{
 
     uint32_t local_cache_max_size;
     bool calc_dist_from_block_points;
+    bool use_all_cached_orig_vecs=false;
 };
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex

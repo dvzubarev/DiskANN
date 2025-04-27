@@ -29,7 +29,7 @@ struct cache_t{
 
     std::span<const T> lookup_coord(uint32_t idx) const;
     std::span<const uint32_t> lookup_nns(uint32_t idx) const;
-    bool insert(uint32_t idx, const T* coord, const uint32_t* nns, uint32_t nns_num);
+    bool insert(uint32_t idx, const T* coord, uint32_t coord_dim, const uint32_t* nns, uint32_t nns_num);
     void clear();
 
     // nhood_cache; the uint32_t in nhood_Cache are offsets into nhood_cache_buf

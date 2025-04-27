@@ -2114,7 +2114,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                     node_fp_coords = offset_to_node_coords(node_disk_buf);
                 }else{
                     if (not extra_args.calc_dist_from_block_points) {
-                        cache.insert(bidx, (const T*)block,
+                        cache.insert(bidx, (const T*)block, get_data_dim(),
                                      (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
                                      nns);
                     }else{
@@ -2207,6 +2207,32 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
         hops++;
     }
+    if (extra_args.use_all_cached_orig_vecs) {
+        int cmps = 0;
+        cpu_timer.reset();
+        std::unordered_set<unsigned> seen(full_retset.size() * 5);
+        for (const auto& nn : full_retset)
+            seen.insert(nn.id);
+
+
+
+        for(auto cache_it = cache.coord_cache_.begin(); cache_it != cache.coord_cache_.end(); ++cache_it){
+            auto cur_idx = cache_it->first;
+            auto fit = seen.find(cur_idx);
+            if (fit == std::end(seen)) {
+                memcpy(data_buf, cache_it->second, _disk_bytes_per_point);
+                auto dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+                full_retset.push_back(Neighbor(cur_idx, dist));
+                ++cmps;
+            }
+        }
+        if (stats != nullptr) {
+            stats->n_cmps += cmps;
+            stats->cpu_us += (float)cpu_timer.elapsed();
+        }
+    }
+
+
 
     // re-sort by distance
     std::sort(full_retset.begin(), full_retset.end());
