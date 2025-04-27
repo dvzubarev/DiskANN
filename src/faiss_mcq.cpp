@@ -202,14 +202,25 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
     size_t train_size, train_dim;
     float *train_data;
 
-    if (!file_exists(mcq_path))
-    {
+    if (!file_exists(mcq_path)) {
+        const fbin_file_t* pd(&data_file);
+
+        std::unique_ptr<fbin_file_t> data_file_guard;
+        if (not opts.faiss_index_train_file.empty()) {
+            diskann::cout<<"Use "<<opts.faiss_index_train_file<<" for training "<<opts.faiss_index<<std::endl;
+            data_file_guard.reset(new fbin_file_t { create_data_file(opts.faiss_index_train_file, opts) });
+            pd = data_file_guard.get();
+        }
+
         size_t requested_train_size = opts.faiss_index_trainset_size;
         if (requested_train_size == 0)
-            requested_train_size = data_file.num_points;
-        double p_val = (double)requested_train_size / (double)data_file.num_points_total_;
+            requested_train_size = pd->num_points;
+        double p_val = (double)requested_train_size / (double)pd->num_points_total_;
         // instantiates train_data with random sample updates train_size
-        gen_random_slice<T>(data_file.path.c_str(), p_val, train_data, train_size, train_dim);
+        gen_random_slice<T>(pd->path.c_str(), p_val, train_data, train_size, train_dim);
+        std::unique_ptr<float[]> train_data_guard;
+        train_data_guard.reset(train_data);
+
         diskann::cout << "Training Faisss quantizer with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = false;
@@ -225,7 +236,6 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
         //TODO pass metric to faiss?
         train_mcq(train_data, train_size, (uint32_t)train_dim,
                   factory_str, mcq_path, make_zero_mean);
-        delete[] train_data;
     }
     else
     {
