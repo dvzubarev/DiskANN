@@ -46,6 +46,8 @@
 namespace po = boost::program_options;
 
 struct search_disk_extra_opts{
+    uint32_t runs_cnt = 1;
+
     uint32_t batch_size = 1;
     bool precompute_on_gpu = false;
     bool unpack_faiss_codes = false;
@@ -450,16 +452,57 @@ public:
    
 };
 
-void prepare_index_page_cache(const std::string& index_path_prefix, double sampling_rate){
+void prepare_index_page_cache(const std::string& index_path_prefix, const search_disk_extra_opts& opts){
     auto disk_index_file = index_path_prefix + "_disk.index";
     diskann::drop_page_cache(disk_index_file);
-    diskann::load_pages(disk_index_file, sampling_rate);
-    auto cached_ratio = diskann::cached_pages_percentage(disk_index_file);
-    diskann::cerr<<"after load cache: index file cached_pages_ratio="<<cached_ratio<<std::endl;
+    if (opts.use_os_page_cache){
+        diskann::load_pages(disk_index_file, opts.os_page_cache_loading_rate);
+        auto cached_ratio = diskann::cached_pages_percentage(disk_index_file);
+        diskann::cerr<<"after load cache: index file cached_pages_ratio="<<cached_ratio<<std::endl;
+    }
 
 }
 
+struct search_result_t{
+    double recall=0;
+    double qps=0;
+    double mean_latency=0;
+    double mean_ios=0;
+    double mean_cpu_us=0;
+    double mean_precompute_wait_us=0;
+    double mean_search_wait_us=0;
+    double mean_precompute_cpu_us=0;
+    double mean_io_us=0;
+    double mean_cache_hits=0;
+
+};
+
 // * Search functions
+
+search_result_t average_run_results(std::list<search_result_t>& run_results){
+    if (run_results.size() >= 5){
+        auto [min_it, max_it] = std::minmax_element(std::begin(run_results), std::end(run_results),
+                                                    [](const search_result_t& r1, const search_result_t& r2){ return r1.qps < r2.qps;});
+
+        run_results.erase(min_it);
+        run_results.erase(max_it);
+    }
+    search_result_t avg_result;
+    auto cnt = run_results.size();
+    for (const auto& res : run_results){
+        avg_result.qps += res.qps/cnt;
+        avg_result.recall += res.recall/cnt;
+        avg_result.mean_latency += res.mean_latency/cnt;
+        avg_result.mean_ios += res.mean_ios/cnt;
+        avg_result.mean_cpu_us += res.mean_cpu_us/cnt;
+        avg_result.mean_precompute_wait_us += res.mean_precompute_wait_us/cnt;
+        avg_result.mean_search_wait_us += res.mean_search_wait_us/cnt;
+        avg_result.mean_precompute_cpu_us += res.mean_precompute_cpu_us/cnt;
+        avg_result.mean_io_us += res.mean_io_us/cnt;
+        avg_result.mean_cache_hits += res.mean_cache_hits/cnt;
+    }
+    return avg_result;
+}
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
@@ -646,155 +689,169 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     double best_recall = 0.0;
 
     double starters_diversification = -1;
-    for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
-    {
-        if (extra_opts.use_os_page_cache) {
-            prepare_index_page_cache(index_path_prefix, extra_opts.os_page_cache_loading_rate);
-        }
+    std::vector<std::vector<search_result_t>> all_results;
+    for (int run_num=0; run_num < extra_opts.runs_cnt; ++run_num) {
+        std::vector<search_result_t> run_resutlts;
+        for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++) {
 
-        uint32_t L = Lvec[test_id];
+            prepare_index_page_cache(index_path_prefix, extra_opts);
 
-        if (L < recall_at)
-        {
-            diskann::cout << "Ignoring search with L:" << L << " since it's smaller than K:" << recall_at << std::endl;
-            continue;
-        }
+            uint32_t L = Lvec[test_id];
 
-        if (beamwidth <= 0)
-        {
-            diskann::cout << "Tuning beamwidth.." << std::endl;
-            optimized_beamwidth =
-                optimize_beamwidth(_pFlashIndex, warmup, warmup_num, warmup_aligned_dim, L, optimized_beamwidth);
-        }
-        else
-            optimized_beamwidth = beamwidth;
-
-        query_result_ids[test_id].resize(recall_at * query_num);
-        query_result_dists[test_id].resize(recall_at * query_num);
-
-        auto stats = new diskann::QueryStats[query_num];
-
-        std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
-        //delete caches from previous runs
-        mkl_free_buffers();
-        auto s = std::chrono::high_resolution_clock::now();
-
-        if (extra_opts.batch_size > 1){
-            faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
-            BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters), extra_opts,
-                                            query, query_num, query_aligned_dim, stats);
-
-            if (extra_opts.unpack_faiss_codes){
-                //prepare faiss codes to speed up distance computation
-                _pFlashIndex->unpack_faiss_codes();
+            if (L < recall_at)
+            {
+                diskann::cout << "Ignoring search with L:" << L << " since it's smaller than K:" << recall_at << std::endl;
+                continue;
             }
 
-            //Do not add preparation time to the total time
-            s = std::chrono::high_resolution_clock::now();
+            if (beamwidth <= 0)
+            {
+                diskann::cout << "Tuning beamwidth.." << std::endl;
+                optimized_beamwidth =
+                    optimize_beamwidth(_pFlashIndex, warmup, warmup_num, warmup_aligned_dim, L, optimized_beamwidth);
+            }
+            else
+                optimized_beamwidth = beamwidth;
 
-            bs.search(_pFlashIndex.get(), L, recall_at, optimized_beamwidth, query_result_dists[test_id], query_result_ids_64, use_reorder_data);
-        }else{
+            query_result_ids[test_id].resize(recall_at * query_num);
+            query_result_dists[test_id].resize(recall_at * query_num);
+
+            auto stats = new diskann::QueryStats[query_num];
+
+            std::vector<uint64_t> query_result_ids_64(recall_at * query_num);
+            //delete caches from previous runs
+            mkl_free_buffers();
+            auto s = std::chrono::high_resolution_clock::now();
+
+            if (extra_opts.batch_size > 1){
+                faiss::IndexFlatCodes* storage = _pFlashIndex->get_faiss_storage();
+                BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters), extra_opts,
+                                                query, query_num, query_aligned_dim, stats);
+
+                if (extra_opts.unpack_faiss_codes){
+                    //prepare faiss codes to speed up distance computation
+                    _pFlashIndex->unpack_faiss_codes();
+                }
+
+                //Do not add preparation time to the total time
+                s = std::chrono::high_resolution_clock::now();
+
+                bs.search(_pFlashIndex.get(), L, recall_at, optimized_beamwidth, query_result_dists[test_id], query_result_ids_64, use_reorder_data);
+            }else{
 
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int64_t i = 0; i < (int64_t)query_num; i++)
-            {
-                if (!filtered_search)
+                for (int64_t i = 0; i < (int64_t)query_num; i++)
                 {
-                    if (!compressed_query) {
+                    if (!filtered_search)
+                    {
+                        if (!compressed_query) {
 
-                        _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
-                                                        query_result_ids_64.data() + (i * recall_at),
-                                                        query_result_dists[test_id].data() + (i * recall_at),
-                                                        optimized_beamwidth, use_reorder_data, stats + i);
-                    }else{
-                        _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim),
-                                                        compressed_query + (i * aligned_compressed_query_dim),
-                                                        recall_at, L,
-                                                        query_result_ids_64.data() + (i * recall_at),
-                                                        query_result_dists[test_id].data() + (i * recall_at),
-                                                        optimized_beamwidth, stats + i);
-                    }
+                            _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim), recall_at, L,
+                                                             query_result_ids_64.data() + (i * recall_at),
+                                                             query_result_dists[test_id].data() + (i * recall_at),
+                                                             optimized_beamwidth, use_reorder_data, stats + i);
+                        }else{
+                            _pFlashIndex->cached_beam_search(query + (i * query_aligned_dim),
+                                                             compressed_query + (i * aligned_compressed_query_dim),
+                                                             recall_at, L,
+                                                             query_result_ids_64.data() + (i * recall_at),
+                                                             query_result_dists[test_id].data() + (i * recall_at),
+                                                             optimized_beamwidth, stats + i);
+                        }
 
-                }
-                else
-                {
-                    LabelT label_for_search;
-                    if (query_filters.size() == 1)
-                    { // one label for all queries
-                        label_for_search = _pFlashIndex->get_converted_label(query_filters[0]);
                     }
                     else
-                    { // one label for each query
-                        label_for_search = _pFlashIndex->get_converted_label(query_filters[i]);
+                    {
+                        LabelT label_for_search;
+                        if (query_filters.size() == 1)
+                        { // one label for all queries
+                            label_for_search = _pFlashIndex->get_converted_label(query_filters[0]);
+                        }
+                        else
+                        { // one label for each query
+                            label_for_search = _pFlashIndex->get_converted_label(query_filters[i]);
+                        }
+                        _pFlashIndex->cached_beam_search(
+                                                         query + (i * query_aligned_dim), recall_at, L, query_result_ids_64.data() + (i * recall_at),
+                                                         query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
+                                                         use_reorder_data, stats + i);
                     }
-                    _pFlashIndex->cached_beam_search(
-                        query + (i * query_aligned_dim), recall_at, L, query_result_ids_64.data() + (i * recall_at),
-                        query_result_dists[test_id].data() + (i * recall_at), optimized_beamwidth, true, label_for_search,
-                        use_reorder_data, stats + i);
                 }
             }
+            auto e = std::chrono::high_resolution_clock::now();
+            std::chrono::duration<double> diff = e - s;
+            search_result_t result;
+            result.qps = (1.0 * query_num) / (1.0 * diff.count());
+
+            diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(), query_result_ids[test_id].data(),
+                                                       query_num, recall_at);
+
+            result.mean_latency = diskann::get_mean_stats<float>(
+                                                                 stats, query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
+
+            result.mean_ios = diskann::get_mean_stats<uint32_t>(stats, query_num,
+                                                                [](const diskann::QueryStats &stats) { return stats.n_ios; });
+
+            result.mean_cpu_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                [](const diskann::QueryStats &stats) { return stats.cpu_us; });
+
+            result.mean_precompute_wait_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                            [](const diskann::QueryStats &stats) { return stats.precompute_wait_us; });
+
+
+
+            result.mean_search_wait_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                        [](const diskann::QueryStats &stats) { return stats.search_wait_us; });
+
+            result.mean_precompute_cpu_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                                           [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
+            result.mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
+                                                               [](const diskann::QueryStats &stats) { return stats.io_us; });
+
+
+            result.mean_cache_hits = diskann::get_mean_stats<float>(stats, query_num,
+                                                                    [](const diskann::QueryStats &stats) { return stats.n_cache_hits; });
+
+            // double recall = 0;
+            if (calc_recall_flag)
+            {
+                result.recall = diskann::calculate_recall((uint32_t)query_num, gt_ids, gt_dists, (uint32_t)gt_dim,
+                                                          query_result_ids[test_id].data(), recall_at, recall_at);
+                best_recall = std::max(result.recall, best_recall);
+            }
+            run_resutlts.push_back(result);
+
+            if (starters_diversification == -1)
+                starters_diversification = diskann::get_starters_diversification(stats, query_num);
+            delete[] stats;
         }
-        auto e = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double> diff = e - s;
-        double qps = (1.0 * query_num) / (1.0 * diff.count());
+        all_results.push_back(run_resutlts);
+    }
 
-        diskann::convert_types<uint64_t, uint32_t>(query_result_ids_64.data(), query_result_ids[test_id].data(),
-                                                   query_num, recall_at);
-
-        auto mean_latency = diskann::get_mean_stats<float>(
-            stats, query_num, [](const diskann::QueryStats &stats) { return stats.total_us; });
-
-        // auto latency_999 = diskann::get_percentile_stats<float>(
-        //     stats, query_num, 0.999, [](const diskann::QueryStats &stats) { return stats.total_us; });
-
-        auto mean_ios = diskann::get_mean_stats<uint32_t>(stats, query_num,
-                                                          [](const diskann::QueryStats &stats) { return stats.n_ios; });
-
-        auto mean_cpuus = diskann::get_mean_stats<float>(stats, query_num,
-                                                         [](const diskann::QueryStats &stats) { return stats.cpu_us; });
-
-        auto mean_precompute_wait_us = diskann::get_mean_stats<float>(stats, query_num,
-                                                                      [](const diskann::QueryStats &stats) { return stats.precompute_wait_us; });
-
-
-
-        auto mean_search_wait_us = diskann::get_mean_stats<float>(stats, query_num,
-                                                                  [](const diskann::QueryStats &stats) { return stats.search_wait_us; });
-
-        auto mean_precompute_cpuus = diskann::get_mean_stats<float>(stats, query_num,
-                                                                    [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
-        auto mean_ious = diskann::get_mean_stats<float>(stats, query_num,
-                                                        [](const diskann::QueryStats &stats) { return stats.io_us; });
-
-
-        auto mean_io_us = diskann::get_mean_stats<float>(stats, query_num,
-                                                         [](const diskann::QueryStats &stats) { return stats.io_us; });
-        auto mean_cache_hits = diskann::get_mean_stats<float>(stats, query_num,
-                                                              [](const diskann::QueryStats &stats) { return stats.n_cache_hits; });
-
-        double recall = 0;
-        if (calc_recall_flag)
-        {
-            recall = diskann::calculate_recall((uint32_t)query_num, gt_ids, gt_dists, (uint32_t)gt_dim,
-                                               query_result_ids[test_id].data(), recall_at, recall_at);
-            best_recall = std::max(recall, best_recall);
+    for(int level=0; level < Lvec.size(); ++level){
+        std::list<search_result_t> level_results;
+        for (const auto& run_results : all_results){
+            level_results.push_back(run_results[level]);
         }
-
-        diskann::cout << std::setw(6) << L << std::setw(12) << mean_cache_hits << std::setw(16) << qps
-        << std::setw(16) << mean_latency << std::setw(16) << mean_ios
-        << std::setw(20) << mean_precompute_cpuus << std::setw(16) << mean_cpuus;
+        auto ar = average_run_results(level_results);
+        diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << ar.mean_cache_hits << std::setw(16) << ar.qps
+        << std::setw(16) << ar.mean_latency << std::setw(16) << ar.mean_ios
+        << std::setw(20) << ar.mean_precompute_cpu_us << std::setw(16) << ar.mean_cpu_us;
         if (print_io_time){
-            diskann::cout << std::setw(16) << mean_ious <<std::setw(20) << mean_precompute_wait_us
-            << std::setw(20) << mean_search_wait_us;
+            diskann::cout << std::setw(16) << ar.mean_io_us <<std::setw(20) << ar.mean_precompute_wait_us
+            << std::setw(20) << ar.mean_search_wait_us;
         }
         if (calc_recall_flag){
-            diskann::cout << std::setw(16) << recall;
+            diskann::cout << std::setw(16) << ar.recall;
         }
         diskann::cout << std::endl;
-        if (starters_diversification == -1)
-            starters_diversification = diskann::get_starters_diversification(stats, query_num);
-        delete[] stats;
     }
+
+
+
+
+
+
 
     diskann::cout<<"Starters diversification across all queries: "
     <<starters_diversification<<std::endl;
@@ -871,6 +928,10 @@ int main(int argc, char **argv)
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
         optional_configs.add_options()("local_cache_max_size", po::value<uint32_t>(&extra_opts.local_cache_max_size)->default_value(extra_opts.local_cache_max_size),
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
+        optional_configs.add_options()("runs_cnt", po::value<uint32_t>(&extra_opts.runs_cnt)->default_value(extra_opts.runs_cnt),
+                                       "If runs_cnt > 1 launch specified number of runs and average results."
+                                       "When runs_cnt >= 5 drop runs with min/max QPS and average the rest.");
+
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
                                        "Process queries in batches. It has effect only when using with faiss indices.");
         optional_configs.add_options()("precompute_on_gpu", po::bool_switch()->default_value(false),
