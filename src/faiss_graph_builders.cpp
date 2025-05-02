@@ -131,6 +131,9 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         if (opts.graph_cagra_ivfpq_nprobes) {
             graph_build_params.search_params.n_probes = opts.graph_cagra_ivfpq_nprobes;
         }
+        if (opts.graph_cagra_ivfpq_nlists) {
+            graph_build_params.build_params.n_lists = opts.graph_cagra_ivfpq_nlists;
+        }
         graph_build_params.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
         graph_build_params.build_params.pq_bits = 8;
         graph_build_params.build_params.kmeans_trainset_fraction = 0.25;
