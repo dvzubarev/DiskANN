@@ -90,6 +90,10 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
                        uint32_t& entry_point,
                        InMemGraphStore& out_graph)
 {
+    auto gpu_res = get_faiss_gpu_res(0);
+    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
+    // faiss::gpu::DeviceScope scope(device);
+
 
     faiss::gpu::GpuIndexCagraConfig cfg;
     auto index_params = cuvs::neighbors::cagra::index_params();
@@ -105,15 +109,12 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     size_t temp_inter = params.max_occlusion_size;
     index_params.intermediate_graph_degree = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
 
-    diskann::cout << "Cagra:  guarantee_connectivity="<<index_params.guarantee_connectivity
+    diskann::cout << "Cagra: free mem MiB"<<mf/1024/1024<<"  guarantee_connectivity="<<index_params.guarantee_connectivity
     <<", graph_degree="<<params.max_degree<<std::endl;
     diskann::cout << "Cagra: intermediate_degree="<<index_params.intermediate_graph_degree<<
     ", max_intermediate_degree="<<max_intermediate_degree
     <<", requested_intermediate_degree="<<temp_inter<< std::endl;
 
-    auto gpu_res = get_faiss_gpu_res(0);
-    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
-    // faiss::gpu::DeviceScope scope(device);
 
 
     if (opts.graph_cagra_build_type == "nndescent") {

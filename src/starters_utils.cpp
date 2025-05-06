@@ -410,9 +410,7 @@ auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::uno
     diskann::cout<<"Try to sample num="<<sample_num<<" points; skip points="<< skip.size()<<"; sampling_rate="<<sampling_rate<<std::endl;
     float *vecs = new float[sample_num * dim];
 
-    std::random_device rd; // Will be used to obtain a seed for the random number engine
-    auto x = rd();
-    std::mt19937 generator(x); // Standard mersenne_twister_engine seeded with rd()
+    std::mt19937 generator(2025u); // Standard mersenne_twister_engine seeded with rd()
     std::uniform_real_distribution<float> distribution(0, 1);
 
     size_t sampled = 0;

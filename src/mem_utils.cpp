@@ -113,7 +113,7 @@ void load_pages(const std::string& path, double sampling_rate){
         return;
     }
 
-    std::mt19937 generator(42);
+    std::mt19937 generator(42u);
     std::uniform_real_distribution<float> distribution(0, 1);
 
 

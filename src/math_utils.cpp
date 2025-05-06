@@ -361,9 +361,7 @@ void selecting_pivots(float *data, size_t num_points, size_t dim, float *pivot_d
     //	pivot_data = new float[num_centers * dim];
 
     std::vector<size_t> picked;
-    std::random_device rd;
-    auto x = rd();
-    std::mt19937 generator(x);
+    std::mt19937 generator(2025u);
     std::uniform_int_distribution<size_t> distribution(0, num_points - 1);
 
     size_t tmp_pivot;
@@ -391,9 +389,7 @@ void kmeanspp_selecting_pivots(float *data, size_t num_points, size_t dim, float
     }
 
     std::vector<size_t> picked;
-    std::random_device rd;
-    auto x = rd();
-    std::mt19937 generator(x);
+    std::mt19937 generator(2025u);
     std::uniform_real_distribution<> distribution(0, 1);
     std::uniform_int_distribution<size_t> int_dist(0, num_points - 1);
     size_t init_id = int_dist(generator);

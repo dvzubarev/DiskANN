@@ -38,9 +38,7 @@ void gen_random_slice(const std::string base_file, const std::string output_pref
     std::ofstream sample_writer(std::string(output_prefix + "_data.bin").c_str(), std::ios::binary);
     std::ofstream sample_id_writer(std::string(output_prefix + "_ids.bin").c_str(), std::ios::binary);
 
-    std::random_device rd; // Will be used to obtain a seed for the random number engine
-    auto x = rd();
-    std::mt19937 generator(x); // Standard mersenne_twister_engine seeded with rd()
+    std::mt19937 generator(42u); // Standard mersenne_twister_engine seeded with rd()
     std::uniform_real_distribution<float> distribution(0, 1);
 
     size_t npts, nd;
@@ -113,9 +111,7 @@ void gen_random_slice(const std::string data_file, double p_val, float *&sampled
     std::unique_ptr<T[]> cur_vector_T = std::make_unique<T[]>(ndims);
     p_val = p_val < 1 ? p_val : 1;
 
-    std::random_device rd; // Will be used to obtain a seed for the random number
-    size_t x = rd();
-    std::mt19937 generator((uint32_t)x);
+    std::mt19937 generator(42u);
     std::uniform_real_distribution<float> distribution(0, 1);
 
     for (size_t i = 0; i < npts; i++)
@@ -152,9 +148,7 @@ void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_va
 
     p_val = p_val < 1 ? p_val : 1;
 
-    std::random_device rd; // Will be used to obtain a seed for the random number engine
-    size_t x = rd();
-    std::mt19937 generator((uint32_t)x); // Standard mersenne_twister_engine seeded with rd()
+    std::mt19937 generator(42u); // Standard mersenne_twister_engine seeded with rd()
     std::uniform_real_distribution<float> distribution(0, 1);
 
     for (size_t i = 0; i < npts; i++)
