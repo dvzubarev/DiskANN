@@ -84,6 +84,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_vamana_alpha",
                                        po::value<float>(&extra_opts.graph_vamana_alpha)->default_value(extra_opts.graph_vamana_alpha),
                                        "Pruning parameter alpha.");
+        optional_configs.add_options()("graph_vamana_starters_as_init_topk",
+                                       po::value<uint32_t>(&extra_opts.graph_vamana_starters_as_init_topk)->default_value(extra_opts.graph_vamana_starters_as_init_topk),
+                                       "When value > 0 init search queue from starter centroids (if they were previously trained). Use starters from k centroids.");
         optional_configs.add_options()("graph_cagra_build_type",
                                        po::value<std::string>(&extra_opts.graph_cagra_build_type)->default_value(extra_opts.graph_cagra_build_type),
                                        "Cagra knn graph build type. Supported values: nndescent, ivfpq.");

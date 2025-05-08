@@ -49,6 +49,8 @@ struct disk_builder_extra_opts_t{
     //vamana
     bool graph_vamana_unsaturate = false;
     float graph_vamana_alpha = defaults::ALPHA;
+    uint32_t graph_vamana_starters_as_init_topk = 0;
+
 
 
     //cagra

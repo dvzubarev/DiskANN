@@ -66,7 +66,8 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
                             const size_t num_frozen_pts = 0, const bool dynamic_index = false,
                             const bool enable_tags = false, const bool concurrent_consolidate = false,
                             const bool pq_dist_build = false, const size_t num_pq_chunks = 0,
-                            const bool use_opq = false, const bool filtered_index = false);
+                            const bool use_opq = false, const bool filtered_index = false,
+                            const std::string& starter_centers_path = "", uint32_t starters_topk = 0);
 
     DISKANN_DLLEXPORT ~Index();
 
@@ -251,9 +252,12 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
 
     std::unordered_map<std::string, LabelT> load_label_map(const std::string &map_file);
 
+    void init_starters(const char *base_file);
+
     // Returns the locations of start point and frozen points suitable for use
     // with iterate_to_fixed_point.
     std::vector<uint32_t> get_init_ids();
+    std::vector<uint32_t> get_init_ids(location_t idx);
 
     // The query to use is placed in scratch->aligned_query
     std::pair<uint32_t, uint32_t> iterate_to_fixed_point(InMemQueryScratch<T> *scratch, const uint32_t Lindex,
@@ -442,6 +446,13 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
 
     // Per node lock, cardinality=_max_points + _num_frozen_points
     std::vector<non_recursive_mutex> _locks;
+
+    std::string _starter_centers_path;
+    uint32_t _starters_topk;
+    //Most similar centroids for each base point; N * _starters_topk
+    std::vector<int64_t> _base_centroids;
+    //Starters assigned to every centroid
+    std::shared_ptr<InMemGraphStore> _pstarters_graph;
 
     static const float INDEX_GROWTH_FACTOR;
 };

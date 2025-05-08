@@ -756,7 +756,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
 
 uint32_t create_or_assign_starters (const fbin_file_t& data_file,
-                                    const std::string &starters_vecs_path,
+                                    const std::string &center_vecs_path,
                                     const diskann::Metric compareMetric,
                                     size_t R,
                                     const disk_builder_extra_opts_t& opts)
@@ -766,22 +766,22 @@ uint32_t create_or_assign_starters (const fbin_file_t& data_file,
     //save starters to the starters_vecs_path.
     //If it exists assign to every starter up to R points from data_file_to_use and save result to the new_data_file.
 
-    if (opts.create_n_starters > 0 and !file_exists(starters_vecs_path)){
+    if (opts.create_n_starters > 0 and !file_exists(center_vecs_path)){
         diskann::cout << "Clusterize " << data_file.path << " to obtain starter vectors." << std::endl;
         std::unique_ptr<float[]> train_data_guard {load_vecs_from_data_file(data_file)};
         float* train_data = train_data_guard.get();
         //TODO add timer
-        dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, starters_vecs_path, true);
-        diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< starters_vecs_path<< " file";
+        dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, center_vecs_path, true);
+        diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< center_vecs_path<< " file";
         return opts.create_n_starters;
-    }else if (file_exists(starters_vecs_path)){
+    }else if (file_exists(center_vecs_path)){
         size_t vec_num, vec_dim;
         float* center_vecs;
-        std::unique_ptr<float[]> starter_vecs_guard;
-        diskann::load_bin<float>(starters_vecs_path, center_vecs, vec_num, vec_dim);
-        starter_vecs_guard.reset(center_vecs);
-        diskann::cout << "Loaded " << vec_num << " starters from " <<starters_vecs_path<< std::endl;
-        auto out_file = starters_vecs_path + "_graph.bin";
+        std::unique_ptr<float[]> center_vecs_guard;
+        diskann::load_bin<float>(center_vecs_path, center_vecs, vec_num, vec_dim);
+        center_vecs_guard.reset(center_vecs);
+        diskann::cout << "Loaded " << vec_num << " starters from " <<center_vecs_path<< std::endl;
+        auto out_file = center_vecs_path + "_graph.bin";
         assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;

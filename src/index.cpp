@@ -21,6 +21,8 @@
 #include <xmmintrin.h>
 #endif
 
+#include "faiss_gpu_utils.h"
+#include <faiss/gpu/GpuDistance.h>
 #include "index.h"
 
 #define MAX_POINTS_FOR_USING_BITSET 10000000
@@ -117,7 +119,8 @@ Index<T, TagT, LabelT>::Index(Metric m, const size_t dim, const size_t max_point
                               const std::shared_ptr<IndexSearchParams> index_search_params, const size_t num_frozen_pts,
                               const bool dynamic_index, const bool enable_tags, const bool concurrent_consolidate,
                               const bool pq_dist_build, const size_t num_pq_chunks, const bool use_opq,
-                              const bool filtered_index)
+                              const bool filtered_index,
+                              const std::string& starter_centers_path, uint32_t starters_topk)
     : Index(
           IndexConfigBuilder()
               .with_metric(m)
@@ -144,7 +147,11 @@ Index<T, TagT, LabelT>::Index(Metric m, const size_t dim, const size_t max_point
                                                  (dynamic_index && num_frozen_pts == 0 ? (size_t)1 : num_frozen_pts),
                                              (size_t)((index_parameters == nullptr ? 0 : index_parameters->max_degree) *
                                                       defaults::GRAPH_SLACK_FACTOR * 1.05)))
+
 {
+    _starter_centers_path = starter_centers_path;
+    _starters_topk = starters_topk;
+
     if (_pq_dist)
     {
         _pq_data_store = IndexFactory::construct_pq_datastore<T>(DataStoreStrategy::MEMORY, max_points + num_frozen_pts,
@@ -179,6 +186,48 @@ template <typename T, typename TagT, typename LabelT> Index<T, TagT, LabelT>::~I
         ScratchStoreManager<InMemQueryScratch<T>> manager(_query_scratch);
         manager.destroy();
     }
+}
+
+template <typename T, typename TagT, typename LabelT>
+void Index<T, TagT, LabelT>::init_starters(const char *base_file){
+
+    diskann::Timer timer;
+
+    diskann::mmaped_fbin_file_t mmaped_data_file{base_file};
+    float* base_vecs = mmaped_data_file.buf();
+
+    size_t centers_num, centers_dim;
+    float* center_vecs;
+    std::unique_ptr<float[]> starter_vecs_guard;
+    diskann::load_bin<float>(_starter_centers_path, center_vecs, centers_num, centers_dim);
+    starter_vecs_guard.reset(center_vecs);
+
+    std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
+
+    auto k = _starters_topk;
+    std::vector<float> dist(k * mmaped_data_file.num_points);
+    _base_centroids.resize(k * mmaped_data_file.num_points);
+
+    faiss::gpu::GpuDistanceParams args;
+    args.k = k;
+    args.dims = centers_dim;
+    args.vectors = center_vecs;
+    args.numVectors = centers_num;
+    args.queries = base_vecs;
+    args.numQueries = mmaped_data_file.num_points;
+    args.ignoreOutDistances = true;
+    args.outDistances = dist.data();
+    args.outIndices = _base_centroids.data();
+    args.device = faiss::gpu::getCurrentDevice();
+    size_t vec_limit = 2'000'000'000;
+    size_t query_limit = 7'000'000'000;
+    faiss::gpu::bfKnn_tiling(gpu_res.get(), args, vec_limit, query_limit);
+
+    auto graph_file = _starter_centers_path + "_graph.bin";
+    _pstarters_graph.reset(new InMemGraphStore(centers_num, _graph_store->get_max_range_of_graph()));
+    _pstarters_graph->load(graph_file, centers_num);
+
+    diskann::cout << "Init starters time: " << ((double)timer.elapsed() / (double)1000000) << "s" << std::endl;
 }
 
 template <typename T, typename TagT, typename LabelT>
@@ -754,6 +803,28 @@ template <typename T, typename TagT, typename LabelT> std::vector<uint32_t> Inde
 
     return init_ids;
 }
+template <typename T, typename TagT, typename LabelT> std::vector<uint32_t> Index<T, TagT, LabelT>::get_init_ids(location_t idx)
+{
+    if (not _pstarters_graph)
+        return get_init_ids();
+
+    std::vector<uint32_t> init_ids;
+    init_ids.reserve(_starters_topk * _pstarters_graph->get_max_range_of_graph());
+
+    auto idx_centers = std::span(_base_centroids.data() + idx * _starters_topk, _starters_topk);
+    tsl::robin_set<uint32_t> seen(3 * _starters_topk * _pstarters_graph->get_max_range_of_graph());
+
+    for (auto center : idx_centers){
+        const auto& starters = _pstarters_graph->get_neighbours(center);
+        for (auto st : starters){
+            if (not seen.insert(st).second)
+                continue;
+            init_ids.push_back(st);
+        }
+    }
+    return init_ids;
+}
+
 
 // Find common filter between a node's labels and a given set of labels, while
 // taking into account universal label
@@ -981,7 +1052,7 @@ void Index<T, TagT, LabelT>::search_for_point_and_prune(int location, uint32_t L
                                                         InMemQueryScratch<T> *scratch, bool use_filter,
                                                         uint32_t filteredLindex)
 {
-    const std::vector<uint32_t> init_ids = get_init_ids();
+    const std::vector<uint32_t> init_ids = get_init_ids(location);
     const std::vector<LabelT> unused_filter_label;
 
     if (!use_filter)
@@ -1604,6 +1675,8 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
 template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::build(const char *filename, const size_t num_points_to_load, const std::vector<TagT> &tags)
 {
+    if (not _starter_centers_path.empty())
+        init_starters(filename);
     // idealy this should call build_filtered_index based on params passed
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);

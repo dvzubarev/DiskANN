@@ -661,11 +661,22 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                                                   .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
                                                   .with_num_threads(num_threads)
                                                   .build();
+        std::string starters_path;
+        if (extra_opts.graph_vamana_starters_as_init_topk > 0){
+            if(not mem_index_path.ends_with("_mem.index"))
+                throw std::runtime_error("Unexpected end of mem_index_path");
+            std::string_view tsp{mem_index_path};
+            tsp.remove_suffix(10);
+            starters_path = tsp;
+            starters_path += "_disk.index_starters.bin";
+        }
+
         using TagT = uint32_t;
         diskann::Index<T, TagT, LabelT> _index(compareMetric, base_dim, base_num,
                                                std::make_shared<diskann::IndexWriteParameters>(paras), nullptr,
                                                defaults::NUM_FROZEN_POINTS_STATIC, false, false, false,
-                                               build_pq_bytes > 0, build_pq_bytes, use_opq, use_filters);
+                                               build_pq_bytes > 0, build_pq_bytes, use_opq, use_filters,
+                                               starters_path, extra_opts.graph_vamana_starters_as_init_topk);
         if (!use_filters)
             _index.build(base_file.c_str(), base_num);
         else
