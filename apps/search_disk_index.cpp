@@ -47,6 +47,7 @@ namespace po = boost::program_options;
 
 struct search_disk_extra_opts{
     uint32_t runs_cnt = 1;
+    std::string runs_aggregate_strategy = "avg";
 
     uint32_t batch_size = 1;
     bool precompute_on_gpu = false;
@@ -479,29 +480,43 @@ struct search_result_t{
 
 // * Search functions
 
-search_result_t average_run_results(std::list<search_result_t>& run_results){
-    if (run_results.size() >= 5){
+search_result_t aggregate_run_results(const std::string& aggr, std::list<search_result_t>& run_results){
+    // avg, drop_minmax_avg_rest, min.
+    if (aggr == "drop_minmax_avg_rest" and run_results.size() < 3){
+        throw std::runtime_error("For drop_minmax_avg_rest strategy at least 3 runs should be available!");
+    }
+
+    if (aggr == "drop_minmax_avg_rest"){
         auto [min_it, max_it] = std::minmax_element(std::begin(run_results), std::end(run_results),
                                                     [](const search_result_t& r1, const search_result_t& r2){ return r1.qps < r2.qps;});
 
         run_results.erase(min_it);
         run_results.erase(max_it);
     }
-    search_result_t avg_result;
-    auto cnt = run_results.size();
-    for (const auto& res : run_results){
-        avg_result.qps += res.qps/cnt;
-        avg_result.recall += res.recall/cnt;
-        avg_result.mean_latency += res.mean_latency/cnt;
-        avg_result.mean_ios += res.mean_ios/cnt;
-        avg_result.mean_cpu_us += res.mean_cpu_us/cnt;
-        avg_result.mean_precompute_wait_us += res.mean_precompute_wait_us/cnt;
-        avg_result.mean_search_wait_us += res.mean_search_wait_us/cnt;
-        avg_result.mean_precompute_cpu_us += res.mean_precompute_cpu_us/cnt;
-        avg_result.mean_io_us += res.mean_io_us/cnt;
-        avg_result.mean_cache_hits += res.mean_cache_hits/cnt;
+    if (aggr == "drop_minmax_avg_rest" or aggr == "avg") {
+        search_result_t avg_result;
+        auto cnt = run_results.size();
+        for (const auto& res : run_results){
+            avg_result.qps += res.qps/cnt;
+            avg_result.recall += res.recall/cnt;
+            avg_result.mean_latency += res.mean_latency/cnt;
+            avg_result.mean_ios += res.mean_ios/cnt;
+            avg_result.mean_cpu_us += res.mean_cpu_us/cnt;
+            avg_result.mean_precompute_wait_us += res.mean_precompute_wait_us/cnt;
+            avg_result.mean_search_wait_us += res.mean_search_wait_us/cnt;
+            avg_result.mean_precompute_cpu_us += res.mean_precompute_cpu_us/cnt;
+            avg_result.mean_io_us += res.mean_io_us/cnt;
+            avg_result.mean_cache_hits += res.mean_cache_hits/cnt;
+        }
+        return avg_result;
+    }else if (aggr == "min"){
+        auto min_it = std::min_element(std::begin(run_results), std::end(run_results),
+                                       [](const search_result_t& r1, const search_result_t& r2){ return r1.qps < r2.qps;});
+
+        return *min_it;
     }
-    return avg_result;
+
+    throw std::runtime_error("Unknown aggregation strategy: " + aggr);
 }
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
@@ -833,7 +848,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         for (const auto& run_results : all_results){
             level_results.push_back(run_results[level]);
         }
-        auto ar = average_run_results(level_results);
+        auto ar = aggregate_run_results(extra_opts.runs_aggregate_strategy, level_results);
         diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << ar.mean_cache_hits << std::setw(16) << ar.qps
         << std::setw(16) << ar.mean_latency << std::setw(16) << ar.mean_ios
         << std::setw(20) << ar.mean_precompute_cpu_us << std::setw(16) << ar.mean_cpu_us;
@@ -929,8 +944,11 @@ int main(int argc, char **argv)
         optional_configs.add_options()("local_cache_max_size", po::value<uint32_t>(&extra_opts.local_cache_max_size)->default_value(extra_opts.local_cache_max_size),
                                        program_options_utils::NUMBER_OF_NODES_TO_CACHE);
         optional_configs.add_options()("runs_cnt", po::value<uint32_t>(&extra_opts.runs_cnt)->default_value(extra_opts.runs_cnt),
-                                       "If runs_cnt > 1 launch specified number of runs and average results."
-                                       "When runs_cnt >= 5 drop runs with min/max QPS and average the rest.");
+                                       "If runs_cnt > 1 launch specified number of runs and aggregate results according to --runs_aggregate_strategy.");
+        optional_configs.add_options()("runs_aggregate_strategy", po::value<std::string>(&extra_opts.runs_aggregate_strategy)->default_value(extra_opts.runs_aggregate_strategy),
+                                       "Runs aggregation strategy (avg by default)."
+                                       "Possible values: avg - average all metrics; drop_minmax_avg_rest - drop runs with min/max QPS and average the rest;"
+                                       " min - select the run with minimal QPS.");
 
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
                                        "Process queries in batches. It has effect only when using with faiss indices.");
