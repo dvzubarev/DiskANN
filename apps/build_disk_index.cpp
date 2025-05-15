@@ -142,6 +142,16 @@ int main(int argc, char **argv)
                                        "With each level vectors become less similar to the centroid of the cluster."
                                        "First level will have R1=3*R/2 vectors, other (R - R1)/(starters_collect_vec_lvls - 1)."
                                        "For each level starting from 2 C is decreased as follows: C=C/2.");
+        optional_configs.add_options()("starters_clust_niters",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_niters)->default_value(extra_opts.starters_clust_niters),
+                                       "Number of iterations of kmeans algo ");
+        optional_configs.add_options()("starters_clust_min_points_per_centroid",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_min_points_per_centroid)->default_value(extra_opts.starters_clust_min_points_per_centroid),
+                                       "Propagated to faiss::ClusteringParameters");
+        optional_configs.add_options()("starters_clust_max_points_per_centroid",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_max_points_per_centroid)->default_value(extra_opts.starters_clust_max_points_per_centroid),
+                                       "Propagated to faiss::ClusteringParameters");
+
 
         optional_configs.add_options()("block_assigning_algo", po::value<std::string>(&extra_opts.block_assigning_algo)->default_value(extra_opts.block_assigning_algo),
                                        "Specify algorithm for creating blocks of points that similar to each other."

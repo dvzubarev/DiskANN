@@ -38,12 +38,12 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     diskann::cout << "Clusterize (spherical? "<<opts.starters_clust_spherical<<") " << num_train << " vecs ("<< dim<<" dim) using faiss K-means." << std::endl;
 
     faiss::ClusteringParameters cp;
-    cp.niter = 20;
+    cp.niter = opts.starters_clust_niters;
     cp.nredo = 1;
     cp.verbose = true;
     cp.spherical = opts.starters_clust_spherical;
-    cp.min_points_per_centroid = 20;
-    cp.max_points_per_centroid = 1024;
+    cp.min_points_per_centroid = opts.starters_clust_min_points_per_centroid;
+    cp.max_points_per_centroid = opts.starters_clust_max_points_per_centroid;
     faiss::Clustering kMeans(dim, opts.create_n_starters, cp);
     try{
         if (use_gpu and gpu_avail()){

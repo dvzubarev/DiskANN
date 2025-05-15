@@ -24,6 +24,9 @@ struct disk_builder_extra_opts_t{
     bool starters_diversify = false;
     uint32_t starters_occ_limit = 1000;
     uint32_t starters_collect_vec_lvls = 1;
+    uint32_t starters_clust_niters = 20;
+    uint32_t starters_clust_min_points_per_centroid = 20;
+    uint32_t starters_clust_max_points_per_centroid = 1024;
 
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;
