@@ -554,7 +554,7 @@ struct assign_helper_t{
         }
 
         size_t C = opts.starters_nns_max_cands;
-        if( C < R ){
+        if( C < realR ){
             throw diskann::ANNException("R should be <= than C in starters assigning", -1, __FUNCSIG__, __FILE__, __LINE__);
         }
 
