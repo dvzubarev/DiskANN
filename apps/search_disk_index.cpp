@@ -158,8 +158,7 @@ public:
 
         //init lookup tables
         if (faiss::IndexAdditiveQuantizer* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(storage)){
-            if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
-                throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
+            check_rq_input(iaq);
             precompute_lut_ = true;
             NCb_ = iaq->aq->total_codebook_size;
             //Nxdim * dim x NCb
@@ -233,6 +232,16 @@ public:
         }
     }
 
+    void check_rq_input(faiss::IndexAdditiveQuantizer* iaq)
+    {
+        if(not opts_.unpack_faiss_codes){
+            if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8 and
+                iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_float)
+                throw diskann::ANNException("Unsupported search type: " + std::to_string((int)iaq->aq->search_type), -1);
+        } else if (iaq->aq->search_type != faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8)
+                 throw diskann::ANNException("Unsupported search type (unpack_faiss_codes=true): " + std::to_string((int)iaq->aq->search_type), -1);
+
+    }
 
     int init_gpu(uint32_t faiss_gpu_pinned_mem_gb, uint32_t faiss_gpu_temp_mem_gb){
         int numDev = -1;

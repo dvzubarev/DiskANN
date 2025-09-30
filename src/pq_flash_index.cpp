@@ -1643,11 +1643,16 @@ float dist_from_LUT_unpack_codes(faiss::AdditiveQuantizer* aq, const uint8_t* co
         accu += code_lut[idx];
         code_lut += (uint64_t)1 << nbit;
     }
-    //reconstruct norm of the encoded vector
-    uint32_t norm_i = bs.read(8);
-    float norm2 = (norm_i + 0.5) / 256 * (aq->norm_max - aq->norm_min) + aq->norm_min;
-
-    return norm2 - 2 * accu;
+    float norm;
+    if(aq->search_type == faiss::AdditiveQuantizer::Search_type_t::ST_norm_qint8){
+        //reconstruct norm of the encoded vector
+        uint32_t norm_i = bs.read(8);
+        norm = (norm_i + 0.5) / 256 * (aq->norm_max - aq->norm_min) + aq->norm_min;
+    }else if (aq->search_type == faiss::AdditiveQuantizer::Search_type_t::ST_norm_float){
+        uint64_t n = bs.read(32);
+        norm = *((float*)&n);
+    }
+    return norm - 2 * accu;
 }
 
 float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint16_t* code, uint8_t norm_i, const float* code_lut){
