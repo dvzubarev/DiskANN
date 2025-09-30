@@ -116,6 +116,20 @@ int main(int argc, char **argv)
         optional_configs.add_options()("starters_clusterize_algo",
                                        po::value<std::string>(&extra_opts.starters_clusterize_algo)->default_value(extra_opts.starters_clusterize_algo),
                                        "Clustering algorithm: kmeans (default), kmeans++, bal-kmeans (balanced K-means).");
+        optional_configs.add_options()("starters_clust_niters",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_niters)->default_value(extra_opts.starters_clust_niters),
+                                       "Number of iterations of kmeans algo ");
+        optional_configs.add_options()("starters_clust_min_points_per_centroid",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_min_points_per_centroid)->default_value(extra_opts.starters_clust_min_points_per_centroid),
+                                       "Propagated to faiss::ClusteringParameters");
+        optional_configs.add_options()("starters_clust_max_points_per_centroid",
+                                       po::value<uint32_t>(&extra_opts.starters_clust_max_points_per_centroid)->default_value(extra_opts.starters_clust_max_points_per_centroid),
+                                       "Propagated to faiss::ClusteringParameters");
+
+        optional_configs.add_options()("starters_assign_algo",
+                                       po::value<std::string>(&extra_opts.starters_assign_algo)->default_value(extra_opts.starters_assign_algo),
+                                       "Assign algorithm: nns, nns-batched (default).");
+        //assign nns options
         optional_configs.add_options()("starters_nns_prune_alpha",
                                        po::value<float>(&extra_opts.starters_nns_prune_alpha)->default_value(extra_opts.starters_nns_prune_alpha),
                                        "Pruning parameter alpha. Pruning is used when assigning nearest neighbors to each starter."
@@ -142,15 +156,17 @@ int main(int argc, char **argv)
                                        "With each level vectors become less similar to the centroid of the cluster."
                                        "First level will have R1=3*R/2 vectors, other (R - R1)/(starters_collect_vec_lvls - 1)."
                                        "For each level starting from 2 C is decreased as follows: C=C/2.");
-        optional_configs.add_options()("starters_clust_niters",
-                                       po::value<uint32_t>(&extra_opts.starters_clust_niters)->default_value(extra_opts.starters_clust_niters),
-                                       "Number of iterations of kmeans algo ");
-        optional_configs.add_options()("starters_clust_min_points_per_centroid",
-                                       po::value<uint32_t>(&extra_opts.starters_clust_min_points_per_centroid)->default_value(extra_opts.starters_clust_min_points_per_centroid),
-                                       "Propagated to faiss::ClusteringParameters");
-        optional_configs.add_options()("starters_clust_max_points_per_centroid",
-                                       po::value<uint32_t>(&extra_opts.starters_clust_max_points_per_centroid)->default_value(extra_opts.starters_clust_max_points_per_centroid),
-                                       "Propagated to faiss::ClusteringParameters");
+
+        //assign nns-batched options
+        optional_configs.add_options()("starters_interim_cnt_factor",
+                                       po::value<uint32_t>(&extra_opts.starters_interim_cnt_factor)->default_value(extra_opts.starters_interim_cnt_factor),
+                                       "Select starters_nns_degree * starters_interim_cnt_factor candidates from each batch.");
+        optional_configs.add_options()("starters_min_assigned_batches",
+                                       po::value<uint32_t>(&extra_opts.starters_min_assigned_batches)->default_value(extra_opts.starters_min_assigned_batches),
+                                       "Mininmum number of batches from which select candidates.");
+        optional_configs.add_options()("starters_max_assigned_batches",
+                                       po::value<uint32_t>(&extra_opts.starters_max_assigned_batches)->default_value(extra_opts.starters_max_assigned_batches),
+                                       "Maximum number of batches from which select candidates.");
 
 
         optional_configs.add_options()("block_assigning_algo", po::value<std::string>(&extra_opts.block_assigning_algo)->default_value(extra_opts.block_assigning_algo),

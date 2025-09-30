@@ -18,6 +18,9 @@ struct disk_builder_extra_opts_t{
     uint32_t create_n_starters = 0;
     std::string starters_clusterize_algo = "kmeans";
     bool starters_clust_spherical = false;
+
+    std::string starters_assign_algo = "nns-batched"; //nns,batched
+    //nns algo parameters
     float starters_nns_prune_alpha = 0.0;
     uint32_t starters_nns_max_cands = 512;
     uint32_t starters_nns_degree = 0;
@@ -27,6 +30,12 @@ struct disk_builder_extra_opts_t{
     uint32_t starters_clust_niters = 20;
     uint32_t starters_clust_min_points_per_centroid = 20;
     uint32_t starters_clust_max_points_per_centroid = 1024;
+
+    //batched algo parameters
+    uint32_t starters_interim_cnt_factor = 2;
+    uint32_t starters_min_assigned_batches = 4;
+    uint32_t starters_max_assigned_batches = 20;
+
 
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;

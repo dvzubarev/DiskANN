@@ -21,9 +21,14 @@ uint32_t create_or_prepend_starters
  std::string& new_data_file);
 
 
-uint32_t create_or_assign_starters (const fbin_file_t& data_file,
-                                    const std::string &starters_vecs_path,
-                                    const diskann::Metric compareMetric,
-                                    size_t R,
-                                    const disk_builder_extra_opts_t& opts);
+void train_starters(const fbin_file_t& data_file,
+                    const std::string &starters_vecs_path,
+                    const diskann::Metric compareMetric,
+                    const disk_builder_extra_opts_t& opts);
+
+uint32_t assign_starters (const fbin_file_t& data_file,
+                          const std::string& mem_index_file,
+                          const std::string &starters_vecs_path,
+                          size_t R,
+                          const disk_builder_extra_opts_t& opts);
 }

@@ -1419,21 +1419,6 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     fbin_file_t data_file { create_data_file(data_file_to_use, extra_opts) };
 
 
-    //handle starters
-    uint32_t starters_num = 0;
-    if(extra_opts.create_n_starters > 0 or file_exists(starters_path)){
-        if (not std::is_same<T, float>::value){
-            throw diskann::ANNException("For now starters are only supported for floats.", -1);
-        }
-
-        starters_num = create_or_assign_starters(data_file, starters_path,
-                                                 diskann::Metric::L2, R,
-                                                 extra_opts);
-
-    }
-
-
-
     Timer timer;
 
     if (use_disk_pq)
@@ -1473,6 +1458,14 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
 
     diskann::cout << timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
+
+    if(extra_opts.create_n_starters > 0){
+        if (not std::is_same<T, float>::value){
+            throw diskann::ANNException("For now starters are only supported for floats.", -1);
+        }
+        train_starters(data_file, starters_path, diskann::Metric::L2, extra_opts);
+        diskann::cout << timer.elapsed_seconds_for_step("train starters") << std::endl;
+    }
 
     if (extra_opts.skip_index_building){
         diskann::cout<<"Training done, skip actual index building!"<<std::endl;
@@ -1518,8 +1511,26 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     }
 
     diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
+    timer.reset();
+    //handle starters
+    uint32_t starters_num = 0;
+    if(extra_opts.create_n_starters > 0 or file_exists(starters_path)){
+        if (not std::is_same<T, float>::value){
+            throw diskann::ANNException("For now starters are only supported for floats.", -1);
+        }
+
+        starters_num = assign_starters(data_file,
+                                       mem_index_path,
+                                       starters_path,
+                                       R,
+                                       extra_opts);
+        diskann::cout << timer.elapsed_seconds_for_step("assign starters") << std::endl;
+    }
 
     timer.reset();
+
+
+
     if (!use_disk_pq)
     {
         if (extra_opts.block_assigning_algo != "none"){

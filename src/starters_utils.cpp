@@ -26,6 +26,9 @@
 
 
 namespace diskann{
+
+// * Cluster code
+
 void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
                       const diskann::Metric compareMetric,
                       const disk_builder_extra_opts_t& opts,
@@ -157,6 +160,7 @@ void dispatch_clusterize(float* vecs, size_t num_train, uint32_t dim,
 
 }
 
+// * Relict (unused code)
 
 void prepend_starters(float* center_vecs, size_t centers_num, uint32_t dim,
                       const std::string & data_file_to_use,
@@ -238,6 +242,8 @@ uint32_t create_or_prepend_starters (const std::string &data_file_to_use,
 
 }
 
+// * Assign
+// ** Stat
 struct starters_stat_t{
     uint32_t total_unique_points_assigned = 0;
     uint32_t unique_starters_assigned = 0;
@@ -279,6 +285,7 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
 
 
 
+// ** Prune helpers
 //It holds distances between current starter and all its neighbours.
 //Also this helper is used to calculate distances between neighbours.
 struct prune_helper_t
@@ -366,10 +373,11 @@ int32_t prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, siz
     return last_rank;
 }
 
+// ** KNN helpers
 
-auto assign_most_similar_from_vecs(float* center_vecs, size_t centers_num, uint32_t dim,
+auto assign_most_similar_from_vecs(const float* center_vecs, size_t centers_num, uint32_t dim,
                                    size_t C,
-                                   float* base_vecs, size_t base_num,
+                                   const float* base_vecs, size_t base_num,
                                    faiss::gpu::StandardGpuResources* gpu_res = nullptr)
 {
     std::vector<float> dist(C * centers_num);
@@ -398,6 +406,7 @@ auto assign_most_similar_from_vecs(float* center_vecs, size_t centers_num, uint3
     return std::tuple(std::move(dist), std::move(idxs));
 }
 
+// ** Relict (unused for now)
 
 auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::unordered_set<int64_t>& skip, size_t sample_num)
 {
@@ -431,6 +440,7 @@ auto sample_points(float* base_vecs, size_t vecs_num, size_t dim, const std::uno
 
 
 }
+
 
 //This function is not used for now.
 //It was used for calculating NNs from different samples of datapoints that do not intersect between each other.
@@ -492,6 +502,298 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
 
 }
 
+// ** Batched assign algo
+
+const static location_t invalid_vertex_v = std::numeric_limits<location_t>::max();
+
+// *** Finalize batches helper
+
+struct batched_starters_assign_stat_t{
+
+     uint32_t zero_score_cnt = 0;
+     float avg_score = 0;
+     uint32_t assigned_total = 0;
+
+     batched_starters_assign_stat_t& operator +=(const batched_starters_assign_stat_t& o){
+         zero_score_cnt += o.zero_score_cnt;
+         avg_score += o.avg_score;
+         assigned_total += o.assigned_total;
+         return *this;
+     }
+ };
+
+struct batched_assign_finalize_helper_t{
+    using vertex_id_type = location_t;
+
+    batched_assign_finalize_helper_t(const InMemGraphStore& graph, uint32_t* assigned_starters, batched_starters_assign_stat_t& stat)
+    :graph_(graph), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
+    {
+    }
+    void add(vertex_id_type vid)
+    {
+        assigned_starters_[assigned_cnt_++] = vid;
+
+        starters_freq_[vid] += 1;
+        ++ntotal_;
+
+        const auto& nns = graph_.get_neighbours(vid);
+        for (vertex_id_type nid : nns) {
+            starters_freq_[nid] += 1;
+            ++ntotal_;
+        }
+    }
+    float cand_score(vertex_id_type vid, float dist)
+    {
+        float score = 0;
+        auto fit = starters_freq_.find(vid);
+
+        if (fit != starters_freq_.end())
+            //This value will be high if this node is frequent neighbor of the current starters.
+            //So there is high chance to find this node after expanding existing starters.
+            //It has less value for adding it to starters on its own.
+            score = fit->second / assigned_cnt_;
+
+        const auto& nns = graph_.get_neighbours(vid);
+        // eiter_.seek(vid);
+        // const edge_type& edges_v = eiter_.value();
+        size_t in_common = 0;
+        for (vertex_id_type nid : nns) {
+            auto nit = starters_freq_.find(nid);
+            // entry = (hash_table_entry*)hash_search(starters_freq_, &nid, HASH_FIND, NULL);
+            if(nit != starters_freq_.end())
+                in_common += nit->second;
+        }
+        score += (float)in_common / (float)ntotal_;
+
+        //TODO dist?
+        return score;
+    }
+
+    int64_t select_next(const int64_t* cands, const float* dists, size_t n)
+    {
+        float min_score = 1;
+        int64_t min_idx = -1;
+        for(size_t i = 0; i < n; ++i){
+            if(cands[i] == invalid_vertex_v)
+                continue;
+            float score = cand_score(cands[i], dists[i]);
+            if (score == 0){
+                stat_.zero_score_cnt += 1;
+                return i;
+            }
+
+            if(score < min_score){
+                min_score = score;
+                min_idx = i;
+            }
+        }
+        stat_.avg_score += min_score;
+
+        return min_idx;
+    }
+
+    const InMemGraphStore& graph_;
+    batched_starters_assign_stat_t& stat_;
+
+    uint32_t ntotal_;
+    std::unordered_map<vertex_id_type, uint32_t> starters_freq_;
+
+    uint32_t* assigned_starters_;
+    uint32_t assigned_cnt_;
+};
+
+
+
+
+// *** Batched assign
+struct batched_assign_helper_t{
+    batched_assign_helper_t(const disk_builder_extra_opts_t& opts, size_t R,
+                            uint32_t dim, size_t centers_cnt)
+    :opts_(opts), dim_(dim), centrs_cnt_(centers_cnt),cur_batch_(0)
+    {
+        if (opts.starters_nns_degree) {
+            starters_graph_degree_ = opts.starters_nns_degree;
+        }else{
+            starters_graph_degree_ = R;
+        }
+
+        size_t interim_starters_per_centr = starters_graph_degree_ * opts_.starters_interim_cnt_factor;
+        size_t total_per_centr = opts_.starters_max_assigned_batches * interim_starters_per_centr;
+        size_t total = centers_cnt * total_per_centr;
+        interim_assign_table_.resize(total);
+        interim_assign_table_dists_.resize(total);
+
+        // knn_result_.resize(centers_cnt * opts.starters_nns_max_cands);
+        // knn_dists_.resize(centers_cnt * opts.starters_nns_max_cands);
+
+        seed_dists_.resize(centrs_cnt_);
+        seed_idx_.resize(centrs_cnt_);
+    }
+
+    void assign_batch(const float* base_vecs, size_t n, const float* centrs, bool use_gpu,
+                      uint32_t batch_idx_offs){
+        std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
+        if (use_gpu)
+            gpu_res = get_faiss_gpu_res();
+        auto topk = opts_.starters_nns_max_cands;
+        auto [knn_dists, knn_result] = assign_most_similar_from_vecs(centrs, centrs_cnt_, dim_, topk,
+                                                                    base_vecs, n, gpu_res.get());
+
+        size_t interim_starters_per_centr = starters_graph_degree_ * opts_.starters_interim_cnt_factor;
+        size_t total_per_centr = opts_.starters_max_assigned_batches * interim_starters_per_centr;
+        size_t copy_first_k = std::floor((float)interim_starters_per_centr / 2.0);
+        size_t random_last_k = interim_starters_per_centr - copy_first_k;
+
+        for(uint32_t c = 0; c < centrs_cnt_; ++c){
+            int64_t* assign_table_c = interim_assign_table_.data() + c * total_per_centr;
+            float* dist_table_c = interim_assign_table_dists_.data() + c * total_per_centr;
+            int64_t* assign_table_cb = assign_table_c + cur_batch_ * interim_starters_per_centr;
+            float* dist_table_cb = dist_table_c + cur_batch_ * interim_starters_per_centr;
+
+            int64_t* result_c = knn_result.data() + c * topk;
+            float* dist_c = knn_dists.data() + c * topk;
+
+
+            if(*dist_c < seed_dists_[c]){
+                seed_dists_[c] = *dist_c;
+                seed_idx_[c] = cur_batch_ * interim_starters_per_centr;
+            }
+
+            std::memcpy(assign_table_cb, result_c, copy_first_k * sizeof(int64_t));
+            for (size_t i = 0; i < copy_first_k; ++i)
+                assign_table_cb[i] += batch_idx_offs;
+
+            memcpy(dist_table_cb, dist_c, copy_first_k * sizeof(float));
+
+            size_t step = (topk - copy_first_k) / random_last_k;
+
+            for(size_t ri = copy_first_k, i = copy_first_k; ri < topk; ri += step, ++i){
+                assign_table_cb[i] = batch_idx_offs + result_c[ri];
+                dist_table_cb[i] = dist_c[ri];
+            }
+        }
+        ++cur_batch_;
+    }
+
+    auto finalize(const InMemGraphStore& graph)
+    {
+        uint32_t SR = starters_graph_degree_;
+        size_t interim_starters_per_centr = SR * opts_.starters_interim_cnt_factor;
+        size_t total_per_centr = opts_.starters_max_assigned_batches * interim_starters_per_centr;
+
+        std::vector<uint32_t> starters_cnt_arr(centrs_cnt_);
+        std::vector<uint32_t> assigned_starters(SR * centrs_cnt_);
+
+        batched_starters_assign_stat_t stat;
+        for (int64_t c = 0; c < centrs_cnt_; ++c) {
+            uint32_t* out_table = assigned_starters.data() + c * SR;
+            batched_assign_finalize_helper_t helper(graph, out_table, stat);
+
+            int64_t* cands = interim_assign_table_.data() + c * total_per_centr;
+            float* dists = interim_assign_table_dists_.data() + c * total_per_centr;
+            size_t ncands = cur_batch_ * interim_starters_per_centr;
+
+#ifndef NDEBUG
+            for(size_t ti = 0; ti < ncands; ++ti)
+                assert(cands[ti] != invalid_vertex_v);
+#endif
+
+            assert(seed_idx_[c] < total_per_centr);
+            location_t seed = cands[seed_idx_[c]];
+            helper.add(seed);
+            cands[seed_idx_[c]] = invalid_vertex_v;
+            while(true){
+                int64_t idx = helper.select_next(cands, dists, ncands);
+                if(idx == -1)
+                    break;
+                helper.add(cands[idx]);
+                if(helper.assigned_cnt_ >= SR)
+                    break;
+                cands[idx] = invalid_vertex_v;
+            }
+            starters_cnt_arr[c] = helper.assigned_cnt_;
+            stat.assigned_total += helper.assigned_cnt_;
+        }
+        // uint32_t zero_score_cnt = 0;
+        // float avg_score = 0;
+        // uint32_t assigned_total = 0;
+
+        std::cout<<"AsignStarters(Batched algo) stat: zero_scores="<<stat.zero_score_cnt<<
+        ", avg_score="<<stat.avg_score / stat.assigned_total<<
+        ", avg_assigned="<<stat.assigned_total / centrs_cnt_<<std::endl;
+        return std::tuple(std::move(starters_cnt_arr), std::move(assigned_starters));
+    }
+
+    const disk_builder_extra_opts_t& opts_;
+    uint32_t dim_;
+    uint32_t centrs_cnt_;
+    uint32_t starters_graph_degree_;
+    uint32_t cur_batch_;
+
+
+    std::vector<int64_t> interim_assign_table_;
+    std::vector<float> interim_assign_table_dists_;
+
+    std::vector<float> seed_dists_;
+    std::vector<int64_t> seed_idx_;
+    // std::vector<int64_t> knn_result_;
+    // std::vector<float> knn_dists_;
+
+};
+
+// *** Batched assign algo
+
+void batched_assign_starters(const disk_builder_extra_opts_t& opts,
+                             float* center_vecs, size_t centers_num, uint32_t dim,
+                             size_t R,
+                             const fbin_file_t& data_file,
+                             const std::string& mem_index_file,
+                             const std::string& out_data_file,
+                             bool use_gpu=true)
+{
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    float* base_vecs = mmaped_data_file.buf();
+
+    uint64_t max_mem_usage_per_batch = 8ul << 30;
+    uint64_t base_mem_usage = data_file.num_points * dim * sizeof(float);
+    uint32_t batches_num = std::ceil((double)base_mem_usage / (double)max_mem_usage_per_batch);
+    batches_num = std::max(opts.starters_min_assigned_batches, batches_num);
+    uint32_t per_batch_num = (data_file.num_points + batches_num - 1) / batches_num;
+
+    //collect candidates
+    batched_assign_helper_t hb(opts, R, dim, centers_num);
+
+    diskann::cout<<"AsignStarters(Batched algo): base sz="<<data_file.num_points<<", batches="<<
+                 std::min(batches_num, opts.starters_max_assigned_batches)<<
+                 ", per_batch="<<per_batch_num<<" SR="<<hb.starters_graph_degree_<<std::endl;
+
+    for (uint32_t offs = 0; offs < data_file.num_points || hb.cur_batch_ >= opts.starters_max_assigned_batches; offs+= per_batch_num) {
+        uint32_t vecs_cnt = std::min(data_file.num_points - offs, (size_t)per_batch_num);
+        const float* batch_vecs = base_vecs + offs * dim;
+        hb.assign_batch(batch_vecs, vecs_cnt, center_vecs, use_gpu, offs);
+    }
+
+    //finalize
+
+    InMemGraphStore graph(data_file.num_points, 0);
+    //TODO mmap graph
+    auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
+    assert (temp_num == data_file.num_points);
+
+    auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph);
+    InMemGraphStore starters_graph(centers_num, hb.starters_graph_degree_);
+    for (int cn=0; cn < centers_num; ++cn){
+        auto& nns = starters_graph.neighbours(cn);
+        uint32_t* starters_c = assigned_starters.data() + cn * hb.starters_graph_degree_;
+        nns.assign(starters_c, starters_c + starters_cnt_arr[cn]);
+    }
+    print_graph_stat(starters_graph, centers_num, "End of starters assign iter");
+    diskann::cout<<std::endl;
+
+    starters_graph.store(out_data_file, centers_num, 0, 0);
+}
+
+// ** NNS assign algo
 
 auto diversify_staters(const disk_builder_extra_opts_t& opts,
                        const std::vector<std::vector<location_t>>& cur_results,
@@ -633,12 +935,12 @@ struct assign_helper_t{
 
 };
 
-void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
-                               float* center_vecs, size_t centers_num, uint32_t dim,
-                               size_t R,
-                               const fbin_file_t& data_file,
-                               const std::string& out_data_file,
-                               bool use_gpu=true)
+void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
+                              float* center_vecs, size_t centers_num, uint32_t dim,
+                              size_t R,
+                              const fbin_file_t& data_file,
+                              const std::string& out_data_file,
+                              bool use_gpu=true)
 {
     assign_helper_t helper{opts, centers_num, R};
 
@@ -709,18 +1011,18 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                                    //assume that all ids fit into uint32.
                                    std::views::transform([](int64_t idx){ return static_cast<uint32_t>(idx);}) |
                                    std::views::take(this_level_r))
-                    {
-                        nns.push_back(vp);
-                    }
+                        {
+                            nns.push_back(vp);
+                        }
 
                 }
 
                 if (opts.starters_diversify && diversify_staters(opts, helper.this_iter_results,
                                                                  helper.starters_inv_index, cn, nns, idxs_pool, iter_stat)){
-                    ++diversified_times;
-                }else{
-                    break;
-                }
+                                                                     ++diversified_times;
+                                                                 }else{
+                                                                     break;
+                                                                 }
             }
 
             if (nns.empty())
@@ -753,28 +1055,56 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 
     starters_graph.store(out_data_file, centers_num, 0, 0);
 }
+// ** Dispatch assign
 
+void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
+                               float* center_vecs, size_t centers_num, uint32_t dim,
+                               size_t R,
+                               const fbin_file_t& data_file,
+                               const std::string& mem_index_file,
+                               const std::string& out_data_file,
+                               bool use_gpu=true)
+{
+    if(opts.starters_assign_algo == "nns"){
+        assign_starters_from_nns(opts, center_vecs, centers_num, dim, R, data_file, out_data_file, use_gpu);
+    }else if(opts.starters_assign_algo == "nns-batched"){
+        batched_assign_starters(opts, center_vecs, centers_num, dim, R, data_file, mem_index_file, out_data_file, use_gpu);
+    }else{
+        throw std::runtime_error("Unknown starters_assign_algo value: " + opts.starters_assign_algo);
+    }
 
-uint32_t create_or_assign_starters (const fbin_file_t& data_file,
-                                    const std::string &center_vecs_path,
-                                    const diskann::Metric compareMetric,
-                                    size_t R,
-                                    const disk_builder_extra_opts_t& opts)
+}
+
+// * Main entry points
+void train_starters(const fbin_file_t& data_file,
+                    const std::string &center_vecs_path,
+                    const diskann::Metric compareMetric,
+                    const disk_builder_extra_opts_t& opts)
 {
 
-    //If starters_vecs_path file does not exist train on data_file_to_use and
-    //save starters to the starters_vecs_path.
-    //If it exists assign to every starter up to R points from data_file_to_use and save result to the new_data_file.
-
-    if (opts.create_n_starters > 0 and !file_exists(center_vecs_path)){
+    if(opts.create_n_starters > 0){
         diskann::cout << "Clusterize " << data_file.path << " to obtain starter vectors." << std::endl;
         std::unique_ptr<float[]> train_data_guard {load_vecs_from_data_file(data_file)};
         float* train_data = train_data_guard.get();
         //TODO add timer
         dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, center_vecs_path, true);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< center_vecs_path<< " file";
-        return opts.create_n_starters;
-    }else if (file_exists(center_vecs_path)){
+        // return opts.create_n_starters;
+    }
+
+
+}
+
+uint32_t assign_starters (const fbin_file_t& data_file,
+                          const std::string& mem_index_file,
+                          const std::string &center_vecs_path,
+                          size_t R,
+                          const disk_builder_extra_opts_t& opts)
+{
+
+    //Assign to every centroid up to R points from data_file and save result to the out_file.
+
+    if (file_exists(center_vecs_path)){
         size_t vec_num, vec_dim;
         float* center_vecs;
         std::unique_ptr<float[]> center_vecs_guard;
@@ -782,7 +1112,7 @@ uint32_t create_or_assign_starters (const fbin_file_t& data_file,
         center_vecs_guard.reset(center_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<center_vecs_path<< std::endl;
         auto out_file = center_vecs_path + "_graph.bin";
-        assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, out_file);
+        assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;
         return vec_num;
