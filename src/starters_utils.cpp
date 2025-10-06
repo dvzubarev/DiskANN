@@ -291,10 +291,10 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
 struct prune_helper_t
 {
 
-    prune_helper_t(float* data, size_t dim, std::span<float> cur_starter_dists, std::span<float> center)
-    : data_(data), dim_(dim), dists_(cur_starter_dists), center_(center), buf_(2 * dim)
+    prune_helper_t(const float* data, size_t dim, std::span<float> cur_starter_dists)
+    : data_(data), dim_(dim), dists_(cur_starter_dists), buf_(2 * dim)
     {
-        assert(std::is_sorted(dists_.begin(), dists_.end()));
+        // assert(std::is_sorted(dists_.begin(), dists_.end()));
     }
 
     float get_nn_dist(size_t nn_idx)const
@@ -309,9 +309,9 @@ struct prune_helper_t
         return dist;
     }
 
-    float* data_;
+    const float* data_;
     std::span<float> dists_;
-    std::span<float> center_;
+    // std::span<float> center_;
     size_t dim_;
     mutable std::vector<float> buf_;
 
@@ -319,8 +319,8 @@ struct prune_helper_t
 
 //adapted from index::occlude_list
 int32_t prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R,
-                       std::vector<location_t>& result,
-                       starters_stat_t& stat, float alpha = 1.2)
+                          std::vector<location_t>& result,
+                          starters_stat_t& stat, float alpha = 1.2)
 {
     if (pool.size() == 0)
         return 0;
@@ -510,17 +510,28 @@ const static location_t invalid_vertex_v = std::numeric_limits<location_t>::max(
 
 struct batched_starters_assign_stat_t{
 
-     uint32_t zero_score_cnt = 0;
-     float avg_score = 0;
-     uint32_t assigned_total = 0;
+    uint32_t zero_score_cnt = 0;
+    float avg_score = 0;
+    uint32_t assigned_total = 0;
 
-     batched_starters_assign_stat_t& operator +=(const batched_starters_assign_stat_t& o){
-         zero_score_cnt += o.zero_score_cnt;
-         avg_score += o.avg_score;
-         assigned_total += o.assigned_total;
-         return *this;
-     }
- };
+    uint32_t pruned_total = 0;
+    double avg_dist_between_nns = 0.;
+    double avg_dist_between_center = 0.;
+    size_t dists_computed = 0;
+
+
+    batched_starters_assign_stat_t& operator +=(const batched_starters_assign_stat_t& o){
+        zero_score_cnt += o.zero_score_cnt;
+        avg_score += o.avg_score;
+        assigned_total += o.assigned_total;
+
+        pruned_total += o.pruned_total;
+        avg_dist_between_nns += o.avg_dist_between_nns;
+        avg_dist_between_center += o.avg_dist_between_center;
+        dists_computed += dists_computed;
+        return *this;
+    }
+};
 
 struct batched_assign_finalize_helper_t{
     using vertex_id_type = location_t;
@@ -554,12 +565,9 @@ struct batched_assign_finalize_helper_t{
             score = fit->second / assigned_cnt_;
 
         const auto& nns = graph_.get_neighbours(vid);
-        // eiter_.seek(vid);
-        // const edge_type& edges_v = eiter_.value();
         size_t in_common = 0;
         for (vertex_id_type nid : nns) {
             auto nit = starters_freq_.find(nid);
-            // entry = (hash_table_entry*)hash_search(starters_freq_, &nid, HASH_FIND, NULL);
             if(nit != starters_freq_.end())
                 in_common += nit->second;
         }
@@ -603,6 +611,41 @@ struct batched_assign_finalize_helper_t{
 };
 
 
+struct cands_pruner_t {
+    cands_pruner_t(const disk_builder_extra_opts_t& opts,
+                   const float* data, size_t dim, std::span<float> dists,
+                   batched_starters_assign_stat_t& stat)
+    : opts_(opts), stat_(stat), ph_(data, dim, dists)
+    {}
+
+    void prune(int64_t* cands, size_t n,
+               const uint32_t* assigned, size_t assigned_cnt)
+    {
+        const int64_t* cands_end = cands + n;
+        for (int64_t* cands_i = cands; cands_i != cands_end; ++cands_i) {
+            if(*cands_i == invalid_vertex_v)
+                continue;
+
+            ptrdiff_t t = cands_i - cands;
+            stat_.avg_dist_between_center += ph_.get_nn_dist(t);
+            for(const uint32_t* ass_i = assigned; ass_i != assigned + assigned_cnt; ++ass_i){
+                float djk = ph_.dist_between_nns(*ass_i, *cands_i);
+                stat_.avg_dist_between_nns += djk;
+                stat_.dists_computed += 1;
+                if (djk == 0 or ph_.get_nn_dist(t) / djk > opts_.starters_nns_prune_alpha){
+                    *cands_i = invalid_vertex_v;
+                    stat_.pruned_total += 1;
+                    break;
+                }
+            }
+        }
+
+    }
+
+    const disk_builder_extra_opts_t& opts_;
+    prune_helper_t ph_;
+    batched_starters_assign_stat_t& stat_;
+};
 
 
 // *** Batched assign
@@ -675,7 +718,19 @@ struct batched_assign_helper_t{
         ++cur_batch_;
     }
 
-    auto finalize(const InMemGraphStore& graph)
+    void add_i(int64_t idx, int64_t* cands, float* dists, size_t ncands,
+               batched_assign_finalize_helper_t& helper,
+               cands_pruner_t* pruner)
+    {
+        helper.add(cands[idx]);
+        helper.stat_.avg_dist_between_center += dists[idx];
+        cands[idx] = invalid_vertex_v;
+        if (pruner){
+            pruner->prune(cands, ncands, helper.assigned_starters_, helper.assigned_cnt_);
+        }
+    }
+
+    auto finalize(const InMemGraphStore& graph, const float* base_vecs)
     {
         uint32_t SR = starters_graph_degree_;
         size_t interim_starters_per_centr = SR * opts_.starters_interim_cnt_factor;
@@ -697,20 +752,22 @@ struct batched_assign_helper_t{
             for(size_t ti = 0; ti < ncands; ++ti)
                 assert(cands[ti] != invalid_vertex_v);
 #endif
+            std::unique_ptr<cands_pruner_t> pruner;
+            if(opts_.starters_nns_prune_alpha > 0){
+                pruner.reset(new cands_pruner_t(opts_, base_vecs, dim_, std::span(dists, ncands), stat));
+            }
 
             assert(seed_idx_[c] < total_per_centr);
-            location_t seed = cands[seed_idx_[c]];
-            helper.add(seed);
-            cands[seed_idx_[c]] = invalid_vertex_v;
+            add_i(seed_idx_[c], cands, dists, ncands, helper, pruner.get());
             while(true){
                 int64_t idx = helper.select_next(cands, dists, ncands);
                 if(idx == -1)
                     break;
-                helper.add(cands[idx]);
+                add_i(idx, cands, dists, ncands, helper, pruner.get());
                 if(helper.assigned_cnt_ >= SR)
                     break;
-                cands[idx] = invalid_vertex_v;
             }
+
             starters_cnt_arr[c] = helper.assigned_cnt_;
             stat.assigned_total += helper.assigned_cnt_;
         }
@@ -718,9 +775,15 @@ struct batched_assign_helper_t{
         // float avg_score = 0;
         // uint32_t assigned_total = 0;
 
+
+        float avg_dist_between_nns = stat.avg_dist_between_nns / stat.dists_computed;
+        float avg_center_dist = stat.avg_dist_between_center / stat.assigned_total;
         std::cout<<"AsignStarters(Batched algo) stat: zero_scores="<<stat.zero_score_cnt<<
         ", avg_score="<<stat.avg_score / stat.assigned_total<<
-        ", avg_assigned="<<stat.assigned_total / centrs_cnt_<<std::endl;
+        ", avg_assigned="<<stat.assigned_total / centrs_cnt_<<
+        ", pruned="<<stat.pruned_total<<", avg_dist_nns="<<avg_dist_between_nns<<
+        ", avg_center_dist="<<avg_center_dist<<
+        std::endl;
         return std::tuple(std::move(starters_cnt_arr), std::move(assigned_starters));
     }
 
@@ -736,8 +799,6 @@ struct batched_assign_helper_t{
 
     std::vector<float> seed_dists_;
     std::vector<int64_t> seed_idx_;
-    // std::vector<int64_t> knn_result_;
-    // std::vector<float> knn_dists_;
 
 };
 
@@ -780,7 +841,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
     auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
     assert (temp_num == data_file.num_points);
 
-    auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph);
+    auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph, mmaped_data_file.buf());
     InMemGraphStore starters_graph(centers_num, hb.starters_graph_degree_);
     for (int cn=0; cn < centers_num; ++cn){
         auto& nns = starters_graph.neighbours(cn);
@@ -991,8 +1052,7 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
             }
 
             int diversified_times = 0;
-            prune_helper_t ph(base_vecs, dim, dist,
-                              std::span(center_vecs + cn * dim, dim));
+            prune_helper_t ph(base_vecs, dim, dist);
 
             int32_t last_rank = -1;
             while(diversified_times < 50){
