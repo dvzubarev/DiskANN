@@ -36,6 +36,9 @@ struct disk_builder_extra_opts_t{
     uint32_t starters_min_assigned_batches = 4;
     uint32_t starters_max_assigned_batches = 20;
 
+    float starters_dist_weight = 0.5;
+    float starters_nns_weight = 0.5;
+    float starters_angle_weight = 0.0;
 
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;

@@ -168,6 +168,18 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.starters_max_assigned_batches)->default_value(extra_opts.starters_max_assigned_batches),
                                        "Maximum number of batches from which select candidates.");
 
+        optional_configs.add_options()("starters_dist_weight",
+                                       po::value<float>(&extra_opts.starters_dist_weight)->default_value(extra_opts.starters_dist_weight),
+                                       "Score of the candidate in assignment algo:"
+                                       " starters_dist_weight * dist + starters_nns_weight * <common_nns_ratio> + "
+                                       "starters_angle_weight * <avg pairwise angular similarity of nns>."
+                                       "The less the score the better.");
+        optional_configs.add_options()("starters_nns_weight",
+                                       po::value<float>(&extra_opts.starters_nns_weight)->default_value(extra_opts.starters_nns_weight),
+                                       "See starters_dist_weight.");
+        optional_configs.add_options()("starters_angle_weight",
+                                       po::value<float>(&extra_opts.starters_angle_weight)->default_value(extra_opts.starters_angle_weight),
+                                       "See starters_dist_weight.");
 
         optional_configs.add_options()("block_assigning_algo", po::value<std::string>(&extra_opts.block_assigning_algo)->default_value(extra_opts.block_assigning_algo),
                                        "Specify algorithm for creating blocks of points that similar to each other."

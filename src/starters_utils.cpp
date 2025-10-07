@@ -536,8 +536,10 @@ struct batched_starters_assign_stat_t{
 struct batched_assign_finalize_helper_t{
     using vertex_id_type = location_t;
 
-    batched_assign_finalize_helper_t(const InMemGraphStore& graph, uint32_t* assigned_starters, batched_starters_assign_stat_t& stat)
-    :graph_(graph), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
+    batched_assign_finalize_helper_t(const disk_builder_extra_opts_t& opts,
+                                     const InMemGraphStore& graph, uint32_t* assigned_starters,
+                                     batched_starters_assign_stat_t& stat)
+    :opts_(opts), graph_(graph), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
     {
     }
     void add(vertex_id_type vid)
@@ -565,16 +567,21 @@ struct batched_assign_finalize_helper_t{
             score = fit->second / assigned_cnt_;
 
         const auto& nns = graph_.get_neighbours(vid);
-        size_t in_common = 0;
+        size_t in_common = 0, total = 0;
         for (vertex_id_type nid : nns) {
             auto nit = starters_freq_.find(nid);
-            if(nit != starters_freq_.end())
+            if(nit != starters_freq_.end()){
                 in_common += nit->second;
+                total += nit->second;
+            }else{
+                total += 1;
+            }
         }
-        score += (float)in_common / (float)ntotal_;
+        // score += (float)in_common / (float)ntotal_;
+        score += (float)in_common / (float)total;
+        score *= opts_.starters_nns_weight;
 
-        //TODO dist?
-        return score;
+        return score + dist * opts_.starters_dist_weight;
     }
 
     int64_t select_next(const int64_t* cands, const float* dists, size_t n)
@@ -600,6 +607,7 @@ struct batched_assign_finalize_helper_t{
         return min_idx;
     }
 
+    const disk_builder_extra_opts_t& opts_;
     const InMemGraphStore& graph_;
     batched_starters_assign_stat_t& stat_;
 
@@ -627,7 +635,6 @@ struct cands_pruner_t {
                 continue;
 
             ptrdiff_t t = cands_i - cands;
-            stat_.avg_dist_between_center += ph_.get_nn_dist(t);
             for(const uint32_t* ass_i = assigned; ass_i != assigned + assigned_cnt; ++ass_i){
                 float djk = ph_.dist_between_nns(*ass_i, *cands_i);
                 stat_.avg_dist_between_nns += djk;
@@ -730,6 +737,19 @@ struct batched_assign_helper_t{
         }
     }
 
+    void renorm_dists(float* dists, size_t ncands)
+    {
+        auto [min_dist_it, max_dist_it] = std::minmax_element(dists, dists + ncands);
+        float min_dist = *min_dist_it, max_dist = *max_dist_it;
+
+        for(float* dist_i = dists; dist_i != dists + ncands; ++dist_i){
+            *dist_i = (*dist_i - min_dist) / ( max_dist - min_dist );
+            assert(*dist_i <= 1.0);
+            assert(*dist_i >= 0.0);
+        }
+
+    }
+
     auto finalize(const InMemGraphStore& graph, const float* base_vecs)
     {
         uint32_t SR = starters_graph_degree_;
@@ -742,11 +762,14 @@ struct batched_assign_helper_t{
         batched_starters_assign_stat_t stat;
         for (int64_t c = 0; c < centrs_cnt_; ++c) {
             uint32_t* out_table = assigned_starters.data() + c * SR;
-            batched_assign_finalize_helper_t helper(graph, out_table, stat);
+            batched_assign_finalize_helper_t helper(opts_, graph, out_table, stat);
 
             int64_t* cands = interim_assign_table_.data() + c * total_per_centr;
             float* dists = interim_assign_table_dists_.data() + c * total_per_centr;
             size_t ncands = cur_batch_ * interim_starters_per_centr;
+            std::vector<float> renormed_dists(ncands);
+            std::memcpy(renormed_dists.data(), cands, ncands * sizeof(float));
+            renorm_dists(renormed_dists.data(), ncands);
 
 #ifndef NDEBUG
             for(size_t ti = 0; ti < ncands; ++ti)
@@ -760,7 +783,7 @@ struct batched_assign_helper_t{
             assert(seed_idx_[c] < total_per_centr);
             add_i(seed_idx_[c], cands, dists, ncands, helper, pruner.get());
             while(true){
-                int64_t idx = helper.select_next(cands, dists, ncands);
+                int64_t idx = helper.select_next(cands, renormed_dists.data(), ncands);
                 if(idx == -1)
                     break;
                 add_i(idx, cands, dists, ncands, helper, pruner.get());
@@ -776,7 +799,7 @@ struct batched_assign_helper_t{
         // uint32_t assigned_total = 0;
 
 
-        float avg_dist_between_nns = stat.avg_dist_between_nns / stat.dists_computed;
+        float avg_dist_between_nns = stat.dists_computed ? stat.avg_dist_between_nns / stat.dists_computed : -1;
         float avg_center_dist = stat.avg_dist_between_center / stat.assigned_total;
         std::cout<<"AsignStarters(Batched algo) stat: zero_scores="<<stat.zero_score_cnt<<
         ", avg_score="<<stat.avg_score / stat.assigned_total<<
@@ -1078,11 +1101,12 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
                 }
 
                 if (opts.starters_diversify && diversify_staters(opts, helper.this_iter_results,
-                                                                 helper.starters_inv_index, cn, nns, idxs_pool, iter_stat)){
-                                                                     ++diversified_times;
-                                                                 }else{
-                                                                     break;
-                                                                 }
+                                                                 helper.starters_inv_index, cn, nns, idxs_pool, iter_stat))
+                {
+                    ++diversified_times;
+                }else{
+                    break;
+                }
             }
 
             if (nns.empty())
