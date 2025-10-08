@@ -147,7 +147,7 @@ int main(int argc, char **argv)
         optional_configs.add_options()("starters_clust_spherical", po::bool_switch()->default_value(false),
                                        "Propagated to faiss::ClusteringParameters.");
         optional_configs.add_options()("starters_diversify", po::bool_switch()->default_value(false),
-                                       "Make each starter more unique.");
+                                       "Make each cluster more unique.");
         optional_configs.add_options()("starters_collect_vec_lvls",
                                        po::value<uint32_t>(&extra_opts.starters_collect_vec_lvls)->default_value(extra_opts.starters_collect_vec_lvls),
                                        "When == 1, then assign most similar vectors to each clusters."

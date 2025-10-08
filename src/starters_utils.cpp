@@ -725,12 +725,33 @@ struct batched_assign_helper_t{
         // knn_result_.resize(centers_cnt * opts.starters_nns_max_cands);
         // knn_dists_.resize(centers_cnt * opts.starters_nns_max_cands);
 
-        seed_dists_.resize(centrs_cnt_);
+        seed_dists_.resize(centrs_cnt_, std::numeric_limits<float>::max());
         seed_idx_.resize(centrs_cnt_);
     }
 
+    uint32_t diversify_cands(int64_t* cands, size_t ncands, const std::unordered_map<int64_t, size_t>& occ_index, size_t total)
+    {
+        uint32_t discarded = 0;
+        std::uniform_real_distribution<> uniform(0, 1);
+        constexpr float t = 1e-4;
+        for (int64_t* cands_i = cands; cands_i != cands + ncands; ++cands_i){
+            auto fit = occ_index.find(*cands_i);
+            if(fit != occ_index.end() and fit->second > opts_.starters_occ_limit){
+                float f = float(fit->second) / float(total);
+                float thresh = std::sqrt(t / f) + t / f;
+                if(uniform(rng_) > thresh){
+                    discarded += 1;
+                    *cands_i = invalid_vertex_v;
+                }
+
+            }
+        }
+        return discarded;
+    }
+
     void assign_batch(const float* base_vecs, size_t n, const float* centrs, bool use_gpu,
-                      uint32_t batch_idx_offs){
+                      uint32_t batch_idx_offs)
+    {
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
         if (use_gpu)
             gpu_res = get_faiss_gpu_res();
@@ -743,6 +764,12 @@ struct batched_assign_helper_t{
         size_t copy_first_k = std::floor((float)interim_starters_per_centr / 2.0);
         size_t random_last_k = interim_starters_per_centr - copy_first_k;
 
+
+        std::unordered_map<int64_t, size_t> occ_index;
+        if(opts_.starters_diversify)
+            occ_index.reserve(centrs_cnt_ * interim_starters_per_centr);
+
+
         for(uint32_t c = 0; c < centrs_cnt_; ++c){
             int64_t* assign_table_c = interim_assign_table_.data() + c * total_per_centr;
             float* dist_table_c = interim_assign_table_dists_.data() + c * total_per_centr;
@@ -753,12 +780,8 @@ struct batched_assign_helper_t{
             float* dist_c = knn_dists.data() + c * topk;
 
 
-            if(*dist_c < seed_dists_[c]){
-                seed_dists_[c] = *dist_c;
-                seed_idx_[c] = cur_batch_ * interim_starters_per_centr;
-            }
 
-            std::memcpy(assign_table_cb, result_c, copy_first_k * sizeof(int64_t));
+            memcpy(assign_table_cb, result_c, copy_first_k * sizeof(int64_t));
             for (size_t i = 0; i < copy_first_k; ++i)
                 assign_table_cb[i] += batch_idx_offs;
 
@@ -769,6 +792,40 @@ struct batched_assign_helper_t{
             for(size_t ri = copy_first_k, i = copy_first_k; ri < topk; ri += step, ++i){
                 assign_table_cb[i] = batch_idx_offs + result_c[ri];
                 dist_table_cb[i] = dist_c[ri];
+            }
+            if(opts_.starters_diversify){
+                for (const int64_t* cands_i = assign_table_cb; cands_i != assign_table_cb + interim_starters_per_centr; ++cands_i)
+                    //inc counter at first
+                    occ_index[*cands_i] += 1;
+            }
+
+        }
+        if(opts_.starters_diversify){
+            size_t total = 0;
+            for(auto p : occ_index)
+                total += p.second;
+            uint32_t discarded = 0;
+            for(uint32_t c = 0; c < centrs_cnt_; ++c){
+                int64_t* assign_table_c = interim_assign_table_.data() + c * total_per_centr;
+                int64_t* assign_table_cb = assign_table_c + cur_batch_ * interim_starters_per_centr;
+                discarded += diversify_cands(assign_table_cb, interim_starters_per_centr, occ_index, total);
+            }
+            std::cout<<"AsignStarters(Batched algo) diversify stat: discarded="<<discarded<<std::endl;
+        }
+
+        for(uint32_t c = 0; c < centrs_cnt_; ++c){
+            int64_t* assign_table_c = interim_assign_table_.data() + c * total_per_centr;
+            float* dist_table_c = interim_assign_table_dists_.data() + c * total_per_centr;
+            int64_t* assign_table_cb = assign_table_c + cur_batch_ * interim_starters_per_centr;
+            float* dist_table_cb = dist_table_c + cur_batch_ * interim_starters_per_centr;
+            for(uint32_t i = 0; i < interim_starters_per_centr; ++i){
+                if(assign_table_cb[i] != invalid_vertex_v){
+                    if(dist_table_cb[i] < seed_dists_[c]){
+                        seed_dists_[c] = dist_table_cb[i];
+                        seed_idx_[c] = cur_batch_ * interim_starters_per_centr + i;
+                    }
+                    break;
+                }
             }
         }
         ++cur_batch_;
@@ -815,8 +872,9 @@ struct batched_assign_helper_t{
             float* dists = interim_assign_table_dists_.data() + c * total_per_centr;
             size_t ncands = cur_batch_ * interim_starters_per_centr;
 #ifndef NDEBUG
-            for(size_t ti = 0; ti < ncands; ++ti)
-                assert(cands[ti] != invalid_vertex_v);
+            if(not opts_.starters_diversify)
+                for(size_t ti = 0; ti < ncands; ++ti)
+                    assert(cands[ti] != invalid_vertex_v);
 #endif
             const float* center = centers_ + c * dim_;
             dist_helper_t dh(base_vecs, dim_, std::span(dists, ncands), center);
@@ -877,6 +935,7 @@ struct batched_assign_helper_t{
     std::vector<float> seed_dists_;
     std::vector<int64_t> seed_idx_;
 
+    std::minstd_rand rng_;
 };
 
 // *** Batched assign algo
