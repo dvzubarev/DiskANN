@@ -288,11 +288,12 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
 // ** Prune helpers
 //It holds distances between current starter and all its neighbours.
 //Also this helper is used to calculate distances between neighbours.
-struct prune_helper_t
+struct dist_helper_t
 {
 
-    prune_helper_t(const float* data, size_t dim, std::span<float> cur_starter_dists)
-    : data_(data), dim_(dim), dists_(cur_starter_dists), buf_(2 * dim)
+    dist_helper_t(const float* data, size_t dim,
+                  std::span<float> cur_starter_dists, const float* center)
+    : data_(data), dim_(dim), dists_(cur_starter_dists), center_(center)
     {
         // assert(std::is_sorted(dists_.begin(), dists_.end()));
     }
@@ -309,16 +310,39 @@ struct prune_helper_t
         return dist;
     }
 
+    float angular_sim(size_t base_idx1, size_t base_idx2)const
+    {
+        const float* v1 = data_ + base_idx1 * dim_;
+        const float* v2 = data_ + base_idx2 * dim_;
+        std::vector<float> r1(dim_);
+        std::vector<float> r2(dim_);
+        float n1 = 0, n2 = 0, dot = 0;
+        for(size_t i = 0; i < dim_; ++i){
+            r1[i] = v1[i] - center_[i];
+            n1 += r1[i] * r1[i];
+            r2[i] = v2[i] - center_[i];
+            n2 += r2[i] * r2[i];
+            dot += r1[i] * r2[i];
+        }
+        float cos_m = dot / n1 / n2;
+        float ang_dist = std::acos(cos_m) / M_PI;
+
+        assert(ang_dist >= 0.);
+        assert(ang_dist <= 1.);
+
+        return 1 - ang_dist;
+    }
+
     const float* data_;
     std::span<float> dists_;
     // std::span<float> center_;
     size_t dim_;
-    mutable std::vector<float> buf_;
+    const float* center_;
 
 };
 
 //adapted from index::occlude_list
-int32_t prune_starter_nns(std::span<int64_t> pool, const prune_helper_t& ph, size_t R,
+int32_t prune_starter_nns(std::span<int64_t> pool, const dist_helper_t& ph, size_t R,
                           std::vector<location_t>& result,
                           starters_stat_t& stat, float alpha = 1.2)
 {
@@ -538,48 +562,71 @@ struct batched_assign_finalize_helper_t{
 
     batched_assign_finalize_helper_t(const disk_builder_extra_opts_t& opts,
                                      const InMemGraphStore& graph, uint32_t* assigned_starters,
+                                     const dist_helper_t& dh,
                                      batched_starters_assign_stat_t& stat)
-    :opts_(opts), graph_(graph), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
+    :opts_(opts), graph_(graph), dh_(dh), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
     {
     }
-    void add(vertex_id_type vid)
+    void add(int64_t idx, int64_t* cands, size_t n)
     {
+        uint32_t vid = cands[idx];
         assigned_starters_[assigned_cnt_++] = vid;
+        cands[idx] = invalid_vertex_v;
 
-        starters_freq_[vid] += 1;
-        ++ntotal_;
-
-        const auto& nns = graph_.get_neighbours(vid);
-        for (vertex_id_type nid : nns) {
-            starters_freq_[nid] += 1;
-            ++ntotal_;
-        }
-    }
-    float cand_score(vertex_id_type vid, float dist)
-    {
-        float score = 0;
-        auto fit = starters_freq_.find(vid);
-
-        if (fit != starters_freq_.end())
-            //This value will be high if this node is frequent neighbor of the current starters.
-            //So there is high chance to find this node after expanding existing starters.
-            //It has less value for adding it to starters on its own.
-            score = fit->second / assigned_cnt_;
-
-        const auto& nns = graph_.get_neighbours(vid);
-        size_t in_common = 0, total = 0;
-        for (vertex_id_type nid : nns) {
-            auto nit = starters_freq_.find(nid);
-            if(nit != starters_freq_.end()){
-                in_common += nit->second;
-                total += nit->second;
-            }else{
-                total += 1;
+        if (opts_.starters_angle_weight > 0){
+            if(avg_cands_angular_sim_.empty())
+                avg_cands_angular_sim_.resize(n, 0.);
+            //Update cache for new assigned
+            for(size_t i = 0; i < n; ++i){
+                if(cands[i] == invalid_vertex_v)
+                    continue;
+                float ang_sim = dh_.angular_sim(idx, cands[i]);
+                avg_cands_angular_sim_[i] += ang_sim;
             }
         }
-        // score += (float)in_common / (float)ntotal_;
-        score += (float)in_common / (float)total;
-        score *= opts_.starters_nns_weight;
+
+        if (opts_.starters_nns_weight > 0){
+            starters_freq_[vid] += 1;
+            ++ntotal_;
+
+            const auto& nns = graph_.get_neighbours(vid);
+            for (vertex_id_type nid : nns) {
+                starters_freq_[nid] += 1;
+                ++ntotal_;
+            }
+        }
+    }
+    float cand_score(size_t cand_idx, vertex_id_type vid, float dist)
+    {
+        float score = 0;
+        if(opts_.starters_nns_weight > 0){
+            auto fit = starters_freq_.find(vid);
+            if (fit != starters_freq_.end())
+                //This value will be high if this node is frequent neighbor of the current starters.
+                //So there is high chance to find this node after expanding existing starters.
+                //It has less value for adding it to starters on its own.
+                score = fit->second / assigned_cnt_;
+
+            const auto& nns = graph_.get_neighbours(vid);
+            size_t in_common = 0, total = 0;
+            for (vertex_id_type nid : nns) {
+                auto nit = starters_freq_.find(nid);
+                if(nit != starters_freq_.end()){
+                    in_common += nit->second;
+                    total += nit->second;
+                }else{
+                    total += 1;
+                }
+            }
+            // score += (float)in_common / (float)ntotal_;
+            score += (float)in_common / (float)total;
+            score *= opts_.starters_nns_weight;
+        }
+        if (opts_.starters_angle_weight > 0){
+            assert(cand_idx < avg_cands_angular_sim_.size());
+            score += avg_cands_angular_sim_[cand_idx] / assigned_cnt_ * opts_.starters_angle_weight;
+        }
+
 
         return score + dist * opts_.starters_dist_weight;
     }
@@ -591,7 +638,7 @@ struct batched_assign_finalize_helper_t{
         for(size_t i = 0; i < n; ++i){
             if(cands[i] == invalid_vertex_v)
                 continue;
-            float score = cand_score(cands[i], dists[i]);
+            float score = cand_score(i, cands[i], dists[i]);
             if (score == 0){
                 stat_.zero_score_cnt += 1;
                 return i;
@@ -609,10 +656,13 @@ struct batched_assign_finalize_helper_t{
 
     const disk_builder_extra_opts_t& opts_;
     const InMemGraphStore& graph_;
+    dist_helper_t dh_;
     batched_starters_assign_stat_t& stat_;
 
     uint32_t ntotal_;
     std::unordered_map<vertex_id_type, uint32_t> starters_freq_;
+    std::vector<float> avg_cands_angular_sim_;
+
 
     uint32_t* assigned_starters_;
     uint32_t assigned_cnt_;
@@ -621,9 +671,9 @@ struct batched_assign_finalize_helper_t{
 
 struct cands_pruner_t {
     cands_pruner_t(const disk_builder_extra_opts_t& opts,
-                   const float* data, size_t dim, std::span<float> dists,
+                   const dist_helper_t& dh,
                    batched_starters_assign_stat_t& stat)
-    : opts_(opts), stat_(stat), ph_(data, dim, dists)
+    : opts_(opts), stat_(stat), dh_(dh)
     {}
 
     void prune(int64_t* cands, size_t n,
@@ -636,10 +686,10 @@ struct cands_pruner_t {
 
             ptrdiff_t t = cands_i - cands;
             for(const uint32_t* ass_i = assigned; ass_i != assigned + assigned_cnt; ++ass_i){
-                float djk = ph_.dist_between_nns(*ass_i, *cands_i);
+                float djk = dh_.dist_between_nns(*ass_i, *cands_i);
                 stat_.avg_dist_between_nns += djk;
                 stat_.dists_computed += 1;
-                if (djk == 0 or ph_.get_nn_dist(t) / djk > opts_.starters_nns_prune_alpha){
+                if (djk == 0 or dh_.get_nn_dist(t) / djk > opts_.starters_nns_prune_alpha){
                     *cands_i = invalid_vertex_v;
                     stat_.pruned_total += 1;
                     break;
@@ -650,7 +700,7 @@ struct cands_pruner_t {
     }
 
     const disk_builder_extra_opts_t& opts_;
-    prune_helper_t ph_;
+    dist_helper_t dh_;
     batched_starters_assign_stat_t& stat_;
 };
 
@@ -658,8 +708,9 @@ struct cands_pruner_t {
 // *** Batched assign
 struct batched_assign_helper_t{
     batched_assign_helper_t(const disk_builder_extra_opts_t& opts, size_t R,
-                            uint32_t dim, size_t centers_cnt)
-    :opts_(opts), dim_(dim), centrs_cnt_(centers_cnt),cur_batch_(0)
+                            uint32_t dim,
+                            const float* centers, size_t centers_cnt)
+    :opts_(opts), dim_(dim), centers_(centers), centrs_cnt_(centers_cnt),cur_batch_(0)
     {
         if (opts.starters_nns_degree) {
             starters_graph_degree_ = opts.starters_nns_degree;
@@ -729,9 +780,8 @@ struct batched_assign_helper_t{
                batched_assign_finalize_helper_t& helper,
                cands_pruner_t* pruner)
     {
-        helper.add(cands[idx]);
+        helper.add(idx, cands, ncands);
         helper.stat_.avg_dist_between_center += dists[idx];
-        cands[idx] = invalid_vertex_v;
         if (pruner){
             pruner->prune(cands, ncands, helper.assigned_starters_, helper.assigned_cnt_);
         }
@@ -761,24 +811,29 @@ struct batched_assign_helper_t{
 
         batched_starters_assign_stat_t stat;
         for (int64_t c = 0; c < centrs_cnt_; ++c) {
-            uint32_t* out_table = assigned_starters.data() + c * SR;
-            batched_assign_finalize_helper_t helper(opts_, graph, out_table, stat);
 
             int64_t* cands = interim_assign_table_.data() + c * total_per_centr;
             float* dists = interim_assign_table_dists_.data() + c * total_per_centr;
             size_t ncands = cur_batch_ * interim_starters_per_centr;
-            std::vector<float> renormed_dists(ncands);
-            std::memcpy(renormed_dists.data(), cands, ncands * sizeof(float));
-            renorm_dists(renormed_dists.data(), ncands);
-
 #ifndef NDEBUG
             for(size_t ti = 0; ti < ncands; ++ti)
                 assert(cands[ti] != invalid_vertex_v);
 #endif
+            const float* center = centers_ + c * dim_;
+            dist_helper_t dh(base_vecs, dim_, std::span(dists, ncands), center);
+
+            uint32_t* out_table = assigned_starters.data() + c * SR;
+            batched_assign_finalize_helper_t helper(opts_, graph, out_table, dh, stat);
+
+
+            std::vector<float> renormed_dists(ncands);
+            std::memcpy(renormed_dists.data(), cands, ncands * sizeof(float));
+            renorm_dists(renormed_dists.data(), ncands);
+
+
             std::unique_ptr<cands_pruner_t> pruner;
-            if(opts_.starters_nns_prune_alpha > 0){
-                pruner.reset(new cands_pruner_t(opts_, base_vecs, dim_, std::span(dists, ncands), stat));
-            }
+            if(opts_.starters_nns_prune_alpha > 0)
+                pruner.reset(new cands_pruner_t(opts_, dh, stat));
 
             assert(seed_idx_[c] < total_per_centr);
             add_i(seed_idx_[c], cands, dists, ncands, helper, pruner.get());
@@ -812,6 +867,7 @@ struct batched_assign_helper_t{
 
     const disk_builder_extra_opts_t& opts_;
     uint32_t dim_;
+    const float* centers_;
     uint32_t centrs_cnt_;
     uint32_t starters_graph_degree_;
     uint32_t cur_batch_;
@@ -828,7 +884,7 @@ struct batched_assign_helper_t{
 // *** Batched assign algo
 
 void batched_assign_starters(const disk_builder_extra_opts_t& opts,
-                             float* center_vecs, size_t centers_num, uint32_t dim,
+                             const float* center_vecs, size_t centers_num, uint32_t dim,
                              size_t R,
                              const fbin_file_t& data_file,
                              const std::string& mem_index_file,
@@ -845,7 +901,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
     uint32_t per_batch_num = (data_file.num_points + batches_num - 1) / batches_num;
 
     //collect candidates
-    batched_assign_helper_t hb(opts, R, dim, centers_num);
+    batched_assign_helper_t hb(opts, R, dim, center_vecs, centers_num);
 
     diskann::cout<<"AsignStarters(Batched algo): base sz="<<data_file.num_points<<", batches="<<
                  std::min(batches_num, opts.starters_max_assigned_batches)<<
@@ -1075,7 +1131,7 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
             }
 
             int diversified_times = 0;
-            prune_helper_t ph(base_vecs, dim, dist);
+            dist_helper_t ph(base_vecs, dim, dist, center_vecs + cn * dim);
 
             int32_t last_rank = -1;
             while(diversified_times < 50){
