@@ -314,18 +314,16 @@ struct dist_helper_t
     {
         const float* v1 = data_ + base_idx1 * dim_;
         const float* v2 = data_ + base_idx2 * dim_;
-        std::vector<float> r1(dim_);
-        std::vector<float> r2(dim_);
-        float n1 = 0, n2 = 0, dot = 0;
+        float r1, r2, n1 = 0, n2 = 0, dot = 0;
         for(size_t i = 0; i < dim_; ++i){
-            r1[i] = v1[i] - center_[i];
-            n1 += r1[i] * r1[i];
-            r2[i] = v2[i] - center_[i];
-            n2 += r2[i] * r2[i];
-            dot += r1[i] * r2[i];
+            r1 = v1[i] - center_[i];
+            n1 += r1 * r1;
+            r2 = v2[i] - center_[i];
+            n2 += r2 * r2;
+            dot += r1 * r2;
         }
-        float cos_m = dot / n1 / n2;
-        float ang_dist = std::acos(cos_m) / M_PI;
+        float cos_m = dot / std::sqrt(n1) / std::sqrt(n2);
+        float ang_dist = std::acos(cos_m - 1e-5) / M_PI;
 
         assert(ang_dist >= 0.);
         assert(ang_dist <= 1.);
@@ -656,7 +654,7 @@ struct batched_assign_finalize_helper_t{
 
     const disk_builder_extra_opts_t& opts_;
     const InMemGraphStore& graph_;
-    dist_helper_t dh_;
+    const dist_helper_t& dh_;
     batched_starters_assign_stat_t& stat_;
 
     uint32_t ntotal_;
@@ -700,7 +698,7 @@ struct cands_pruner_t {
     }
 
     const disk_builder_extra_opts_t& opts_;
-    dist_helper_t dh_;
+    const dist_helper_t& dh_;
     batched_starters_assign_stat_t& stat_;
 };
 
@@ -827,7 +825,7 @@ struct batched_assign_helper_t{
 
 
             std::vector<float> renormed_dists(ncands);
-            std::memcpy(renormed_dists.data(), cands, ncands * sizeof(float));
+            std::memcpy(renormed_dists.data(), dists, ncands * sizeof(float));
             renorm_dists(renormed_dists.data(), ncands);
 
 
