@@ -807,7 +807,8 @@ struct batched_assign_helper_t{
         std::vector<uint32_t> starters_cnt_arr(centrs_cnt_);
         std::vector<uint32_t> assigned_starters(SR * centrs_cnt_);
 
-        batched_starters_assign_stat_t stat;
+        std::vector<batched_starters_assign_stat_t> stat_arr(centrs_cnt_);
+#pragma omp parallel for
         for (int64_t c = 0; c < centrs_cnt_; ++c) {
 
             int64_t* cands = interim_assign_table_.data() + c * total_per_centr;
@@ -821,8 +822,7 @@ struct batched_assign_helper_t{
             dist_helper_t dh(base_vecs, dim_, std::span(dists, ncands), center);
 
             uint32_t* out_table = assigned_starters.data() + c * SR;
-            batched_assign_finalize_helper_t helper(opts_, graph, out_table, dh, stat);
-
+            batched_assign_finalize_helper_t helper(opts_, graph, out_table, dh, stat_arr[c]);
 
             std::vector<float> renormed_dists(ncands);
             std::memcpy(renormed_dists.data(), dists, ncands * sizeof(float));
@@ -831,7 +831,7 @@ struct batched_assign_helper_t{
 
             std::unique_ptr<cands_pruner_t> pruner;
             if(opts_.starters_nns_prune_alpha > 0)
-                pruner.reset(new cands_pruner_t(opts_, dh, stat));
+                pruner.reset(new cands_pruner_t(opts_, dh, stat_arr[c]));
 
             assert(seed_idx_[c] < total_per_centr);
             add_i(seed_idx_[c], cands, dists, ncands, helper, pruner.get());
@@ -845,12 +845,12 @@ struct batched_assign_helper_t{
             }
 
             starters_cnt_arr[c] = helper.assigned_cnt_;
-            stat.assigned_total += helper.assigned_cnt_;
+            stat_arr[c].assigned_total += helper.assigned_cnt_;
         }
-        // uint32_t zero_score_cnt = 0;
-        // float avg_score = 0;
-        // uint32_t assigned_total = 0;
-
+        batched_starters_assign_stat_t stat;
+        for ( const auto& s : stat_arr){
+            stat += s;
+        }
 
         float avg_dist_between_nns = stat.dists_computed ? stat.avg_dist_between_nns / stat.dists_computed : -1;
         float avg_center_dist = stat.avg_dist_between_center / stat.assigned_total;
