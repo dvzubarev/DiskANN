@@ -59,7 +59,7 @@ private:
 inline fbin_file_t create_data_file(const std::string& path, const disk_builder_extra_opts_t& opts){
 
     size_t points_limit = real_points_limit(opts);
-    size_t hard_limit = opts.skip_index_building ? (size_t)MAX_PQ_TRAINING_SET_SIZE : 0;
+    size_t hard_limit = work_mode_contain_training(opts.work_mode) ? (size_t)MAX_PQ_TRAINING_SET_SIZE : 0;
 
     return fbin_file_t {path, points_limit, hard_limit};
 }

@@ -13,12 +13,15 @@
 #include "diskann_extra_opts.h"
 #include "faiss_gpu_utils.h"
 
+#include <ranges>
+
 namespace po = boost::program_options;
 
 int main(int argc, char **argv)
 {
     std::string data_type, dist_fn, data_path, index_path_prefix, codebook_prefix, label_file, universal_label,
         label_type;
+    std::string work_mode_str;
 
     uint32_t num_threads, R, L, disk_PQ, build_PQ, QD, Lf, filter_threshold;
     float B, M;
@@ -202,8 +205,8 @@ int main(int argc, char **argv)
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
                                        "Load only train_points_limit from training data.");
-        optional_configs.add_options()("skip_index_building", po::bool_switch()->default_value(false),
-                                       "Only train index/encoder on data.");
+        optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout"),
+                                       "Comma separated list of modes (train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout)");
         optional_configs.add_options()("generate_sample_from_base", po::bool_switch()->default_value(false),
                                        "One use of a sample is to warmup caches at the search time.");
 
@@ -260,8 +263,6 @@ int main(int argc, char **argv)
             append_reorder_data = true;
         if (vm["use_opq"].as<bool>())
             use_opq = true;
-        if (vm["skip_index_building"].as<bool>())
-            extra_opts.skip_index_building = true;
         if (vm["generate_sample_from_base"].as<bool>())
             extra_opts.generate_sample_from_base = true;
         if (vm["graph_nsg_use_gpu"].as<bool>())
@@ -275,6 +276,25 @@ int main(int argc, char **argv)
         if (vm["starters_diversify"].as<bool>())
             extra_opts.starters_diversify = true;
 
+        // "train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout";
+        using std::operator""sv;
+        using wm_t = diskann::DiskannBuildWorkMode;
+        for(auto m : std::views::split(work_mode_str, ",")){
+            if(std::string_view(m) == "train_codec"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_TRAIN_CODEC);
+            else if(std::string_view(m) == "train_starters"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_TRAIN_STARTERS);
+            else if(std::string_view(m) == "encode_base"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ENCODE_BASE);
+            else if(std::string_view(m) == "build_graph"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_BUILD_GRAPH);
+            else if(std::string_view(m) == "assign_starters"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ASSIGN_STARTERS);
+            else if(std::string_view(m) == "create_disc_layout"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_CREATE_DISC_LAYOUT);
+            else
+                throw std::runtime_error("Unknown work mode: " + std::string(m.data()));
+        }
 
     }
     catch (const std::exception &ex)

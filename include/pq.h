@@ -90,5 +90,6 @@ template <typename T>
 void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq_pivots_path,
                              const std::string &pq_compressed_vectors_path, const diskann::Metric compareMetric,
                              const uint64_t num_pq_chunks, const bool use_opq,
-                             const std::string &codebook_prefix = "", bool skip_encoding=false);
+                             const std::string &codebook_prefix = "",
+                             DiskannBuildWorkMode work_mode = DiskannBuildWorkMode::WM_TRAIN_CODEC);
 } // namespace diskann

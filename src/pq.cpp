@@ -1092,11 +1092,11 @@ template <typename T>
 void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq_pivots_path,
                              const std::string &pq_compressed_vectors_path, diskann::Metric compareMetric,
                              const size_t num_pq_chunks, const bool use_opq,
-                             const std::string &codebook_prefix, bool skip_encoding)
+                             const std::string &codebook_prefix, DiskannBuildWorkMode work_mode)
 {
     size_t train_size, train_dim;
     float *train_data;
-    if (!file_exists(pq_pivots_path))
+    if (work_mode & WM_TRAIN_CODEC and  !file_exists(pq_pivots_path))
     {
         // instantiates train_data with random sample updates train_size
         gen_random_slice<T>(data_file.path, data_file.p_val(), train_data, train_size, train_dim);
@@ -1124,7 +1124,8 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
     {
         diskann::cout << "Skip Training with predefined pivots in: " << pq_pivots_path << std::endl;
     }
-    if (not skip_encoding) {
+
+    if (work_mode & DiskannBuildWorkMode::WM_ENCODE_BASE) {
         generate_pq_data_from_pivots<T>(data_file, NUM_PQ_CENTROIDS, (uint32_t)num_pq_chunks, pq_pivots_path,
                                         pq_compressed_vectors_path, use_opq);
     }
@@ -1168,19 +1169,19 @@ template DISKANN_DLLEXPORT void generate_quantized_data<int8_t>(const fbin_file_
                                                                 const std::string &pq_compressed_vectors_path,
                                                                 diskann::Metric compareMetric,
                                                                 const size_t num_pq_chunks, const bool use_opq,
-                                                                const std::string &codebook_prefix, bool skip_encoding);
+                                                                const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<uint8_t>(const fbin_file_t& data_file,
                                                                  const std::string &pq_pivots_path,
                                                                  const std::string &pq_compressed_vectors_path,
                                                                  diskann::Metric compareMetric,
                                                                  const size_t num_pq_chunks, const bool use_opq,
-                                                                 const std::string &codebook_prefix, bool skip_encoding);
+                                                                 const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<float>(const fbin_file_t& data_file,
                                                                const std::string &pq_pivots_path,
                                                                const std::string &pq_compressed_vectors_path,
                                                                diskann::Metric compareMetric,
                                                                const size_t num_pq_chunks, const bool use_opq,
-                                                               const std::string &codebook_prefix, bool skip_encoding);
+                                                               const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
 } // namespace diskann

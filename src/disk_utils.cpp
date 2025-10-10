@@ -869,7 +869,7 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
-                        const blocks_mapping_t& block_mapping, uint32_t starters_num)
+                        const blocks_mapping_t& block_mapping, const std::string& center_vecs_path)
 {
     uint32_t npts, ndims;
 
@@ -903,6 +903,11 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
+    size_t starter_centrs_num = 0, vec_dim;
+    if (file_exists(center_vecs_path))
+        get_bin_metadata(center_vecs_path, starter_centrs_num, vec_dim);
+
+
     // defaults::SECTOR_LEN buffer for each sector
     std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
     std::unique_ptr<char[]> multisector_buf = std::make_unique<char[]>(ROUND_UP(max_node_len, defaults::SECTOR_LEN));
@@ -923,7 +928,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back(nnodes_per_sector);
     output_file_meta.push_back(vamana_frozen_num);
     output_file_meta.push_back(vamana_frozen_loc);
-    output_file_meta.push_back(starters_num);
+    output_file_meta.push_back(starter_centrs_num);
     auto append_reorder_data=false;
     output_file_meta.push_back((uint64_t)append_reorder_data);
     output_file_meta.push_back(disk_index_file_size);
@@ -980,7 +985,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
-                        const std::string reorder_data_file, uint32_t starters_num)
+                        const std::string reorder_data_file, const std::string& center_vecs_path)
 {
     uint32_t npts, ndims;
 
@@ -1057,6 +1062,11 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
+    size_t starter_centrs_num = 0, vec_dim;
+    if (file_exists(center_vecs_path))
+        get_bin_metadata(center_vecs_path, starter_centrs_num, vec_dim);
+
+
     // defaults::SECTOR_LEN buffer for each sector
     std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
     std::unique_ptr<char[]> multisector_buf = std::make_unique<char[]>(ROUND_UP(max_node_len, defaults::SECTOR_LEN));
@@ -1086,7 +1096,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back(nnodes_per_sector);
     output_file_meta.push_back(vamana_frozen_num);
     output_file_meta.push_back(vamana_frozen_loc);
-    output_file_meta.push_back(starters_num);
+    output_file_meta.push_back(starter_centrs_num);
     output_file_meta.push_back((uint64_t)append_reorder_data);
     if (append_reorder_data)
     {
@@ -1314,7 +1324,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     std::string disk_index_path = index_prefix_path + "_disk.index";
     std::string medoids_path = disk_index_path + "_medoids.bin";
     std::string centroids_path = disk_index_path + "_centroids.bin";
-    std::string starters_path = disk_index_path + "_starters.bin";
+    std::string center_vecs_path = disk_index_path + "_starters.bin";
 
     std::string labels_to_medoids_path = disk_index_path + "_labels_to_medoids.txt";
     std::string mem_labels_file = mem_index_path + "_labels.txt";
@@ -1445,31 +1455,26 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
         diskann::cout << "Compressing " << data_file.dim << "-dimensional data into "
         << num_pq_chunks << " bytes per vector."<< std::endl;
         generate_quantized_data<T>(data_file, pq_pivots_path, pq_compressed_vectors_path, compareMetric,
-                                   num_pq_chunks, use_opq, codebook_prefix, extra_opts.skip_index_building);
+                                   num_pq_chunks, use_opq, codebook_prefix, extra_opts.work_mode);
 
 
     }else{
         diskann::cout << "Compressing " << data_file.dim << "-dimensional data data with faiss ("
         << extra_opts.faiss_index << ")"<< std::endl;
         faiss_generate_mcq_data<T>(extra_opts, data_file, pq_pivots_path, pq_compressed_vectors_path,
-                                   compareMetric, extra_opts.faiss_index, extra_opts.skip_index_building);
+                                   compareMetric, extra_opts.faiss_index, extra_opts.work_mode);
     }
 
 
 
     diskann::cout << timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
 
-    if(extra_opts.create_n_starters > 0){
+    if(extra_opts.work_mode & WM_TRAIN_STARTERS and extra_opts.create_n_starters > 0){
         if (not std::is_same<T, float>::value){
             throw diskann::ANNException("For now starters are only supported for floats.", -1);
         }
-        train_starters(data_file, starters_path, diskann::Metric::L2, extra_opts);
+        train_starters(data_file, center_vecs_path, diskann::Metric::L2, extra_opts);
         diskann::cout << timer.elapsed_seconds_for_step("train starters") << std::endl;
-    }
-
-    if (extra_opts.skip_index_building){
-        diskann::cout<<"Training done, skip actual index building!"<<std::endl;
-        return 0;
     }
 
 // Gopal. Splitting diskann_dll into separate DLLs for search and build.
@@ -1477,53 +1482,54 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
     MallocExtension::instance()->ReleaseFreeMemory();
 #endif
-    // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
-    timer.reset();
-    if (extra_opts.graph.empty() or extra_opts.graph == "vamana") {
-        //build couldn't work only with part of the base file.
-        //If we only need first N points from base, create temporary file, which contains those N points,
-        //otherwise use the original file.
-
-        auto temp_path = index_prefix_path + "_temp_base.fbin";
-        auto temp_data_file = maybe_create_temp_compact_file(data_file, temp_path);
-        diskann::cout << timer.elapsed_seconds_for_step("Creating temp base file") << std::endl;
+    if(extra_opts.work_mode & WM_BUILD_GRAPH){
+        // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
         timer.reset();
+        if (extra_opts.graph.empty() or extra_opts.graph == "vamana") {
+            //build couldn't work only with part of the base file.
+            //If we only need first N points from base, create temporary file, which contains those N points,
+            //otherwise use the original file.
 
-        double sampling_rate = 1'000'000 / data_file.num_points;
+            auto temp_path = index_prefix_path + "_temp_base.fbin";
+            auto temp_data_file = maybe_create_temp_compact_file(data_file, temp_path);
+            diskann::cout << timer.elapsed_seconds_for_step("Creating temp base file") << std::endl;
+            timer.reset();
+
+            double sampling_rate = 1'000'000 / data_file.num_points;
 
 
-        diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
-                                                      temp_data_file.path.c_str(), diskann::Metric::L2, L, R, sampling_rate,
-                                                      indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
-                                                      build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
-                                                      labels_to_medoids_path, universal_label, Lf);
-    }else{
-        IndexWriteParameters params = diskann::IndexWriteParametersBuilder(L, R)
+            diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
+                                                          temp_data_file.path.c_str(), diskann::Metric::L2, L, R, sampling_rate,
+                                                          indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
+                                                          build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
+                                                          labels_to_medoids_path, universal_label, Lf);
+        }else{
+            IndexWriteParameters params = diskann::IndexWriteParametersBuilder(L, R)
                                                   .with_saturate_graph(!extra_opts.graph_vamana_unsaturate)
                                                   .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
                                                   .with_alpha(extra_opts.graph_vamana_alpha)
                                                   .with_num_threads(num_threads)
                                                   .build();
 
-        dispatch_index_building(extra_opts, data_file,
-                                diskann::Metric::L2,
-                                params, mem_index_path);
+            dispatch_index_building(extra_opts, data_file,
+                                    diskann::Metric::L2,
+                                    params, mem_index_path);
+        }
+        diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
     }
 
-    diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
-    timer.reset();
-    //handle starters
-    uint32_t starters_num = 0;
-    if(extra_opts.create_n_starters > 0 or file_exists(starters_path)){
+
+    if(extra_opts.work_mode & WM_ASSIGN_STARTERS and (extra_opts.create_n_starters > 0 or file_exists(center_vecs_path))){
+        timer.reset();
         if (not std::is_same<T, float>::value){
             throw diskann::ANNException("For now starters are only supported for floats.", -1);
         }
 
-        starters_num = assign_starters(data_file,
-                                       mem_index_path,
-                                       starters_path,
-                                       R,
-                                       extra_opts);
+        assign_starters(data_file,
+                        mem_index_path,
+                        center_vecs_path,
+                        R,
+                        extra_opts);
         diskann::cout << timer.elapsed_seconds_for_step("assign starters") << std::endl;
     }
 
@@ -1531,31 +1537,33 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
 
 
-    if (!use_disk_pq)
-    {
-        if (extra_opts.block_assigning_algo != "none"){
-            blocks_mapping_t blocks_mapping = assign_points_to_blocks(data_file, starters_path,
-                                                                      mem_index_path,
-                                                                      diskann::Metric::L2,
-                                                                      calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
-            diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
+    if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
+        if (!use_disk_pq)
+        {
+            if (extra_opts.block_assigning_algo != "none"){
+                blocks_mapping_t blocks_mapping = assign_points_to_blocks(data_file, center_vecs_path,
+                                                                          mem_index_path,
+                                                                          diskann::Metric::L2,
+                                                                          calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
+                diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
 
-            diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping, starters_num);
-        }else{
-            diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "", starters_num);
+                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping, center_vecs_path);
+            }else{
+                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "", center_vecs_path);
+            }
         }
-    }
-    else
-    {
-
-        fbin_file_t compressed_data_file{disk_pq_compressed_vectors_path};
-        if (!reorder_data)
-            diskann::create_disk_layout<uint8_t>(compressed_data_file, mem_index_path, disk_index_path);
         else
-            diskann::create_disk_layout<uint8_t>(compressed_data_file, mem_index_path, disk_index_path,
-                                                 data_file_to_use.c_str());
+        {
+
+            fbin_file_t compressed_data_file{disk_pq_compressed_vectors_path};
+            if (!reorder_data)
+                diskann::create_disk_layout<uint8_t>(compressed_data_file, mem_index_path, disk_index_path);
+            else
+                diskann::create_disk_layout<uint8_t>(compressed_data_file, mem_index_path, disk_index_path,
+                                                     data_file_to_use.c_str());
+        }
+        diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
     }
-    diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
 
     if (extra_opts.generate_sample_from_base) {
         double ten_percent_points = std::ceil(data_file.num_points * 0.1);
@@ -1581,11 +1589,14 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     }
     if (created_temp_file_for_processed_data)
         std::remove(prepped_base.c_str());
-    std::remove(mem_index_path.c_str());
+
     std::remove((mem_index_path + ".data").c_str());
     std::remove((mem_index_path + ".tags").c_str());
-    if (use_disk_pq)
-        std::remove(disk_pq_compressed_vectors_path.c_str());
+    if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
+        std::remove(mem_index_path.c_str());
+        if (use_disk_pq)
+            std::remove(disk_pq_compressed_vectors_path.c_str());
+    }
 
     auto e = std::chrono::high_resolution_clock::now();
     std::chrono::duration<double> diff = e - s;
@@ -1598,20 +1609,20 @@ template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const fbin_file_t& da
                                                            const std::string mem_index_file,
                                                            const std::string output_file,
                                                            const std::string reorder_data_file,
-                                                           uint32_t starters_num);
+                                                           const std::string& center_vecs_path);
 template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const fbin_file_t& data_file,
                                                             const std::string mem_index_file,
                                                             const std::string output_file,
                                                             const std::string reorder_data_file,
-                                                           uint32_t starters_num);
+                                                            const std::string& center_vecs_path);
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
                                                           const std::string reorder_data_file,
-                                                          uint32_t starters_num);
+                                                          const std::string& center_vecs_path);
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
                                                           const blocks_mapping_t& block_mapping,
-                                                          uint32_t starters_num);
+                                                          const std::string& center_vecs_path);
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,
                                                        uint64_t warmup_dim, uint64_t warmup_aligned_dim);

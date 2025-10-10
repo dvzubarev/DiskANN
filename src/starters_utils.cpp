@@ -1292,11 +1292,11 @@ void train_starters(const fbin_file_t& data_file,
 
 }
 
-uint32_t assign_starters (const fbin_file_t& data_file,
-                          const std::string& mem_index_file,
-                          const std::string &center_vecs_path,
-                          size_t R,
-                          const disk_builder_extra_opts_t& opts)
+void assign_starters (const fbin_file_t& data_file,
+                      const std::string& mem_index_file,
+                      const std::string &center_vecs_path,
+                      size_t R,
+                      const disk_builder_extra_opts_t& opts)
 {
 
     //Assign to every centroid up to R points from data_file and save result to the out_file.
@@ -1312,9 +1312,7 @@ uint32_t assign_starters (const fbin_file_t& data_file,
         assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;
-        return vec_num;
     }
-    return 0;
 
 
 

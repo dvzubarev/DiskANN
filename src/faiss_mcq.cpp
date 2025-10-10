@@ -196,13 +196,13 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
                              const std::string &mcq_compressed_vectors_path,
                              const diskann::Metric compareMetric,
                              const std::string& faiss_factory_str,
-                             bool skip_encoding)
+                             DiskannBuildWorkMode work_mode)
 {
 
     size_t train_size, train_dim;
     float *train_data;
 
-    if (!file_exists(mcq_path)) {
+    if (work_mode & WM_TRAIN_CODEC and !file_exists(mcq_path)) {
         const fbin_file_t* pd(&data_file);
 
         std::unique_ptr<fbin_file_t> data_file_guard;
@@ -241,7 +241,7 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
     {
         diskann::cout << "Skip Training with predefined pivots in: " << mcq_path << std::endl;
     }
-    if (!skip_encoding) {
+    if (work_mode & WM_ENCODE_BASE) {
         encode_vecs_with_mcq(data_file, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
     }
 
@@ -256,7 +256,7 @@ template void faiss_generate_mcq_data<float>(const disk_builder_extra_opts_t& op
                                              const std::string &mcq_compressed_vectors_path,
                                              const diskann::Metric compareMetric,
                                              const std::string& faiss_factory_str,
-                                             bool skip_encoding);
+                                             DiskannBuildWorkMode work_mode);
 
 template void faiss_generate_mcq_data<uint8_t>(const disk_builder_extra_opts_t& opts,
                                                const fbin_file_t& data_file,
@@ -264,13 +264,13 @@ template void faiss_generate_mcq_data<uint8_t>(const disk_builder_extra_opts_t& 
                                                const std::string &mcq_compressed_vectors_path,
                                                const diskann::Metric compareMetric,
                                                const std::string& faiss_factory_str,
-                                               bool skip_encoding);
+                                               DiskannBuildWorkMode work_mode);
 template void faiss_generate_mcq_data<int8_t>(const disk_builder_extra_opts_t& opts,
                                               const fbin_file_t& data_file,
                                               const std::string &mcq_pivots_path,
                                               const std::string &mcq_compressed_vectors_path,
                                               const diskann::Metric compareMetric,
                                               const std::string& faiss_factory_str,
-                                              bool skip_encoding);
+                                              DiskannBuildWorkMode work_mode);
 
 }

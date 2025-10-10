@@ -110,11 +110,11 @@ template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,
                                           const std::string output_file,
                                           const std::string reorder_data_file = std::string(""),
-                                          uint32_t starters_num=0);
+                                          const std::string& center_vecs_path = std::string(""));
 template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,
                                           const std::string output_file,
                                           const blocks_mapping_t& block_mapping,
-                                          uint32_t starters_num);
+                                          const std::string& center_vecs_path = std::string(""));
 
 } // namespace diskann

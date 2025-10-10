@@ -7,6 +7,20 @@
 
 namespace diskann {
 
+enum DiskannBuildWorkMode : uint32_t
+{
+    WM_NONE = 0,
+    WM_TRAIN_CODEC = 1, //train codec
+    WM_TRAIN_STARTERS = 2, //train starter centroids
+    WM_ENCODE_BASE = 4, //Encode base vectors with trained codec
+    WM_BUILD_GRAPH = 8,
+    WM_ASSIGN_STARTERS = 16,
+    WM_CREATE_DISC_LAYOUT = 32,
+};
+inline bool work_mode_contain_training(DiskannBuildWorkMode wm){
+    return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS;
+}
+
 struct disk_builder_extra_opts_t{
 
     std::string faiss_index;
@@ -19,7 +33,7 @@ struct disk_builder_extra_opts_t{
     std::string starters_clusterize_algo = "kmeans";
     bool starters_clust_spherical = false;
 
-    std::string starters_assign_algo = "nns-batched"; //nns,batched
+    std::string starters_assign_algo = "nns-batched"; //nns,nns-batched
     //nns algo parameters
     float starters_nns_prune_alpha = 0.0;
     uint32_t starters_nns_max_cands = 512;
@@ -44,8 +58,8 @@ struct disk_builder_extra_opts_t{
     uint32_t block_assigning_clust_topk = 1;
     uint32_t block_size = 4096;
 
-    //When true only train index/encoders on provided data.
-    bool skip_index_building = false;
+    DiskannBuildWorkMode work_mode = DiskannBuildWorkMode::WM_NONE;
+
     bool generate_sample_from_base = false;
 
     size_t train_points_limit = 1'000'000;
@@ -81,7 +95,7 @@ struct disk_builder_extra_opts_t{
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){
     //If skip_index_building is true, it is a train phase
-    return opts.skip_index_building ? opts.train_points_limit : opts.base_points_limit;
+    return work_mode_contain_training(opts.work_mode) ? opts.train_points_limit : opts.base_points_limit;
 }
 
 } // namespace diskann

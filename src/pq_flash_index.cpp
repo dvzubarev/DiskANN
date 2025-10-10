@@ -810,6 +810,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     std::string pq_compressed_vectors = compressed_filepath;
     std::string _disk_index_file = index_filepath;
     this->_disk_index_file = index_filepath;
+    std::string ext_compressed_meta = std::string(ext_compressed_filepath) + ".meta";
     std::string medoids_file = std::string(_disk_index_file) + "_medoids.bin";
     std::string centroids_file = std::string(_disk_index_file) + "_centroids.bin";
 
@@ -842,7 +843,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
             << ", file_cols = " << temp << " but expecting " << original_vecs_dim << " entries in 1 dimension.";
             throw diskann::ANNException("Error reading mcq meta file.", -1, __FUNCSIG__, __FILE__, __LINE__);
         }
-    } else{
+    } else if(file_exists(pq_table_bin)){
         size_t pq_file_num_centroids;
         get_bin_metadata(pq_table_bin, pq_file_num_centroids, original_vecs_dim, METADATA_SIZE);
         if (pq_file_num_centroids != 256)
@@ -850,6 +851,11 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
             diskann::cout << "Error. Number of PQ centroids is not 256. Exiting." << std::endl;
             return -1;
         }
+    }else if(file_exists(ext_compressed_meta)){
+        size_t temp;
+        get_bin_metadata(ext_compressed_meta, temp, original_vecs_dim);
+    }else {
+        throw diskann::ANNException("Meta file is not found!", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 #endif
 
@@ -1492,7 +1498,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const uint
 //overload for searching on externally compressed vectors
 template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *compressed_query1, const uint64_t k_search, const uint64_t l_search,
-                                                 uint64_t *indices, float *distances, const uint64_t beam_width, QueryStats *stats)
+                                                     uint64_t *indices, float *distances, const uint64_t beam_width, QueryStats *stats)
 {
 
     Timer query_timer;
