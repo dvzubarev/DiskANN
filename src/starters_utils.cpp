@@ -964,9 +964,11 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
                  std::min(batches_num, opts.starters_max_assigned_batches)<<
                  ", per_batch="<<per_batch_num<<" SR="<<hb.starters_graph_degree_<<std::endl;
 
-    for (uint32_t offs = 0; offs < data_file.num_points || hb.cur_batch_ >= opts.starters_max_assigned_batches; offs+= per_batch_num) {
+    for (uint32_t offs = 0; offs < data_file.num_points && hb.cur_batch_ < opts.starters_max_assigned_batches; offs+= per_batch_num) {
         uint32_t vecs_cnt = std::min(data_file.num_points - offs, (size_t)per_batch_num);
         const float* batch_vecs = base_vecs + offs * dim;
+
+        diskann::cout<<"AsignStarters(Batched algo): #"<<hb.cur_batch_<<", batch offs="<<offs<<", cnt="<<vecs_cnt<<std::endl;
         hb.assign_batch(batch_vecs, vecs_cnt, center_vecs, use_gpu, offs);
     }
 
