@@ -139,7 +139,9 @@ template <typename T> void SSDQueryScratch<T>::reset()
     sector_idx = 0;
     visited.clear();
     retset.clear();
+    full_starters_queue.clear();
     full_retset.clear();
+
 }
 
 template <typename T> SSDQueryScratch<T>::SSDQueryScratch(size_t aligned_dim, size_t visited_reserve)

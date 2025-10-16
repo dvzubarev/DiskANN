@@ -76,6 +76,23 @@ mmaped_fbin_file_t::mmaped_fbin_file_t(const fbin_file_t& f):fbin_file_t(f){
         init_buf();
 }
 
+mmaped_fbin_file_t::~mmaped_fbin_file_t(){
+    if (buf_) {
+        munmap(buf_, fileSize_);
+    }
+}
+
+mmaped_fbin_file_t::mmaped_fbin_file_t(mmaped_fbin_file_t&& f):fbin_file_t(std::move(f)){
+    this->operator=(std::move(f));
+}
+
+mmaped_fbin_file_t& mmaped_fbin_file_t::operator=(mmaped_fbin_file_t&& f){
+    std::swap(this->buf_, f.buf_);
+    std::swap(this->fileSize_, f.fileSize_);
+    return *this;
+}
+
+
 void mmaped_fbin_file_t::init_buf(){
     int fd = open(path.c_str(), O_RDONLY);
     if (fd <= 0)
@@ -97,11 +114,7 @@ void mmaped_fbin_file_t::init_buf(){
 
 
 }
-mmaped_fbin_file_t::~mmaped_fbin_file_t(){
-    if (buf_) {
-        munmap(buf_, fileSize_);
-    }
-}
+
 
 
 std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file, size_t read_blk_size)

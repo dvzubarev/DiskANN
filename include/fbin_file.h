@@ -43,6 +43,12 @@ struct mmaped_fbin_file_t: fbin_file_t{
     mmaped_fbin_file_t(fbin_file_t&& f);
     ~mmaped_fbin_file_t();
 
+    mmaped_fbin_file_t(const mmaped_fbin_file_t& f)=delete;
+    mmaped_fbin_file_t(mmaped_fbin_file_t&& f);
+    mmaped_fbin_file_t& operator=(const mmaped_fbin_file_t& f)=delete;
+    mmaped_fbin_file_t& operator=(mmaped_fbin_file_t&& f);
+
+
     float* buf()const{
         //skip header
         return (float*)buf_ + 2;

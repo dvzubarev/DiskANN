@@ -31,14 +31,18 @@ struct search_extra_args{
 
     std::span<float> LUT;
 
-    std::span<int64_t> starter_idxs;
-    std::span<float> starter_dists;
+    std::span<int64_t> centr_idxs;
+    std::span<float> centr_dists;
 
     size_t starters_max_degree;
 
     uint32_t local_cache_max_size;
     bool calc_dist_from_block_points;
     bool use_all_cached_orig_vecs=false;
+
+    uint32_t SL;
+
+
 };
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex
@@ -52,7 +56,7 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     DISKANN_DLLEXPORT int load(diskann::MemoryMappedFiles &files, uint32_t num_threads, const char *index_prefix);
 #else
     // load compressed data, and obtains the handle to the disk-resident index
-    DISKANN_DLLEXPORT int load(uint32_t num_threads, const char *index_prefix);
+    DISKANN_DLLEXPORT int load(uint32_t num_threads, const char *index_prefix, const std::string& base_path = "");
 #endif
 
 #ifdef EXEC_ENV_OLS
@@ -128,13 +132,10 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                    const bool use_reorder_data,
                                                    QueryStats *stats,
                                                    const search_extra_args& extra_args);
-    DISKANN_DLLEXPORT void init_search_starters(const float* query_float,
+    DISKANN_DLLEXPORT void init_search_starters(SSDQueryScratch<T>* query_scratch,
                                                 const std::function<void(const uint32_t*,
                                                                          const uint64_t,
                                                                          float *)>& compute_dists,
-                                                NeighborPriorityQueue &retset,
-                                                tsl::robin_set<uint64_t> &visited,
-                                                float *dist_scratch,
                                                 QueryStats *stats,
                                                 const bool use_filter, const LabelT &filter_label,
                                                 const search_extra_args& extra_args);
@@ -321,6 +322,8 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     tsl::robin_map<uint32_t, uint32_t> _dummy_to_real_map;
     tsl::robin_map<uint32_t, std::vector<uint32_t>> _real_to_dummy_map;
     std::unordered_map<std::string, LabelT> _label_map;
+
+    std::optional<mmaped_fbin_file_t> _base_file;
 
 #ifdef EXEC_ENV_OLS
     // Set to a larger value than the actual header to accommodate

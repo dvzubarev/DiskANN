@@ -776,13 +776,20 @@ template <typename T, typename CT, typename LabelT>
 int PQFlashIndex<T, CT, LabelT>::load(MemoryMappedFiles &files, uint32_t num_threads, const char *index_prefix)
 {
 #else
-template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, LabelT>::load(uint32_t num_threads, const char *index_prefix)
+template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, LabelT>::load(uint32_t num_threads,
+                                                                                          const char *index_prefix,
+                                                                                          const std::string& base_path)
 {
 #endif
     std::string pq_table_bin = std::string(index_prefix) + "_pq_pivots.bin";
     std::string pq_compressed_vectors = std::string(index_prefix) + "_pq_compressed.bin";
     std::string _disk_index_file = std::string(index_prefix) + "_disk.index";
     std::string ext_compressed_data = std::string(index_prefix) + "_ext_compressed.bin";
+
+    if(not base_path.empty()){
+        diskann::cout<<"Loading base vecs from "<<base_path<<std::endl;
+        _base_file = mmaped_fbin_file_t ( base_path );
+    }
 #ifdef EXEC_ENV_OLS
     return load_from_separate_paths(files, num_threads, _disk_index_file.c_str(), pq_table_bin.c_str(),
                                     pq_compressed_vectors.c_str());
@@ -1797,39 +1804,64 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
 
 
 template <typename T, typename CT, typename LabelT>
-void PQFlashIndex<T, CT, LabelT>::init_search_starters(const float* query_float,
+void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query_scratch,
                                                        const std::function<void(const uint32_t*,
                                                                                 const uint64_t,
                                                                                 float *)>& compute_dists,
-                                                       NeighborPriorityQueue &retset,
-                                                       tsl::robin_set<uint64_t> &visited,
-                                                       float *dist_scratch,
                                                        QueryStats *stats,
                                                        const bool use_filter,
                                                        const LabelT &filter_label,
                                                        const search_extra_args& extra_args)
 {
-    if (!extra_args.starter_idxs.empty()){
+    auto pq_query_scratch = query_scratch->pq_scratch();
+    const float *query_float = pq_query_scratch->aligned_query_float;
+    const T *aligned_query = query_scratch->aligned_query_T();
+    float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
+    NeighborPriorityQueue &retset = query_scratch->retset;
+    tsl::robin_set<uint64_t> &visited = query_scratch->visited;
+
+
+
+
+    if (!extra_args.centr_idxs.empty()){
         auto max_sz = _pstarters_graph->get_max_range_of_graph();
         if (extra_args.starters_max_degree) {
             max_sz = std::min(max_sz, extra_args.starters_max_degree);
         }
-        std::unordered_set<location_t> unique_starters(max_sz * extra_args.starter_idxs.size());
+        std::unordered_set<location_t> unique_starters(max_sz * extra_args.centr_idxs.size());
 
         std::vector <float> starters_dist_scratch(max_sz);
-        for (auto starter_id : extra_args.starter_idxs){
-            auto nnbs = _pstarters_graph->get_neighbours(starter_id);
+        for (auto centr_id : extra_args.centr_idxs){
+            auto nnbs = _pstarters_graph->get_neighbours(centr_id);
 
             auto sz = std::min(max_sz, nnbs.size());
             if (stats) {
                 stats->n_total_starters += sz;
             }
-            compute_dists(nnbs.data(), sz, starters_dist_scratch.data());
-            for (auto [idx, dist] : std::views::zip(nnbs, std::span(starters_dist_scratch.data(), sz))){
-                retset.insert(Neighbor(idx, dist));
-                unique_starters.insert(idx);
+            if(extra_args.SL){
+                assert(_base_file);
+                //TODO buf is not aligned
+                for (auto starter_id : nnbs ){
+                    const float* buf = _base_file->buf();
+                    const float* full_vec = buf + starter_id * _data_dim;
+                    memcpy(query_scratch->coord_scratch, full_vec, sizeof(T) * _data_dim);
+
+                    float dist = _dist_cmp->compare(aligned_query, query_scratch->coord_scratch, (uint32_t)_aligned_dim);
+                    query_scratch->full_starters_queue.insert(Neighbor(starter_id, dist));
+                    visited.insert(starter_id);
+                    unique_starters.insert(starter_id);
+                }
+
+            }else{
+                compute_dists(nnbs.data(), sz, starters_dist_scratch.data());
+                for (auto [idx, dist] : std::views::zip(nnbs, std::span(starters_dist_scratch.data(), sz))){
+                    retset.insert(Neighbor(idx, dist));
+                    visited.insert(idx);
+                    unique_starters.insert(idx);
+                }
             }
         }
+
         if (stats){
             stats->n_unique_starters += unique_starters.size();
         }
@@ -1905,7 +1937,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     Timer io_timer, cpu_timer;
 
-    auto query_scratch = &(req_data->scratch);
+    SSDQueryScratch<T>* query_scratch = &(req_data->scratch);
     cache_t<T>& cache = req_data->cache;
     cache.max_sz_ = extra_args.local_cache_max_size;
     assert (cache.cached_ == 0);
@@ -1920,13 +1952,17 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     tsl::robin_set<uint64_t> &visited = query_scratch->visited;
     NeighborPriorityQueue &retset = query_scratch->retset;
     retset.reserve(l_search);
+    NeighborPriorityQueue& full_starters_queue = query_scratch->full_starters_queue;
+    if(extra_args.SL)
+        full_starters_queue.reserve(extra_args.SL);
+
     std::vector<Neighbor> &full_retset = query_scratch->full_retset;
 
     auto pq_query_scratch = query_scratch->pq_scratch();
     float *query_float = pq_query_scratch->aligned_query_float;
     float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
 
-    init_search_starters(query_float, compute_dists, retset, visited, dist_scratch, stats,
+    init_search_starters(query_scratch, compute_dists, stats,
                          use_filter, filter_label, extra_args);
 
 
@@ -1952,7 +1988,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
     cached_nhoods.reserve(2 * beam_width);
 
-    while (retset.has_unexpanded_node() && num_ios < io_limit)
+    while ((full_starters_queue.has_unexpanded_node() or retset.has_unexpanded_node()) && num_ios < io_limit)
     {
         // clear iteration state
         frontier.clear();
@@ -1962,9 +1998,15 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         sector_scratch_idx = 0;
         // find new beam
         uint32_t num_seen = 0;
-        while (retset.has_unexpanded_node() && frontier.size() < beam_width && num_seen < beam_width)
+        while ((full_starters_queue.has_unexpanded_node() or retset.has_unexpanded_node()) &&
+               frontier.size() < beam_width && num_seen < beam_width)
         {
-            auto nbr = retset.closest_unexpanded();
+
+            Neighbor nbr;
+            if(full_starters_queue.has_unexpanded_node())
+                nbr = full_starters_queue.closest_unexpanded();
+            else
+                nbr = retset.closest_unexpanded();
             num_seen++;
 
             auto iter = cache.nhood_cache_.find(nbr.id);

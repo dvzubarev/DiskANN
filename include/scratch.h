@@ -174,6 +174,7 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
 
     tsl::robin_set<size_t> visited;
     NeighborPriorityQueue retset;
+    NeighborPriorityQueue full_starters_queue;
     std::vector<Neighbor> full_retset;
 
     SSDQueryScratch(size_t aligned_dim, size_t visited_reserve);

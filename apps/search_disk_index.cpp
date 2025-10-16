@@ -68,6 +68,8 @@ struct search_disk_extra_opts{
     uint32_t faiss_gpu_temp_mem_gb = 0;
 
 
+    std::vector<uint32_t> SLvec;
+    std::string base_path;
 };
 
 
@@ -348,7 +350,7 @@ public:
 
 
     void search(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
-                uint32_t L,
+                uint32_t L, uint32_t SL,
                 const uint32_t recall_at,
                 uint32_t optimized_beamwidth,
                 std::vector<float>& query_result_dists,
@@ -386,13 +388,14 @@ public:
                 if(precompute_lut_)
                     args.LUT = std::span(lut_slots_[precomp_slot].data() + (i-i0) * NCb_, NCb_);
                 if(compute_starters_){
-                    args.starter_idxs = std::span(starter_idxs_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
-                    args.starter_dists = std::span(starter_dists_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
+                    args.centr_idxs = std::span(starter_idxs_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
+                    args.centr_dists = std::span(starter_dists_slots_[precomp_slot].data() + (i-i0) * starters_topk_, starters_topk_);
                     args.starters_max_degree = opts_.starters_degree;
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+                args.SL = SL;
 
 
                 flash_index->faiss_cached_beam_search(query_ + (i * query_dim_),
@@ -616,7 +619,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>> _pFlashIndex(
        new diskann::PQFlashIndex<T, CT, LabelT>(reader, metric));
 
-    int res = _pFlashIndex->load(num_threads, index_path_prefix.c_str());
+    int res = _pFlashIndex->load(num_threads, index_path_prefix.c_str(), extra_opts.base_path);
 
     if (res != 0)
     {
@@ -721,10 +724,13 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
             prepare_index_page_cache(index_path_prefix, extra_opts);
 
             uint32_t L = Lvec[test_id];
+            uint32_t SL = 0;
+            if(not extra_opts.SLvec.empty())
+                SL = extra_opts.SLvec[test_id];
 
-            if (L < recall_at)
+            if (L + SL < recall_at)
             {
-                diskann::cout << "Ignoring search with L:" << L << " since it's smaller than K:" << recall_at << std::endl;
+                diskann::cout << "Ignoring search with L:" << L + SL << " since it's smaller than K:" << recall_at << std::endl;
                 continue;
             }
 
@@ -760,7 +766,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
                 //Do not add preparation time to the total time
                 s = std::chrono::high_resolution_clock::now();
 
-                bs.search(_pFlashIndex.get(), L, recall_at, optimized_beamwidth, query_result_dists[test_id], query_result_ids_64, use_reorder_data);
+                bs.search(_pFlashIndex.get(), L, SL, recall_at, optimized_beamwidth, query_result_dists[test_id], query_result_ids_64, use_reorder_data);
             }else{
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -911,10 +917,11 @@ int main(int argc, char **argv)
     std::string data_type, comp_data_type, dist_fn, index_path_prefix, result_path_prefix, query_file, gt_file, filter_label,
         label_type, query_filters_file;
     uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit;
-    std::vector<uint32_t> Lvec;
+    std::vector<uint32_t> Lvec, SLvec;
     bool use_reorder_data = false, print_io_time = false;
     float fail_if_recall_below = 0.0f;
     search_disk_extra_opts extra_opts;
+    std::string base_path;
 
     po::options_description desc{
         program_options_utils::make_program_description("search_disk_index", "Searches on-disk DiskANN indexes")};
@@ -942,8 +949,15 @@ int main(int argc, char **argv)
                                        po::value<std::vector<uint32_t>>(&Lvec)->multitoken()->required(),
                                        program_options_utils::SEARCH_LIST_DESCRIPTION);
 
+
         // Optional parameters
         po::options_description optional_configs("Optional");
+
+        optional_configs.add_options()("full_starters_list",
+                                       po::value<std::vector<uint32_t>>(&extra_opts.SLvec)->multitoken(),
+                                       "Size of starters queue to use.");
+        optional_configs.add_options()("base_path", po::value<std::string>(&extra_opts.base_path)->default_value(std::string()),
+                                       "temp");
         optional_configs.add_options()("gt_file", po::value<std::string>(&gt_file)->default_value(std::string("null")),
                                        program_options_utils::GROUND_TRUTH_FILE_DESCRIPTION);
         optional_configs.add_options()("beamwidth,W", po::value<uint32_t>(&W)->default_value(2),
@@ -1090,6 +1104,11 @@ int main(int argc, char **argv)
     if (filter_label != "" && query_filters_file != "")
     {
         std::cerr << "Only one of filter_label and query_filters_file should be provided" << std::endl;
+        return -1;
+    }
+
+    if(not extra_opts.SLvec.empty() and extra_opts.SLvec.size() != Lvec.size()){
+        std::cerr << "SLvec should have the same number of values as Lvec" << std::endl;
         return -1;
     }
 
