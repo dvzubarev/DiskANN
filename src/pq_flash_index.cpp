@@ -1822,6 +1822,7 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
 
 
 
+    Timer cpu_timer;
 
     if (!extra_args.centr_idxs.empty()){
         auto max_sz = _pstarters_graph->get_max_range_of_graph();
@@ -1838,6 +1839,7 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
             if (stats) {
                 stats->n_total_starters += sz;
             }
+            cpu_timer.reset();
             if(extra_args.SL){
                 assert(_base_file);
                 //TODO buf is not aligned
@@ -1859,6 +1861,11 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
                     visited.insert(idx);
                     unique_starters.insert(idx);
                 }
+            }
+            if (stats != nullptr)
+            {
+                stats->n_cmps += (uint32_t)nnbs.size();
+                stats->cpu_us += (float)cpu_timer.elapsed();
             }
         }
 
