@@ -1842,24 +1842,26 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
             cpu_timer.reset();
             if(extra_args.SL){
                 assert(_base_file);
-                //TODO buf is not aligned
                 for (auto starter_id : nnbs ){
-                    const float* buf = _base_file->buf();
-                    const float* full_vec = buf + starter_id * _data_dim;
-                    memcpy(query_scratch->coord_scratch, full_vec, sizeof(T) * _data_dim);
+                    if (unique_starters.insert(starter_id).second) {
+                        const float* buf = _base_file->buf();
+                        const float* full_vec = buf + starter_id * _data_dim;
+                        memcpy(query_scratch->coord_scratch, full_vec, sizeof(T) * _data_dim);
 
-                    float dist = _dist_cmp->compare(aligned_query, query_scratch->coord_scratch, (uint32_t)_aligned_dim);
-                    query_scratch->full_starters_queue.insert(Neighbor(starter_id, dist));
-                    visited.insert(starter_id);
-                    unique_starters.insert(starter_id);
+                        float dist = _dist_cmp->compare(aligned_query, query_scratch->coord_scratch, (uint32_t)_aligned_dim);
+                        query_scratch->full_starters_queue.insert(Neighbor(starter_id, dist));
+                    }
+
                 }
 
             }else{
                 compute_dists(nnbs.data(), sz, starters_dist_scratch.data());
                 for (auto [idx, dist] : std::views::zip(nnbs, std::span(starters_dist_scratch.data(), sz))){
-                    retset.insert(Neighbor(idx, dist));
-                    visited.insert(idx);
-                    unique_starters.insert(idx);
+                    if (visited.insert(idx).second) {
+                        retset.insert(Neighbor(idx, dist));
+                        unique_starters.insert(idx);
+                    }
+
                 }
             }
             if (stats != nullptr)
@@ -1871,6 +1873,10 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
 
         if (stats){
             stats->n_unique_starters += unique_starters.size();
+        }
+        if(extra_args.SL){
+            for (size_t ni = 0; ni < query_scratch->full_starters_queue.size(); ++ni)
+                visited.insert(query_scratch->full_starters_queue[ni].id);
         }
 
     } else{
