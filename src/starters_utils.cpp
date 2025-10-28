@@ -733,7 +733,7 @@ struct batched_assign_helper_t{
     {
         uint32_t discarded = 0;
         std::uniform_real_distribution<> uniform(0, 1);
-        constexpr float t = 1e-4;
+        constexpr float t = 1e-3;
         for (int64_t* cands_i = cands; cands_i != cands + ncands; ++cands_i){
             auto fit = occ_index.find(*cands_i);
             if(fit != occ_index.end() and fit->second > opts_.starters_occ_limit){
@@ -801,14 +801,11 @@ struct batched_assign_helper_t{
 
         }
         if(opts_.starters_diversify){
-            size_t total = 0;
-            for(auto p : occ_index)
-                total += p.second;
             uint32_t discarded = 0;
             for(uint32_t c = 0; c < centrs_cnt_; ++c){
                 int64_t* assign_table_c = interim_assign_table_.data() + c * total_per_centr;
                 int64_t* assign_table_cb = assign_table_c + cur_batch_ * interim_starters_per_centr;
-                discarded += diversify_cands(assign_table_cb, interim_starters_per_centr, occ_index, total);
+                discarded += diversify_cands(assign_table_cb, interim_starters_per_centr, occ_index, centrs_cnt_);
             }
             std::cout<<"AsignStarters(Batched algo) diversify stat: discarded="<<discarded<<std::endl;
         }
