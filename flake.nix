@@ -2,8 +2,8 @@
   description = "DiskAnn";
 
   inputs = {
-    nixpkgs.url = "nixpkgs/99eada0c920f5639d6b64d40592ff28cadcf381a";
     faiss.url = "github:dvzubarev/faiss";
+    nixpkgs.url = "nixpkgs/78a847885e0163e17b1a620882d91bd2dfb05d54";
   };
 
   outputs = { self, nixpkgs, faiss }:
@@ -18,8 +18,6 @@
       overlays.default = final: prev: {
         diskann = final.callPackage ./nix {src=self;};
         diskann_debug = final.callPackage ./nix {src=self; debug=true;};
-        diskann_cu11 = final.callPackage ./nix { src=self; faiss-git=final.faiss-cu11-git; };
-        diskann_cu11_debug = final.callPackage ./nix { src=self; faiss-git=final.faiss-cu11-git; debug=true; };
         diskann_clang = final.callPackage ./nix {
           src=self;
           stdenv = pkgs.llvmPackages.stdenv;
@@ -31,8 +29,7 @@
       packages.x86_64-linux = {
         inherit (pkgs)
           faiss-git
-          diskann
-          diskann_cu11;
+          diskann;
         default = pkgs.diskann;
       };
 
