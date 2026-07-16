@@ -1164,6 +1164,11 @@ template DISKANN_DLLEXPORT void generate_disk_quantized_data<float>(const fbin_f
                                                                     const std::string &disk_pq_compressed_vectors_path,
                                                                     diskann::Metric compareMetric, size_t &disk_pq_dims);
 
+template DISKANN_DLLEXPORT void generate_disk_quantized_data<diskann::float16_t>(const fbin_file_t& data_file,
+                                                                    const std::string &disk_pq_pivots_path,
+                                                                    const std::string &disk_pq_compressed_vectors_path,
+                                                                    diskann::Metric compareMetric, size_t &disk_pq_dims);
+
 template DISKANN_DLLEXPORT void generate_quantized_data<int8_t>(const fbin_file_t& data_file,
                                                                 const std::string &pq_pivots_path,
                                                                 const std::string &pq_compressed_vectors_path,
@@ -1179,6 +1184,13 @@ template DISKANN_DLLEXPORT void generate_quantized_data<uint8_t>(const fbin_file
                                                                  const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<float>(const fbin_file_t& data_file,
+                                                               const std::string &pq_pivots_path,
+                                                               const std::string &pq_compressed_vectors_path,
+                                                               diskann::Metric compareMetric,
+                                                               const size_t num_pq_chunks, const bool use_opq,
+                                                               const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+
+template DISKANN_DLLEXPORT void generate_quantized_data<diskann::float16_t>(const fbin_file_t& data_file,
                                                                const std::string &pq_pivots_path,
                                                                const std::string &pq_compressed_vectors_path,
                                                                diskann::Metric compareMetric,

@@ -531,6 +531,23 @@ search_result_t aggregate_run_results(const std::string& aggr, std::list<search_
     throw std::runtime_error("Unknown aggregation strategy: " + aggr);
 }
 
+template<typename T>
+std::string type_to_ext()
+{
+    if constexpr (std::is_same_v<T, std::uint8_t>){
+        return ".u8bin";
+    }
+    else if constexpr (std::is_same_v<T, diskann::float16_t>){
+        return ".f16bin";
+    }
+    else if constexpr (std::is_same_v<T, float>){
+        return ".fbin";
+    }
+    else{
+        throw std::invalid_argument("unknown type");
+    }
+}
+
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
 int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
                       const std::string &result_output_prefix, const std::string &query_file_prefix, std::string &gt_file,
@@ -559,17 +576,17 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     float *gt_dists = nullptr;
     size_t query_num, query_dim, query_aligned_dim, gt_num, gt_dim;
     if(extra_opts.batch_size > 1){
-        diskann::load_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim);
+        diskann::load_bin<T>(query_file_prefix + type_to_ext<T>(), query, query_num, query_dim);
         query_aligned_dim = query_dim;
     }else{
-        diskann::load_aligned_bin<T>(query_file_prefix + ".fbin", query, query_num, query_dim, query_aligned_dim);
+        diskann::load_aligned_bin<T>(query_file_prefix + type_to_ext<T>(), query, query_num, query_dim, query_aligned_dim);
     }
 
 
     // load compressed query vectors if they exist
     CT *compressed_query = nullptr;
     size_t compressed_num, compressed_query_dim, aligned_compressed_query_dim;
-    auto compressed_query_file = query_file_prefix + "_compressed.fbin";
+    auto compressed_query_file = query_file_prefix + "_compressed" + type_to_ext<CT>();
     if (file_exists(compressed_query_file)) {
         diskann::load_aligned_bin<CT>(compressed_query_file, compressed_query,
                                       compressed_num, compressed_query_dim,

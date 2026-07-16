@@ -280,5 +280,6 @@ void PQL2Distance<data_t>::prepopulate_chunkwise_distances(const float *query_ve
 template DISKANN_DLLEXPORT class PQL2Distance<int8_t>;
 template DISKANN_DLLEXPORT class PQL2Distance<uint8_t>;
 template DISKANN_DLLEXPORT class PQL2Distance<float>;
+template DISKANN_DLLEXPORT class PQL2Distance<diskann::float16_t>;
 
 } // namespace diskann

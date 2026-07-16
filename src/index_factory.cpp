@@ -209,5 +209,10 @@ std::unique_ptr<AbstractIndex> IndexFactory::create_instance(const std::string &
 //     DataStoreStrategy stratagy, size_t num_points, size_t dimension, Metric m);
 // template DISKANN_DLLEXPORT std::shared_ptr<AbstractDataStore<float>> IndexFactory::construct_datastore(
 //     DataStoreStrategy stratagy, size_t num_points, size_t dimension, Metric m);
+template DISKANN_DLLEXPORT std::shared_ptr<AbstractDataStore<diskann::float16_t>> IndexFactory::construct_datastore(
+    DataStoreStrategy strategy, size_t num_points, size_t dimension, Metric m);
+
+template DISKANN_DLLEXPORT std::shared_ptr<PQDataStore<diskann::float16_t>> IndexFactory::construct_pq_datastore(
+    DataStoreStrategy strategy, size_t num_points, size_t dimension, Metric m, size_t num_pq_chunks, bool use_opq);
 
 } // namespace diskann

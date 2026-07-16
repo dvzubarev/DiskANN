@@ -253,6 +253,7 @@ template <typename T> void PQScratch<T>::initialize(size_t dim, const T *query, 
 template DISKANN_DLLEXPORT class InMemQueryScratch<int8_t>;
 template DISKANN_DLLEXPORT class InMemQueryScratch<uint8_t>;
 template DISKANN_DLLEXPORT class InMemQueryScratch<float>;
+template DISKANN_DLLEXPORT class InMemQueryScratch<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class SSDQueryScratch<int8_t>;
 template DISKANN_DLLEXPORT class SSDQueryScratch<uint8_t>;
@@ -265,6 +266,7 @@ template DISKANN_DLLEXPORT class BasicScrath<float>;
 template DISKANN_DLLEXPORT class PQScratch<int8_t>;
 template DISKANN_DLLEXPORT class PQScratch<uint8_t>;
 template DISKANN_DLLEXPORT class PQScratch<float>;
+template DISKANN_DLLEXPORT class PQScratch<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class SSDThreadData<int8_t>;
 template DISKANN_DLLEXPORT class SSDThreadData<uint8_t>;

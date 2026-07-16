@@ -3555,4 +3555,32 @@ template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<int8_t, uint32_t,
     uint32_t>(const int8_t *query, const uint16_t &filter_label, const size_t K, const uint32_t L, uint32_t *indices,
               float *distances);
 
+// diskann::float16_t instantiations (added for float16 data type support)
+template DISKANN_DLLEXPORT class Index<diskann::float16_t, uint32_t, uint32_t>;
+template DISKANN_DLLEXPORT class Index<diskann::float16_t, uint32_t, uint16_t>;
+
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint32_t>::search<uint64_t>(
+    const diskann::float16_t *query, const size_t K, const uint32_t L, uint64_t *indices, float *distances);
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint32_t>::search<uint32_t>(
+    const diskann::float16_t *query, const size_t K, const uint32_t L, uint32_t *indices, float *distances);
+
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint32_t>::search_with_filters<uint64_t>(
+    const diskann::float16_t *query, const uint32_t &filter_label, const size_t K, const uint32_t L, uint64_t *indices,
+    float *distances);
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint32_t>::search_with_filters<uint32_t>(
+    const diskann::float16_t *query, const uint32_t &filter_label, const size_t K, const uint32_t L, uint32_t *indices,
+    float *distances);
+
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint16_t>::search<uint64_t>(
+    const diskann::float16_t *query, const size_t K, const uint32_t L, uint64_t *indices, float *distances);
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint16_t>::search<uint32_t>(
+    const diskann::float16_t *query, const size_t K, const uint32_t L, uint32_t *indices, float *distances);
+
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint16_t>::search_with_filters<uint64_t>(
+    const diskann::float16_t *query, const uint16_t &filter_label, const size_t K, const uint32_t L, uint64_t *indices,
+    float *distances);
+template DISKANN_DLLEXPORT std::pair<uint32_t, uint32_t> Index<diskann::float16_t, uint32_t, uint16_t>::search_with_filters<uint32_t>(
+    const diskann::float16_t *query, const uint16_t &filter_label, const size_t K, const uint32_t L, uint32_t *indices,
+    float *distances);
+
 } // namespace diskann

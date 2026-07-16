@@ -53,6 +53,16 @@ struct mmaped_fbin_file_t: fbin_file_t{
         //skip header
         return (float*)buf_ + 2;
     }
+
+    template <typename T>
+    T* buf_as() const {
+        static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> ||
+                      std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t> ||
+                      std::is_same_v<T, diskann::float16_t>,
+                      "Unsupported data type for buf_as<T>()");
+        char* buf_start = buf_ + 8;
+        return (T*)buf_start;
+    }
 private:
     void init_buf();
     char * buf_ = nullptr;

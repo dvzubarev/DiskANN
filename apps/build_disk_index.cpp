@@ -356,6 +356,10 @@ int main(int argc, char **argv)
                 return diskann::build_disk_index<uint8_t, uint16_t>(
                     data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
                                                                     use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
+            else if (data_type == std::string("float16"))
+                return diskann::build_disk_index<diskann::float16_t, uint16_t>(
+                    data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
+                                                                    use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float"))
                 return diskann::build_disk_index<float, uint16_t>(
                     data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
@@ -374,6 +378,10 @@ int main(int argc, char **argv)
                                                          universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("uint8"))
                 return diskann::build_disk_index<uint8_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
+                                                          metric, use_opq, codebook_prefix, use_filters, label_file,
+                                                          universal_label, filter_threshold, extra_opts, Lf);
+            else if (data_type == std::string("float16"))
+                return diskann::build_disk_index<diskann::float16_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
                                                           metric, use_opq, codebook_prefix, use_filters, label_file,
                                                           universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float"))

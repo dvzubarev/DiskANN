@@ -12,6 +12,7 @@
 namespace diskann{
 
 
+template <typename T>
 void dispatch_index_building (const disk_builder_extra_opts_t& opts,
                               const fbin_file_t& data_file,
                               const Metric compareMetric,

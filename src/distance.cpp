@@ -714,20 +714,39 @@ template <> diskann::Distance<uint8_t> *get_distance_function(diskann::Metric m)
     }
 }
 
+template <> diskann::Distance<diskann::float16_t> *get_distance_function(diskann::Metric m)
+{
+    if (m == diskann::Metric::L2)
+    {
+        return new diskann::SlowDistanceL2<diskann::float16_t>();
+    }
+    else
+    {
+        std::stringstream stream;
+        stream << "Only L2 supported for float16 vectors." << std::endl;
+        diskann::cerr << stream.str() << std::endl;
+        throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
+    }
+}
+
 template DISKANN_DLLEXPORT class DistanceInnerProduct<float>;
 template DISKANN_DLLEXPORT class DistanceInnerProduct<int8_t>;
 template DISKANN_DLLEXPORT class DistanceInnerProduct<uint8_t>;
+template DISKANN_DLLEXPORT class DistanceInnerProduct<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class DistanceFastL2<float>;
 template DISKANN_DLLEXPORT class DistanceFastL2<int8_t>;
 template DISKANN_DLLEXPORT class DistanceFastL2<uint8_t>;
+template DISKANN_DLLEXPORT class DistanceFastL2<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class SlowDistanceL2<float>;
 template DISKANN_DLLEXPORT class SlowDistanceL2<int8_t>;
 template DISKANN_DLLEXPORT class SlowDistanceL2<uint8_t>;
+template DISKANN_DLLEXPORT class SlowDistanceL2<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT Distance<float> *get_distance_function(Metric m);
 template DISKANN_DLLEXPORT Distance<int8_t> *get_distance_function(Metric m);
 template DISKANN_DLLEXPORT Distance<uint8_t> *get_distance_function(Metric m);
+template DISKANN_DLLEXPORT Distance<diskann::float16_t> *get_distance_function(Metric m);
 
 } // namespace diskann

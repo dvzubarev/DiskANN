@@ -531,9 +531,10 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    if (data_type != std::string("float") && data_type != std::string("int8") && data_type != std::string("uint8"))
+    if (data_type != std::string("float") && data_type != std::string("int8") && 
+        data_type != std::string("uint8") && data_type != std::string("float16"))
     {
-        std::cout << "Unsupported type. float, int8 and uint8 types are supported." << std::endl;
+        std::cout << "Unsupported type. float, float16, int8 and uint8 types are supported." << std::endl;
         return -1;
     }
 
@@ -564,6 +565,8 @@ int main(int argc, char **argv)
             aux_main<int8_t>(base_file, query_file, gt_file, K, metric, tags_file);
         if (data_type == std::string("uint8"))
             aux_main<uint8_t>(base_file, query_file, gt_file, K, metric, tags_file);
+        if (data_type == std::string("float16"))
+            aux_main<diskann::float16_t>(base_file, query_file, gt_file, K, metric, tags_file);
     }
     catch (const std::exception &e)
     {

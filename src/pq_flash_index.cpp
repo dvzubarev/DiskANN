@@ -1844,8 +1844,8 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
                 assert(_base_file);
                 for (auto starter_id : nnbs ){
                     if (unique_starters.insert(starter_id).second) {
-                        const float* buf = _base_file->buf();
-                        const float* full_vec = buf + starter_id * _data_dim;
+                        const T* buf = _base_file->buf_as<T>();
+                        const T* full_vec = buf + starter_id * _data_dim;
                         memcpy(query_scratch->coord_scratch, full_vec, sizeof(T) * _data_dim);
 
                         float dist = _dist_cmp->compare(aligned_query, query_scratch->coord_scratch, (uint32_t)_aligned_dim);

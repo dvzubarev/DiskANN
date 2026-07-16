@@ -878,7 +878,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     size_t write_blk_size = read_blk_size;
     // auto preader = open_cached_ifstream(data_file, read_blk_size);
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    float* base_vecs = mmaped_data_file.buf();
+    T* base_vecs = mmaped_data_file.buf_as<T>();
 
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
 
@@ -950,7 +950,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
         for (auto idx : block_idxs){
             assert (idx != blocks_mapping_t::EMPTY);
             memset(node_buf.get(), 0, max_node_len);
-            float* node_coords = base_vecs + ((uint64_t) ndims_64 * idx);
+            T* node_coords = base_vecs + ((uint64_t) ndims_64 * idx);
             memcpy(node_buf.get(), node_coords, ndims_64 * sizeof(T));
 
             // write nnbrs
@@ -1511,7 +1511,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
                                                   .with_num_threads(num_threads)
                                                   .build();
 
-            dispatch_index_building(extra_opts, data_file,
+            dispatch_index_building<T>(extra_opts, data_file,
                                     diskann::Metric::L2,
                                     params, mem_index_path);
         }
@@ -1721,6 +1721,24 @@ template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const char *dat
                                                                  const uint32_t filter_threshold,
                                                                  const disk_builder_extra_opts_t& extra_opts,
                                                                  const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint16_t>(const char *dataFilePath, const char *indexFilePath,
+                                                                   const char *indexBuildParameters,
+                                                                   diskann::Metric compareMetric, bool use_opq,
+                                                                   const std::string &codebook_prefix, bool use_filters,
+                                                                   const std::string &label_file,
+                                                                   const std::string &universal_label,
+                                                                   const uint32_t filter_threshold,
+                                                                   const disk_builder_extra_opts_t& extra_opts,
+                                                                   const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint32_t>(const char *dataFilePath, const char *indexFilePath,
+                                                                   const char *indexBuildParameters,
+                                                                   diskann::Metric compareMetric, bool use_opq,
+                                                                   const std::string &codebook_prefix, bool use_filters,
+                                                                   const std::string &label_file,
+                                                                   const std::string &universal_label,
+                                                                   const uint32_t filter_threshold,
+                                                                   const disk_builder_extra_opts_t& extra_opts,
+                                                                   const uint32_t Lf);
 
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,

@@ -27,6 +27,7 @@ typedef int FileHandle;
 #include "windows_customizations.h"
 #include "tsl/robin_set.h"
 #include "types.h"
+#include "fp16_type.h"
 #include "tag_uint128.h"
 #include <any>
 
@@ -1186,6 +1187,10 @@ template <> inline const char *diskann_type_to_name<int32_t>()
 template <> inline const char *diskann_type_to_name<uint64_t>()
 {
     return "uint64";
+}
+template <> inline const char *diskann_type_to_name<diskann::float16_t>()
+{
+    return "float16";
 }
 template <> inline const char *diskann_type_to_name<int64_t>()
 {

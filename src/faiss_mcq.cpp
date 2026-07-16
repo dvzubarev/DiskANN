@@ -273,4 +273,12 @@ template void faiss_generate_mcq_data<int8_t>(const disk_builder_extra_opts_t& o
                                               const std::string& faiss_factory_str,
                                               DiskannBuildWorkMode work_mode);
 
+template void faiss_generate_mcq_data<diskann::float16_t>(const disk_builder_extra_opts_t& opts,
+                                              const fbin_file_t& data_file,
+                                              const std::string &mcq_pivots_path,
+                                              const std::string &mcq_compressed_vectors_path,
+                                              const diskann::Metric compareMetric,
+                                              const std::string& faiss_factory_str,
+                                              DiskannBuildWorkMode work_mode);
+
 }

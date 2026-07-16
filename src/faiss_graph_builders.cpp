@@ -23,24 +23,50 @@
 
 namespace diskann{
 
+// CUVS uses CUDA 'half' (__half) for fp16. diskann::float16_t has the same
+// 2-byte IEEE-754 binary16 layout, so a reinterpret_cast is safe for
+// passing raw buffers into CUVS.
+static_assert(sizeof(diskann::float16_t) == sizeof(half), "float16 size mismatch");
+
+namespace detail {
+    template <typename T>
+    struct cuvs_fp16_helper {
+        using type = T;
+        static const T* ptr(const T* p) { return p; }
+        static T* ptr(T* p) { return p; }
+    };
+
+    template <>
+    struct cuvs_fp16_helper<diskann::float16_t> {
+        using type = half;
+        static const type* ptr(const diskann::float16_t* p) { return reinterpret_cast<const type*>(p); }
+        static type* ptr(diskann::float16_t* p) { return reinterpret_cast<type*>(p); }
+    };
+
+    template <typename T>
+    auto cuvs_ptr(const T* p) -> decltype(cuvs_fp16_helper<T>::ptr(p)) {
+        return cuvs_fp16_helper<T>::ptr(p);
+    }
+}
 
 //Adaptation of the method with the same name
-uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim)
+template <typename T>
+uint32_t calculate_medoid(T* vecs, size_t num_vecs, uint32_t dim)
 {
     // allocate and init centroid
-    float *center = new float[dim];
+    auto center = std::make_unique<float[]>(dim);
     for (size_t j = 0; j < dim; j++)
         center[j] = 0;
 
     for (size_t i = 0; i < num_vecs; i++)
         for (size_t j = 0; j < dim; j++)
-            center[j] += vecs[i * dim + j];
+            center[j] += static_cast<float>(vecs[i * dim + j]);
 
     for (size_t j = 0; j < dim; j++)
         center[j] /= (float)num_vecs;
 
     // compute all to one distance
-    float *distances = new float[num_vecs];
+    auto distances = std::make_unique<float[]>(num_vecs);
 
     // TODO: REFACTOR. Removing pragma might make this slow. Must revisit.
     //  Problem is that we need to pass num_threads here, it is not clear
@@ -50,12 +76,12 @@ uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim)
     {
         // extract point and distance reference
         float &dist = distances[i];
-        const float *cur_vec = vecs + (i * (size_t)dim);
+        const T *cur_vec = vecs + (i * (size_t)dim);
         dist = 0;
         float diff = 0;
         for (size_t j = 0; j < dim; j++)
         {
-            diff = (center[j] - (float)cur_vec[j]) * (center[j] - (float)cur_vec[j]);
+            diff = (center[j] - static_cast<float>(cur_vec[j])) * (center[j] - static_cast<float>(cur_vec[j]));
             dist += diff;
         }
     }
@@ -71,10 +97,9 @@ uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim)
         }
     }
 
-    delete[] distances;
-    delete[] center;
     return min_idx;
 }
+
 const raft::device_resources& _init_raft_handle(faiss::gpu::StandardGpuResources* gpu_res){
     auto resources = gpu_res->getResources();
     auto device = 0;
@@ -83,17 +108,20 @@ const raft::device_resources& _init_raft_handle(faiss::gpu::StandardGpuResources
 
 }
 
-void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
+template <typename T>
+void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
                        const diskann::Metric compareMetric,
                        const disk_builder_extra_opts_t& opts,
                        const IndexWriteParameters& params,
                        uint32_t& entry_point,
                        InMemGraphStore& out_graph)
 {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, int8_t> ||
+                  std::is_same_v<T, uint8_t> || std::is_same_v<T, diskann::float16_t>,
+                  "build_cagra_index only supports float, int8_t, uint8_t, or float16_t");
+
     auto gpu_res = get_faiss_gpu_res(0);
     const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
-    // faiss::gpu::DeviceScope scope(device);
-
 
     faiss::gpu::GpuIndexCagraConfig cfg;
     auto index_params = cuvs::neighbors::cagra::index_params();
@@ -114,8 +142,6 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     diskann::cout << "Cagra: intermediate_degree="<<index_params.intermediate_graph_degree<<
     ", max_intermediate_degree="<<max_intermediate_degree
     <<", requested_intermediate_degree="<<temp_inter<< std::endl;
-
-
 
     if (opts.graph_cagra_build_type == "nndescent") {
         if (not cuvs::neighbors::nn_descent::has_enough_device_memory(raft_handle, raft::matrix_extent<int64_t>(num_vecs, dim))) {
@@ -151,9 +177,11 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
     try{
         Timer timer;
 
+        auto cuvs_vecs = detail::cuvs_ptr(vecs);
+        using cuvs_t = std::remove_const_t<typename std::remove_pointer_t<decltype(cuvs_vecs)>>;
 
-        auto dataset = raft::make_host_matrix_view<const float, int64_t>(vecs, num_vecs, (size_t)dim);
-        auto index = cuvs::neighbors::cagra::index<float, uint32_t>{
+        auto dataset = raft::make_host_matrix_view<const cuvs_t, int64_t>(cuvs_vecs, num_vecs, (size_t)dim);
+        auto index = cuvs::neighbors::cagra::index<cuvs_t, uint32_t>{
             cuvs::neighbors::cagra::build(raft_handle, index_params, dataset)};
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
@@ -189,20 +217,22 @@ void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim,
         std::cerr<<"Likely OOM GPU Error.";
         throw std::runtime_error("FaissIndexBuilding:cagra GPU OOM !");
     }
-
-
-
 }
-void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim,
+
+template <typename T>
+void build_vamana_gpu(T* vecs, size_t num_vecs, uint32_t dim,
                       const diskann::Metric compareMetric,
                       const disk_builder_extra_opts_t& opts,
                       const IndexWriteParameters& params,
                       uint32_t& entry_point,
                       InMemGraphStore& out_graph)
 {
+    static_assert(std::is_same_v<T, float> || std::is_same_v<T, int8_t> ||
+                  std::is_same_v<T, uint8_t>,
+                  "build_vamana_gpu only supports float, int8_t, uint8_t");
+
     auto gpu_res = get_faiss_gpu_res(0);
     const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
-    // faiss::gpu::DeviceScope scope(device);
 
     auto index_params = cuvs::neighbors::vamana::index_params();
     index_params.graph_degree = params.max_degree;
@@ -214,17 +244,19 @@ void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim,
 
     try{
         Timer timer;
-        //It seems that host pointer is not supported
-        // auto dataset = raft::make_host_matrix_view<const float, int64_t>(vecs, num_vecs, dim);
-        auto device_data = raft::make_device_matrix<float>(raft_handle, num_vecs, (size_t)dim);
+
+        auto cuvs_vecs = detail::cuvs_ptr(vecs);
+        using cuvs_t = std::remove_const_t<typename std::remove_pointer_t<decltype(cuvs_vecs)>>;
+
+        auto device_data = raft::make_device_matrix<cuvs_t>(raft_handle, num_vecs, (size_t)dim);
         raft::copy(device_data.data_handle(),
-                   vecs,
+                   cuvs_vecs,
                    num_vecs * dim,
                    raft_handle.get_stream());
         raft::resource::sync_stream(raft_handle);
-        auto dataset = raft::make_device_matrix_view<const float, uint32_t>(device_data.data_handle(), num_vecs, dim);
+        auto dataset = raft::make_device_matrix_view<const cuvs_t, uint32_t>(device_data.data_handle(), num_vecs, dim);
 
-        auto index = cuvs::neighbors::vamana::index<float, uint32_t>{
+        auto index = cuvs::neighbors::vamana::index<cuvs_t, uint32_t>{
             cuvs::neighbors::vamana::build(raft_handle, index_params, dataset)};
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
@@ -428,6 +460,7 @@ void print_graph_stat(const InMemGraphStore& graph, size_t num_points, const std
                   << "  min:" << min << "  count(deg<2):" << less2cnt << std::endl;
 }
 
+template <typename T>
 void dispatch_index_building (const disk_builder_extra_opts_t& opts,
                               const fbin_file_t& data_file,
                               const Metric compareMetric,
@@ -439,30 +472,69 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
     }
 
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    float* base_data = mmaped_data_file.buf();
-
+    T* base_data = mmaped_data_file.buf_as<T>();
 
     InMemGraphStore graph(data_file.num_points, params.max_degree);
 
     uint32_t entry_point;
     if (opts.graph == "hnsw") {
         diskann::cout << "Build HNSW index from " << data_file.path << std::endl;
-
-        build_hnsw_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                         params, entry_point, graph);
+        if constexpr (std::is_same_v<T, float>) {
+            build_hnsw_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
+                             params, entry_point, graph);
+        } else {
+            size_t n = data_file.num_points;
+            size_t d = data_file.dim;
+            diskann::cout << "Warning: HNSW requires float data. Converting "
+                          << typeid(T).name() << " to float. This doubles memory."
+                          << std::endl;
+            auto float_data = std::make_unique<float[]>(n * d);
+            #pragma omp parallel for
+            for (size_t i = 0; i < n * d; i++) {
+                float_data[i] = static_cast<float>(base_data[i]);
+            }
+            build_hnsw_index(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+        }
     }else if(opts.graph == "nsg"){
         diskann::cout << "Build NSG index from " << data_file.path << std::endl;
-        build_nsg_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                        params, entry_point, graph);
+        if constexpr (std::is_same_v<T, float>) {
+            build_nsg_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
+                            params, entry_point, graph);
+        } else {
+            size_t n = data_file.num_points;
+            size_t d = data_file.dim;
+            diskann::cout << "Warning: NSG requires float data. Converting "
+                          << typeid(T).name() << " to float. This doubles memory."
+                          << std::endl;
+            auto float_data = std::make_unique<float[]>(n * d);
+            #pragma omp parallel for
+            for (size_t i = 0; i < n * d; i++) {
+                float_data[i] = static_cast<float>(base_data[i]);
+            }
+            build_nsg_index(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+        }
     }else if(opts.graph == "cagra"){
         diskann::cout << "Build CAGRA index from " << data_file.path << std::endl;
         build_cagra_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                        params, entry_point, graph);
+                          params, entry_point, graph);
     }
     else if(opts.graph == "vamana_gpu"){
         diskann::cout << "Build vamana with CUVs implementation from " << data_file.path << std::endl;
-        build_vamana_gpu(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                         params, entry_point, graph);
+        if constexpr (std::is_same_v<T, diskann::float16_t>) {
+            diskann::cout << "Warning: vamana_gpu does not support float16_t natively. Converting to float."
+                          << std::endl;
+            size_t n = data_file.num_points;
+            size_t d = data_file.dim;
+            auto float_data = std::make_unique<float[]>(n * d);
+            #pragma omp parallel for
+            for (size_t i = 0; i < n * d; i++) {
+                float_data[i] = static_cast<float>(base_data[i]);
+            }
+            build_vamana_gpu(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+        } else {
+            build_vamana_gpu(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
+                             params, entry_point, graph);
+        }
     }else
     {
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
@@ -471,9 +543,26 @@ void dispatch_index_building (const disk_builder_extra_opts_t& opts,
     print_graph_stat(graph, data_file.num_points, "Index built with degree");
 
     graph.store(index_out_path, data_file.num_points, 0, entry_point);
-
-
 }
 
+// Explicit instantiations
+template uint32_t calculate_medoid(float* vecs, size_t num_vecs, uint32_t dim);
+template uint32_t calculate_medoid(int8_t* vecs, size_t num_vecs, uint32_t dim);
+template uint32_t calculate_medoid(uint8_t* vecs, size_t num_vecs, uint32_t dim);
+template uint32_t calculate_medoid(diskann::float16_t* vecs, size_t num_vecs, uint32_t dim);
+
+template void build_cagra_index(float* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+template void build_cagra_index(int8_t* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+template void build_cagra_index(uint8_t* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+template void build_cagra_index(diskann::float16_t* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+
+template void build_vamana_gpu(float* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+template void build_vamana_gpu(int8_t* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+template void build_vamana_gpu(uint8_t* vecs, size_t num_vecs, uint32_t dim, const diskann::Metric, const disk_builder_extra_opts_t&, const IndexWriteParameters&, uint32_t&, InMemGraphStore&);
+
+template void dispatch_index_building<float>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<int8_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<uint8_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<diskann::float16_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
 
 }

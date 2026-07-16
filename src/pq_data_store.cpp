@@ -254,5 +254,6 @@ template <typename data_t> location_t PQDataStore<data_t>::load_impl(AlignedFile
 template DISKANN_DLLEXPORT class PQDataStore<int8_t>;
 template DISKANN_DLLEXPORT class PQDataStore<float>;
 template DISKANN_DLLEXPORT class PQDataStore<uint8_t>;
+template DISKANN_DLLEXPORT class PQDataStore<diskann::float16_t>;
 
 } // namespace diskann
