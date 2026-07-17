@@ -976,7 +976,6 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
 
         // Find which of the nodes in des have not been visited before
         id_scratch.clear();
-        dist_scratch.clear();
         if (_dynamic_index)
         {
             LockGuard guard(_locks[n]);
@@ -1033,7 +1032,7 @@ std::pair<uint32_t, uint32_t> Index<T, TagT, LabelT>::iterate_to_fixed_point(
             }
         }
 
-        assert(dist_scratch.capacity() >= id_scratch.size());
+        assert(dist_scratch.size() >= id_scratch.size());
         compute_dists(id_scratch, dist_scratch);
         cmps += (uint32_t)id_scratch.size();
 

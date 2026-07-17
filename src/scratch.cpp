@@ -85,7 +85,7 @@ InMemQueryScratch<T>::InMemQueryScratch(uint32_t search_l, uint32_t indexing_l, 
     _occlude_factor.reserve(maxc);
     _inserted_into_pool_bs = new boost::dynamic_bitset<>();
     _id_scratch.reserve((size_t)std::ceil(1.5 * defaults::GRAPH_SLACK_FACTOR * _R));
-    _dist_scratch.reserve((size_t)std::ceil(1.5 * defaults::GRAPH_SLACK_FACTOR * _R));
+    _dist_scratch.resize((size_t)std::ceil(1.5 * defaults::GRAPH_SLACK_FACTOR * _R));
 
     resize_for_new_L(std::max(search_l, indexing_l));
 }
@@ -100,7 +100,6 @@ template <typename T> void InMemQueryScratch<T>::clear()
     _inserted_into_pool_bs->reset();
 
     _id_scratch.clear();
-    _dist_scratch.clear();
 
     _expanded_nodes_set.clear();
     _expanded_nghrs_vec.clear();
