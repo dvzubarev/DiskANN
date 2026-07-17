@@ -32,6 +32,12 @@ target_link_libraries(int8_to_float_scale ${PROJECT_NAME})
 add_executable(uint8_to_float uint8_to_float.cpp)
 target_link_libraries(uint8_to_float ${PROJECT_NAME})
 
+add_executable(float_to_uint8 float_to_uint8.cpp)
+target_link_libraries(float_to_uint8 ${PROJECT_NAME})
+
+add_executable(float_to_fp16 float_to_fp16.cpp)
+target_link_libraries(float_to_fp16 ${PROJECT_NAME})
+
 add_executable(uint32_to_uint8 uint32_to_uint8.cpp)
 target_link_libraries(uint32_to_uint8 ${PROJECT_NAME})
 
@@ -91,6 +97,8 @@ if (NOT MSVC)
             int8_to_float
             int8_to_float_scale
             uint8_to_float
+            float_to_uint8
+            float_to_fp16
             uint32_to_uint8
             vector_analysis
             gen_random_slice
