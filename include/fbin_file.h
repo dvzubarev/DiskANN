@@ -49,11 +49,6 @@ struct mmaped_fbin_file_t: fbin_file_t{
     mmaped_fbin_file_t& operator=(mmaped_fbin_file_t&& f);
 
 
-    float* buf()const{
-        //skip header
-        return (float*)buf_ + 2;
-    }
-
     template <typename T>
     T* buf_as() const {
         static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> ||

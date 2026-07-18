@@ -26,6 +26,7 @@ void train_starters(const fbin_file_t& data_file,
                     const diskann::Metric compareMetric,
                     const disk_builder_extra_opts_t& opts);
 
+template <typename T>
 void assign_starters (const fbin_file_t& data_file,
                       const std::string& mem_index_file,
                       const std::string &starters_vecs_path,

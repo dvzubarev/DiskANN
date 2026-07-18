@@ -288,10 +288,11 @@ std::ostream& operator << (std::ostream& os, const starters_stat_t& stat)
 // ** Prune helpers
 //It holds distances between current starter and all its neighbours.
 //Also this helper is used to calculate distances between neighbours.
+template <typename T>
 struct dist_helper_t
 {
 
-    dist_helper_t(const float* data, size_t dim,
+    dist_helper_t(const T* data, size_t dim,
                   std::span<float> cur_starter_dists, const float* center)
     : data_(data), dim_(dim), dists_(cur_starter_dists), center_(center)
     {
@@ -306,19 +307,29 @@ struct dist_helper_t
     float dist_between_nns(size_t base_idx1, size_t base_idx2)const
     {
         float dist;
-        faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1 * dim_, data_ + base_idx2 * dim_, dim_, 1);
+        if constexpr (std::is_same_v<T, float>) {
+            faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1 * dim_, data_ + base_idx2 * dim_, dim_, 1);
+        } else {
+            // knn_L2sqr only supports float — convert two vectors on demand
+            std::vector<float> tmp1(dim_), tmp2(dim_);
+            for (size_t i = 0; i < dim_; ++i) {
+                tmp1[i] = static_cast<float>(data_[base_idx1 * dim_ + i]);
+                tmp2[i] = static_cast<float>(data_[base_idx2 * dim_ + i]);
+            }
+            faiss::fvec_L2sqr_ny(&dist, tmp1.data(), tmp2.data(), dim_, 1);
+        }
         return dist;
     }
 
     float angular_sim(size_t base_idx1, size_t base_idx2)const
     {
-        const float* v1 = data_ + base_idx1 * dim_;
-        const float* v2 = data_ + base_idx2 * dim_;
+        const T* v1 = data_ + base_idx1 * dim_;
+        const T* v2 = data_ + base_idx2 * dim_;
         float r1, r2, n1 = 0, n2 = 0, dot = 0;
         for(size_t i = 0; i < dim_; ++i){
-            r1 = v1[i] - center_[i];
+            r1 = static_cast<float>(v1[i]) - center_[i];
             n1 += r1 * r1;
-            r2 = v2[i] - center_[i];
+            r2 = static_cast<float>(v2[i]) - center_[i];
             n2 += r2 * r2;
             dot += r1 * r2;
         }
@@ -331,16 +342,16 @@ struct dist_helper_t
         return 1 - ang_dist;
     }
 
-    const float* data_;
+    const T* data_;
     std::span<float> dists_;
-    // std::span<float> center_;
     size_t dim_;
     const float* center_;
 
 };
 
 //adapted from index::occlude_list
-int32_t prune_starter_nns(std::span<int64_t> pool, const dist_helper_t& ph, size_t R,
+template <typename T>
+int32_t prune_starter_nns(std::span<int64_t> pool, const dist_helper_t<T>& ph, size_t R,
                           std::vector<location_t>& result,
                           starters_stat_t& stat, float alpha = 1.2)
 {
@@ -397,32 +408,76 @@ int32_t prune_starter_nns(std::span<int64_t> pool, const dist_helper_t& ph, size
 
 // ** KNN helpers
 
+template <typename T>
 auto assign_most_similar_from_vecs(const float* center_vecs, size_t centers_num, uint32_t dim,
                                    size_t C,
-                                   const float* base_vecs, size_t base_num,
+                                   const T* base_vecs, size_t base_num,
                                    faiss::gpu::StandardGpuResources* gpu_res = nullptr)
 {
     std::vector<float> dist(C * centers_num);
     std::vector<int64_t> idxs(C * centers_num);
 
     if (not gpu_res){
-        faiss::knn_L2sqr(center_vecs, base_vecs, dim, centers_num, base_num, C, dist.data(), idxs.data());
+        // knn_L2sqr only supports float
+        if constexpr (std::is_same_v<T, float>) {
+            faiss::knn_L2sqr(center_vecs, base_vecs, dim, centers_num, base_num, C, dist.data(), idxs.data());
+        } else {
+            auto float_base = std::make_unique<float[]>(base_num * dim);
+            #pragma omp parallel for
+            for (size_t i = 0; i < base_num * dim; i++) {
+                float_base[i] = static_cast<float>(base_vecs[i]);
+            }
+            faiss::knn_L2sqr(center_vecs, float_base.get(), dim, centers_num, base_num, C, dist.data(), idxs.data());
+        }
     }else{
         int device = faiss::gpu::getCurrentDevice();
 
         faiss::gpu::GpuDistanceParams args;
         args.k = C;
         args.dims = dim;
-        args.vectors = base_vecs;
         args.numVectors = base_num;
-        args.queries = center_vecs;
         args.numQueries = centers_num;
         args.outDistances = dist.data();
         args.outIndices = idxs.data();
         args.device = device;
+
         size_t vec_limit = 7'000'000'000;
         size_t query_limit = 2'000'000'000;
-        faiss::gpu::bfKnn_tiling(gpu_res, args, vec_limit, query_limit);
+
+
+        // bfKnn requires vectorType == queryType
+        if constexpr (std::is_same_v<T, float>) {
+            args.vectors = base_vecs;
+            args.queries = center_vecs;
+            args.vectorType = faiss::gpu::DistanceDataType::F32;
+            args.queryType = faiss::gpu::DistanceDataType::F32;
+            faiss::gpu::bfKnn_tiling(gpu_res, args, vec_limit, query_limit);
+        } else {
+            // Convert centers to fp16 to match base data type
+            auto fp16_centers = std::make_unique<diskann::float16_t[]>(centers_num * dim);
+            #pragma omp parallel for
+            for (size_t i = 0; i < centers_num * dim; i++) {
+                fp16_centers[i] = static_cast<diskann::float16_t>(center_vecs[i]);
+            }
+            const void* base_ptr;
+            std::unique_ptr<diskann::float16_t[]> fp16_base;
+            if constexpr (std::is_same_v<T, diskann::float16_t>) {
+                base_ptr = base_vecs;
+            } else {
+                // int8/uint8 -> fp16
+                fp16_base = std::make_unique<diskann::float16_t[]>(base_num * dim);
+                #pragma omp parallel for
+                for (size_t i = 0; i < base_num * dim; i++) {
+                    fp16_base[i] = static_cast<diskann::float16_t>(base_vecs[i]);
+                }
+                base_ptr = fp16_base.get();
+            }
+            args.vectors = base_ptr;
+            args.queries = fp16_centers.get();
+            args.vectorType = faiss::gpu::DistanceDataType::F16;
+            args.queryType = faiss::gpu::DistanceDataType::F16;
+            faiss::gpu::bfKnn_tiling(gpu_res, args, vec_limit, query_limit);
+        }
     }
 
     return std::tuple(std::move(dist), std::move(idxs));
@@ -555,12 +610,13 @@ struct batched_starters_assign_stat_t{
     }
 };
 
+template <typename T>
 struct batched_assign_finalize_helper_t{
     using vertex_id_type = location_t;
 
     batched_assign_finalize_helper_t(const disk_builder_extra_opts_t& opts,
                                      const InMemGraphStore& graph, uint32_t* assigned_starters,
-                                     const dist_helper_t& dh,
+                                     const dist_helper_t<T>& dh,
                                      batched_starters_assign_stat_t& stat)
     :opts_(opts), graph_(graph), dh_(dh), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
     {
@@ -654,7 +710,7 @@ struct batched_assign_finalize_helper_t{
 
     const disk_builder_extra_opts_t& opts_;
     const InMemGraphStore& graph_;
-    const dist_helper_t& dh_;
+    const dist_helper_t<T>& dh_;
     batched_starters_assign_stat_t& stat_;
 
     uint32_t ntotal_;
@@ -667,9 +723,10 @@ struct batched_assign_finalize_helper_t{
 };
 
 
+template <typename T>
 struct cands_pruner_t {
     cands_pruner_t(const disk_builder_extra_opts_t& opts,
-                   const dist_helper_t& dh,
+                   const dist_helper_t<T>& dh,
                    batched_starters_assign_stat_t& stat)
     : opts_(opts), stat_(stat), dh_(dh)
     {}
@@ -698,12 +755,13 @@ struct cands_pruner_t {
     }
 
     const disk_builder_extra_opts_t& opts_;
-    const dist_helper_t& dh_;
+    const dist_helper_t<T>& dh_;
     batched_starters_assign_stat_t& stat_;
 };
 
 
 // *** Batched assign
+template <typename T>
 struct batched_assign_helper_t{
     batched_assign_helper_t(const disk_builder_extra_opts_t& opts, size_t R,
                             uint32_t dim,
@@ -749,15 +807,15 @@ struct batched_assign_helper_t{
         return discarded;
     }
 
-    void assign_batch(const float* base_vecs, size_t n, const float* centrs, bool use_gpu,
+    void assign_batch(const T* base_vecs, size_t n, const float* centrs, bool use_gpu,
                       uint32_t batch_idx_offs)
     {
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
         if (use_gpu)
             gpu_res = get_faiss_gpu_res();
         auto topk = opts_.starters_nns_max_cands;
-        auto [knn_dists, knn_result] = assign_most_similar_from_vecs(centrs, centrs_cnt_, dim_, topk,
-                                                                    base_vecs, n, gpu_res.get());
+        auto [knn_dists, knn_result] = assign_most_similar_from_vecs<T>(centrs, centrs_cnt_, dim_, topk,
+                                                                        base_vecs, n, gpu_res.get());
 
         size_t interim_starters_per_centr = starters_graph_degree_ * opts_.starters_interim_cnt_factor;
         size_t total_per_centr = opts_.starters_max_assigned_batches * interim_starters_per_centr;
@@ -829,8 +887,8 @@ struct batched_assign_helper_t{
     }
 
     void add_i(int64_t idx, int64_t* cands, float* dists, size_t ncands,
-               batched_assign_finalize_helper_t& helper,
-               cands_pruner_t* pruner)
+               batched_assign_finalize_helper_t<T>& helper,
+               cands_pruner_t<T>* pruner)
     {
         helper.add(idx, cands, ncands);
         helper.stat_.avg_dist_between_center += dists[idx];
@@ -852,7 +910,7 @@ struct batched_assign_helper_t{
 
     }
 
-    auto finalize(const InMemGraphStore& graph, const float* base_vecs)
+    auto finalize(const InMemGraphStore& graph, const T* base_vecs, size_t num_data_points)
     {
         uint32_t SR = starters_graph_degree_;
         size_t interim_starters_per_centr = SR * opts_.starters_interim_cnt_factor;
@@ -860,6 +918,8 @@ struct batched_assign_helper_t{
 
         std::vector<uint32_t> starters_cnt_arr(centrs_cnt_);
         std::vector<uint32_t> assigned_starters(SR * centrs_cnt_);
+
+        // dist_helper_t converts on demand
 
         std::vector<batched_starters_assign_stat_t> stat_arr(centrs_cnt_);
 #pragma omp parallel for
@@ -874,19 +934,19 @@ struct batched_assign_helper_t{
                     assert(cands[ti] != invalid_vertex_v);
 #endif
             const float* center = centers_ + c * dim_;
-            dist_helper_t dh(base_vecs, dim_, std::span(dists, ncands), center);
+            dist_helper_t<T> dh(base_vecs, dim_, std::span(dists, ncands), center);
 
             uint32_t* out_table = assigned_starters.data() + c * SR;
-            batched_assign_finalize_helper_t helper(opts_, graph, out_table, dh, stat_arr[c]);
+            batched_assign_finalize_helper_t<T> helper(opts_, graph, out_table, dh, stat_arr[c]);
 
             std::vector<float> renormed_dists(ncands);
             std::memcpy(renormed_dists.data(), dists, ncands * sizeof(float));
             renorm_dists(renormed_dists.data(), ncands);
 
 
-            std::unique_ptr<cands_pruner_t> pruner;
+            std::unique_ptr<cands_pruner_t<T>> pruner;
             if(opts_.starters_nns_prune_alpha > 0)
-                pruner.reset(new cands_pruner_t(opts_, dh, stat_arr[c]));
+                pruner.reset(new cands_pruner_t<T>(opts_, dh, stat_arr[c]));
 
             assert(seed_idx_[c] < total_per_centr);
             add_i(seed_idx_[c], cands, dists, ncands, helper, pruner.get());
@@ -937,6 +997,7 @@ struct batched_assign_helper_t{
 
 // *** Batched assign algo
 
+template <typename T>
 void batched_assign_starters(const disk_builder_extra_opts_t& opts,
                              const float* center_vecs, size_t centers_num, uint32_t dim,
                              size_t R,
@@ -946,16 +1007,16 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
                              bool use_gpu=true)
 {
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    float* base_vecs = mmaped_data_file.buf();
+    T* base_vecs = mmaped_data_file.buf_as<T>();
 
     uint64_t max_mem_usage_per_batch = 8ul << 30;
-    uint64_t base_mem_usage = data_file.num_points * dim * sizeof(float);
+    uint64_t base_mem_usage = data_file.num_points * dim * sizeof(T);
     uint32_t batches_num = std::ceil((double)base_mem_usage / (double)max_mem_usage_per_batch);
     batches_num = std::max(opts.starters_min_assigned_batches, batches_num);
     uint32_t per_batch_num = (data_file.num_points + batches_num - 1) / batches_num;
 
     //collect candidates
-    batched_assign_helper_t hb(opts, R, dim, center_vecs, centers_num);
+    batched_assign_helper_t<T> hb(opts, R, dim, center_vecs, centers_num);
 
     diskann::cout<<"AsignStarters(Batched algo): base sz="<<data_file.num_points<<", batches="<<
                  std::min(batches_num, opts.starters_max_assigned_batches)<<
@@ -963,7 +1024,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
 
     for (uint32_t offs = 0; offs < data_file.num_points && hb.cur_batch_ < opts.starters_max_assigned_batches; offs+= per_batch_num) {
         uint32_t vecs_cnt = std::min(data_file.num_points - offs, (size_t)per_batch_num);
-        const float* batch_vecs = base_vecs + offs * dim;
+        const T* batch_vecs = base_vecs + offs * dim;
 
         diskann::cout<<"AsignStarters(Batched algo): #"<<hb.cur_batch_<<", batch offs="<<offs<<", cnt="<<vecs_cnt<<std::endl;
         hb.assign_batch(batch_vecs, vecs_cnt, center_vecs, use_gpu, offs);
@@ -976,7 +1037,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
     auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
     assert (temp_num == data_file.num_points);
 
-    auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph, mmaped_data_file.buf());
+    auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph, base_vecs, data_file.num_points);
     InMemGraphStore starters_graph(centers_num, hb.starters_graph_degree_);
     for (int cn=0; cn < centers_num; ++cn){
         auto& nns = starters_graph.neighbours(cn);
@@ -1131,6 +1192,7 @@ struct assign_helper_t{
 
 };
 
+template <typename T>
 void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
                               float* center_vecs, size_t centers_num, uint32_t dim,
                               size_t R,
@@ -1145,13 +1207,13 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
     <<" all points."<<std::endl;
 
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    float* base_vecs = mmaped_data_file.buf();
+    T* base_vecs = mmaped_data_file.buf_as<T>();
 
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
     if (use_gpu)
         gpu_res = get_faiss_gpu_res();
-    auto [all_dist, all_idxs] = assign_most_similar_from_vecs(center_vecs, centers_num, dim, topk,
-                                                              base_vecs, data_file.num_points, gpu_res.get());
+    auto [all_dist, all_idxs] = assign_most_similar_from_vecs<T>(center_vecs, centers_num, dim, topk,
+                                                                 base_vecs, data_file.num_points, gpu_res.get());
 
 
     InMemGraphStore starters_graph(centers_num, R);
@@ -1187,7 +1249,7 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
             }
 
             int diversified_times = 0;
-            dist_helper_t ph(base_vecs, dim, dist, center_vecs + cn * dim);
+            dist_helper_t<T> ph(base_vecs, dim, dist, center_vecs + cn * dim);
 
             int32_t last_rank = -1;
             while(diversified_times < 50){
@@ -1253,6 +1315,7 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
 }
 // ** Dispatch assign
 
+template <typename T>
 void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                                float* center_vecs, size_t centers_num, uint32_t dim,
                                size_t R,
@@ -1262,9 +1325,9 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
                                bool use_gpu=true)
 {
     if(opts.starters_assign_algo == "nns"){
-        assign_starters_from_nns(opts, center_vecs, centers_num, dim, R, data_file, out_data_file, use_gpu);
+        assign_starters_from_nns<T>(opts, center_vecs, centers_num, dim, R, data_file, out_data_file, use_gpu);
     }else if(opts.starters_assign_algo == "nns-batched"){
-        batched_assign_starters(opts, center_vecs, centers_num, dim, R, data_file, mem_index_file, out_data_file, use_gpu);
+        batched_assign_starters<T>(opts, center_vecs, centers_num, dim, R, data_file, mem_index_file, out_data_file, use_gpu);
     }else{
         throw std::runtime_error("Unknown starters_assign_algo value: " + opts.starters_assign_algo);
     }
@@ -1291,6 +1354,7 @@ void train_starters(const fbin_file_t& data_file,
 
 }
 
+template <typename T>
 void assign_starters (const fbin_file_t& data_file,
                       const std::string& mem_index_file,
                       const std::string &center_vecs_path,
@@ -1308,7 +1372,7 @@ void assign_starters (const fbin_file_t& data_file,
         center_vecs_guard.reset(center_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<center_vecs_path<< std::endl;
         auto out_file = center_vecs_path + "_graph.bin";
-        assign_points_to_starters(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, out_file);
+        assign_points_to_starters<T>(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, out_file);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
         <<data_file.path<<" and saved to "<<out_file<<std::endl;
     }
@@ -1316,5 +1380,11 @@ void assign_starters (const fbin_file_t& data_file,
 
 
 }
+
+// Explicit instantiations
+template void assign_starters<float>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<int8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<diskann::float16_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
 
 }

@@ -1521,15 +1521,12 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
 
     if(extra_opts.work_mode & WM_ASSIGN_STARTERS and (extra_opts.create_n_starters > 0 or file_exists(center_vecs_path))){
         timer.reset();
-        if (not std::is_same<T, float>::value){
-            throw diskann::ANNException("For now starters are only supported for floats.", -1);
-        }
 
-        assign_starters(data_file,
-                        mem_index_path,
-                        center_vecs_path,
-                        R,
-                        extra_opts);
+        assign_starters<T>(data_file,
+                           mem_index_path,
+                           center_vecs_path,
+                           R,
+                           extra_opts);
         diskann::cout << timer.elapsed_seconds_for_step("assign starters") << std::endl;
     }
 
@@ -1541,10 +1538,10 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
         if (!use_disk_pq)
         {
             if (extra_opts.block_assigning_algo != "none"){
-                blocks_mapping_t blocks_mapping = assign_points_to_blocks(data_file, center_vecs_path,
-                                                                          mem_index_path,
-                                                                          diskann::Metric::L2,
-                                                                          calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
+                blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(data_file, center_vecs_path,
+                                                                             mem_index_path,
+                                                                             diskann::Metric::L2,
+                                                                             calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
                 diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
 
                 diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping, center_vecs_path);
