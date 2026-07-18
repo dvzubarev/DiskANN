@@ -27,8 +27,7 @@
 //   * AVX512_SPR     (`*_avx512_spr`, defined in src/distance_avx512_spr.cpp)
 //     — compiled with the AVX512 flags above plus -mavx512fp16. Native fp16
 //       arithmetic, 32 fp16 lanes/iter. Selected only when the host CPU
-//       reports avx512fp16. (Kernel implementations land in a later step;
-//       until then the dispatch does not route to this level.)
+//       reports avx512fp16 (Sapphire Rapids / Zen 5).
 //
 // The dispatch initializer (src/distance.cpp, `pick_*_kernel`) selects the
 // highest available kernel once via __builtin_cpu_supports and exposes
@@ -69,7 +68,8 @@ float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size);
 
 // ------------------------------------------------------------------
 // AVX512_SPR kernels (src/distance_avx512_spr.cpp). Native fp16 math.
-// Declared for completeness; not yet implemented or selected by dispatch.
+// Selected by pick_l2_float16_kernel() when the host CPU reports
+// avx512fp16; otherwise the F16C-style AVX512 path is used.
 // ------------------------------------------------------------------
 float l2_float16_avx512_spr(const float16_t *a, const float16_t *b, uint32_t length);
 

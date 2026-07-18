@@ -275,12 +275,12 @@ float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size)
 // zero CPUID probes.
 //
 // Gating (per AVX512_DISPATCH_PLAN.md):
-//   * fp32 L2 / IP      : avx512f  -> AVX512 fp32, else AVX2.
-//   * fp16 L2            : avx512f  -> F16C-style AVX512 fp32 path, else scalar.
-//                         Native fp16 (avx512fp16) is gated separately and is
-//                         the subject of Step 4 (deferred).
+//   * fp32 L2 / IP : avx512f    -> AVX512 fp32, else AVX2.
+//   * fp16 L2       : avx512fp16 -> native AVX512_FP16 (SPR/Zen 5, 32 fp16
+//                  lanes/iter, no fp32 widening); else avx512f -> the
+//                  F16C-style AVX512 fp32 path; else the AVX2+F16C baseline.
 // We never gate on tier labels ("SPR" etc.), only on CPUID feature bits, so
-// Zen 4 (avx512f but no avx512fp16) safely takes the AVX512 path without
+// Zen 4 (avx512f but no avx512fp16) safely takes the AVX512 fp32 path without
 // SIGILL'ing on a native-fp16 instruction.
 // ==================================================================
 L2FloatKernel pick_l2_float_kernel()
@@ -299,11 +299,14 @@ IPFloatKernel pick_ip_float_kernel()
 
 L2Float16Kernel pick_l2_float16_kernel()
 {
-    // NOTE: avx512fp16 (native fp16, Step 4) is intentionally NOT gated here
-    // yet — the native kernel l2_float16_avx512_spr is unimplemented. Until it
-    // lands, SPR boxes use the F16C-style AVX512 fp32 path
-    // (l2_float16_avx512), which already captures the bandwidth + AVX512-fp32
-    // gains and is correct on every AVX512F CPU.
+    // Native fp16 (AVX512_FP16, Step 4) is the highest tier: 32 fp16 lanes/iter
+    // via _mm512_*_ph with no fp32 widening. Gated on the avx512fp16 CPUID bit
+    // specifically — Zen 4 has avx512f but NOT avx512fp16, so gating on
+    // avx512f alone would route Zen 4 to a kernel that SIGILLs. Boxes without
+    // avx512fp16 fall through to the F16C-style AVX512 fp32 path (correct on
+    // every AVX512F CPU) or the AVX2+F16C baseline.
+    if (__builtin_cpu_supports("avx512fp16"))
+        return l2_float16_avx512_spr;
     if (__builtin_cpu_supports("avx512f"))
         return l2_float16_avx512;
     return l2_float16_avx2;
