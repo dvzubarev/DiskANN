@@ -174,6 +174,20 @@ void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_va
     }
 }
 
+// Same as the file-path overload, but takes a high-level fbin_file_t and
+// honors data_file.num_points (which may be < num_points_total_). Uses the
+// mmaped buffer + the array-based gen_random_slice overload to avoid reading
+// more points than data_file.num_points.
+template <typename T>
+void gen_random_slice(const diskann::fbin_file_t &data_file, double p_val, float *&sampled_data, size_t &slice_size,
+                      size_t &ndims)
+{
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    gen_random_slice<T>(mmaped_data_file.buf_as<T>(), data_file.num_points, data_file.dim, p_val, sampled_data,
+                        slice_size);
+    ndims = data_file.dim;
+}
+
 int estimate_cluster_sizes(float *test_data_float, size_t num_test, float *pivots, const size_t num_centers,
                            const size_t test_dim, const size_t k_base, std::vector<size_t> &cluster_sizes)
 {
@@ -322,16 +336,28 @@ template <typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots, const size_t num_centers,
                                       const size_t dim, const size_t k_base, std::string prefix_path)
 {
+    // Construct a full-file fbin_file_t (num_points == num_points_total_) and
+    // delegate to the fbin-based core overload, which is the single source of
+    // truth for the partitioning body.
+    return shard_data_into_clusters_only_ids<T>(diskann::fbin_file_t{data_file}, pivots, num_centers, dim, k_base,
+                                                prefix_path);
+}
+
+// Same as the file-path overload above, but takes a high-level fbin_file_t and
+// honors data_file.num_points (which may be < num_points_total_). Only the
+// first data_file.num_points vectors are assigned to clusters so that the
+// partitioning matches the (possibly partial) base set the caller is using.
+template <typename T>
+int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers,
+                                       const size_t dim, const size_t k_base, std::string prefix_path)
+{
     size_t read_blk_size = 64 * 1024 * 1024;
-    //  uint64_t write_blk_size = 64 * 1024 * 1024;
-    // create cached reader + writer
-    cached_ifstream base_reader(data_file, read_blk_size);
-    uint32_t npts32;
-    uint32_t basedim32;
-    base_reader.read((char *)&npts32, sizeof(uint32_t));
-    base_reader.read((char *)&basedim32, sizeof(uint32_t));
-    size_t num_points = npts32;
-    if (basedim32 != dim)
+    // open_cached_ifstream reads & skips the (npts, dim) header and positions
+    // the reader at the start of the data block.
+    auto base_reader_ptr = diskann::open_cached_ifstream(data_file, read_blk_size);
+    cached_ifstream &base_reader = *base_reader_ptr;
+    size_t num_points = data_file.num_points;
+    if (data_file.dim != dim)
     {
         diskann::cout << "Error. dimensions dont match for train set and base set" << std::endl;
         return -1;
@@ -403,18 +429,30 @@ int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots
 template <typename T>
 int retrieve_shard_data_from_ids(const std::string data_file, std::string idmap_filename, std::string data_filename)
 {
+    // Construct a full-file fbin_file_t (num_points == num_points_total_) and
+    // delegate to the fbin-based core overload, which is the single source of
+    // truth for the retrieval body.
+    return retrieve_shard_data_from_ids<T>(diskann::fbin_file_t{data_file}, idmap_filename, data_filename);
+}
+
+// Same as the file-path overload above, but takes a high-level fbin_file_t and
+// honors data_file.num_points (which may be < num_points_total_). Only iterates
+// over the first data_file.num_points vectors when matching shard ids. Since
+// shard ids are produced by shard_data_into_clusters_only_ids over the same
+// limited point set, every shard id is < data_file.num_points.
+template <typename T>
+int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename, std::string data_filename)
+{
     size_t read_blk_size = 64 * 1024 * 1024;
-    //  uint64_t write_blk_size = 64 * 1024 * 1024;
-    // create cached reader + writer
-    cached_ifstream base_reader(data_file, read_blk_size);
-    uint32_t npts32;
-    uint32_t basedim32;
-    base_reader.read((char *)&npts32, sizeof(uint32_t));
-    base_reader.read((char *)&basedim32, sizeof(uint32_t));
-    size_t num_points = npts32;
-    size_t dim = basedim32;
+    // open_cached_ifstream reads & skips the (npts, dim) header and positions
+    // the reader at the start of the data block.
+    auto base_reader_ptr = diskann::open_cached_ifstream(data_file, read_blk_size);
+    cached_ifstream &base_reader = *base_reader_ptr;
+    size_t num_points = data_file.num_points;
+    size_t dim = data_file.dim;
 
     uint32_t dummy_size = 0;
+    uint32_t basedim32 = (uint32_t)data_file.dim;
 
     std::ofstream shard_data_writer(data_filename.c_str(), std::ios::binary);
     shard_data_writer.write((char *)&dummy_size, sizeof(uint32_t));
@@ -517,6 +555,22 @@ template <typename T>
 int partition_with_ram_budget(const std::string data_file, const double sampling_rate, double ram_budget,
                               size_t graph_degree, const std::string prefix_path, size_t k_base)
 {
+    // Construct a full-file fbin_file_t (num_points == num_points_total_) and
+    // delegate to the fbin-based core overload, which is the single source of
+    // truth for the partitioning body.
+    return partition_with_ram_budget<T>(diskann::fbin_file_t{data_file}, sampling_rate, ram_budget, graph_degree,
+                                        prefix_path, k_base);
+}
+
+// Same as the file-path overload above, but takes the high-level fbin_file_t
+// abstraction and honors data_file.num_points. The caller estimates the RAM
+// budget based on data_file.num_points, so the partitioning must operate on
+// the same limited point set (sampling, clustering and id-assignment all use
+// only the first data_file.num_points vectors).
+template <typename T>
+int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget,
+                              size_t graph_degree, const std::string prefix_path, size_t k_base)
+{
     size_t train_dim;
     size_t num_train;
     float *train_data_float;
@@ -537,10 +591,6 @@ int partition_with_ram_budget(const std::string data_file, const double sampling
     std::string cur_file = std::string(prefix_path);
     std::string output_file;
 
-    // kmeans_partitioning on training data
-
-    //  cur_file = cur_file + "_kmeans_partitioning-" +
-    //  std::to_string(num_parts);
     output_file = cur_file + "_centroids.bin";
 
     while (!fit_in_ram)
@@ -623,6 +673,15 @@ template void DISKANN_DLLEXPORT gen_random_slice<diskann::float16_t>(const std::
                                                          float *&sampled_data, size_t &slice_size, size_t &ndims);
  // 1600 line
 
+template void DISKANN_DLLEXPORT gen_random_slice<int8_t>(const diskann::fbin_file_t &data_file, double p_val,
+                                                       float *&sampled_data, size_t &slice_size, size_t &ndims);
+template void DISKANN_DLLEXPORT gen_random_slice<uint8_t>(const diskann::fbin_file_t &data_file, double p_val,
+                                                        float *&sampled_data, size_t &slice_size, size_t &ndims);
+template void DISKANN_DLLEXPORT gen_random_slice<float>(const diskann::fbin_file_t &data_file, double p_val,
+                                                      float *&sampled_data, size_t &slice_size, size_t &ndims);
+template void DISKANN_DLLEXPORT gen_random_slice<diskann::float16_t>(const diskann::fbin_file_t &data_file, double p_val,
+                                                        float *&sampled_data, size_t &slice_size, size_t &ndims);
+
 template DISKANN_DLLEXPORT int partition<int8_t>(const std::string data_file, const float sampling_rate,
                                                  size_t num_centers, size_t max_k_means_reps,
                                                  const std::string prefix_path, size_t k_base);
@@ -660,3 +719,46 @@ template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<int8_t>(const std::s
 template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<diskann::float16_t>(const std::string data_file,
                                                                     std::string idmap_filename,
                                                                     std::string data_filename);
+
+template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<float>(const diskann::fbin_file_t &data_file,
+                                                                   std::string idmap_filename,
+                                                                   std::string data_filename);
+template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<uint8_t>(const diskann::fbin_file_t &data_file,
+                                                                     std::string idmap_filename,
+                                                                     std::string data_filename);
+template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<int8_t>(const diskann::fbin_file_t &data_file,
+                                                                    std::string idmap_filename,
+                                                                    std::string data_filename);
+template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<diskann::float16_t>(const diskann::fbin_file_t &data_file,
+                                                                    std::string idmap_filename,
+                                                                    std::string data_filename);
+
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<int8_t>(const diskann::fbin_file_t &data_file, float *pivots,
+                                                                            const size_t num_centers, const size_t dim,
+                                                                            const size_t k_base, std::string prefix_path);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<uint8_t>(const diskann::fbin_file_t &data_file, float *pivots,
+                                                                             const size_t num_centers, const size_t dim,
+                                                                             const size_t k_base, std::string prefix_path);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<float>(const diskann::fbin_file_t &data_file, float *pivots,
+                                                                           const size_t num_centers, const size_t dim,
+                                                                           const size_t k_base, std::string prefix_path);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<diskann::float16_t>(const diskann::fbin_file_t &data_file,
+                                                                                      float *pivots, const size_t num_centers,
+                                                                                      const size_t dim, const size_t k_base,
+                                                                                      std::string prefix_path);
+
+template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(const diskann::fbin_file_t &data_file,
+                                                                 const double sampling_rate, double ram_budget,
+                                                                 size_t graph_degree, const std::string prefix_path,
+                                                                 size_t k_base);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<uint8_t>(const diskann::fbin_file_t &data_file,
+                                                                  const double sampling_rate, double ram_budget,
+                                                                  size_t graph_degree, const std::string prefix_path,
+                                                                  size_t k_base);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<float>(const diskann::fbin_file_t &data_file, const double sampling_rate,
+                                                                double ram_budget, size_t graph_degree,
+                                                                const std::string prefix_path, size_t k_base);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<diskann::float16_t>(const diskann::fbin_file_t &data_file,
+                                                                const double sampling_rate, double ram_budget,
+                                                                size_t graph_degree, const std::string prefix_path,
+                                                                size_t k_base);

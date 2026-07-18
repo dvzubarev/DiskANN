@@ -12,6 +12,7 @@
 #include "parameters.h"
 #include "tsl/robin_set.h"
 #include "utils.h"
+#include "fbin_file.h"
 
 #include "windows_customizations.h"
 
@@ -20,6 +21,13 @@ void gen_random_slice(const std::string base_file, const std::string output_pref
 
 template <typename T>
 void gen_random_slice(const std::string data_file, double p_val, float *&sampled_data, size_t &slice_size,
+                      size_t &ndims);
+
+// Same as the file-path overload above, but respects data_file.num_points
+// (which may be < num_points_total_ when only a prefix of the base file is
+// being used). Samples only the first data_file.num_points vectors.
+template <typename T>
+void gen_random_slice(const diskann::fbin_file_t &data_file, double p_val, float *&sampled_data, size_t &slice_size,
                       size_t &ndims);
 
 template <typename T>
@@ -37,8 +45,24 @@ template <typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots, const size_t num_centers,
                                       const size_t dim, const size_t k_base, std::string prefix_path);
 
+// Same as the file-path overload above, but respects data_file.num_points
+// (which may be < num_points_total_ when only a prefix of the base file is
+// being used). Only the first data_file.num_points vectors are assigned to
+// clusters.
+template <typename T>
+int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers,
+                                       const size_t dim, const size_t k_base, std::string prefix_path);
+
 template <typename T>
 int retrieve_shard_data_from_ids(const std::string data_file, std::string idmap_filename, std::string data_filename);
+
+// Same as the file-path overload above, but respects data_file.num_points
+// (which may be < num_points_total_ when only a prefix of the base file is
+// being used). Only iterates over the first data_file.num_points vectors when
+// looking up shard ids.
+template <typename T>
+int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                  std::string data_filename);
 
 template <typename T>
 int partition(const std::string data_file, const float sampling_rate, size_t num_centers, size_t max_k_means_reps,
@@ -46,4 +70,13 @@ int partition(const std::string data_file, const float sampling_rate, size_t num
 
 template <typename T>
 int partition_with_ram_budget(const std::string data_file, const double sampling_rate, double ram_budget,
+                              size_t graph_degree, const std::string prefix_path, size_t k_base);
+
+// Same as the file-path overload above, but takes the high-level fbin_file_t
+// abstraction and honors data_file.num_points (which may be <
+// num_points_total_ when only a prefix of the base file is being used). The
+// ram budget estimation in the caller already accounts for num_points, so the
+// partitioning must operate on the same limited point set.
+template <typename T>
+int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget,
                               size_t graph_degree, const std::string prefix_path, size_t k_base);

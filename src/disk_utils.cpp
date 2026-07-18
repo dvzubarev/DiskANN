@@ -725,7 +725,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
     Timer timer;
     int num_parts =
-        partition_with_ram_budget<T>(data_file.path, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
+        partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
     diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
     std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
@@ -744,7 +744,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
         std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
 
-        retrieve_shard_data_from_ids<T>(data_file.path, shard_ids_file, shard_base_file);
+        retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
 
         std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
 
