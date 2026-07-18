@@ -1662,6 +1662,14 @@ template DISKANN_DLLEXPORT uint32_t optimize_beamwidth<uint8_t, uint8_t, uint16_
 template DISKANN_DLLEXPORT uint32_t optimize_beamwidth<float, float, uint16_t>(
     std::unique_ptr<diskann::PQFlashIndex<float, float, uint16_t>> &pFlashIndex, float *tuning_sample,
     uint64_t tuning_sample_num, uint64_t tuning_sample_aligned_dim, uint32_t L, uint32_t nthreads, uint32_t start_bw);
+template DISKANN_DLLEXPORT uint32_t optimize_beamwidth<diskann::float16_t, diskann::float16_t, uint32_t>(
+    std::unique_ptr<diskann::PQFlashIndex<diskann::float16_t, diskann::float16_t, uint32_t>> &pFlashIndex,
+    diskann::float16_t *tuning_sample, uint64_t tuning_sample_num, uint64_t tuning_sample_aligned_dim, uint32_t L,
+    uint32_t nthreads, uint32_t start_bw);
+template DISKANN_DLLEXPORT uint32_t optimize_beamwidth<diskann::float16_t, diskann::float16_t, uint16_t>(
+    std::unique_ptr<diskann::PQFlashIndex<diskann::float16_t, diskann::float16_t, uint16_t>> &pFlashIndex,
+    diskann::float16_t *tuning_sample, uint64_t tuning_sample_num, uint64_t tuning_sample_aligned_dim, uint32_t L,
+    uint32_t nthreads, uint32_t start_bw);
 
 template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint32_t>(const char *dataFilePath, const char *indexFilePath,
                                                                   const char *indexBuildParameters,

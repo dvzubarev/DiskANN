@@ -1148,6 +1148,11 @@ int main(int argc, char **argv)
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
+            else if (data_type == std::string("float16"))
+                return search_disk_index<diskann::float16_t, diskann::float16_t, uint16_t>(
+                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
+                    use_reorder_data, print_io_time, extra_opts);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
@@ -1185,6 +1190,11 @@ int main(int argc, char **argv)
                     return -1;
                 }
 
+            else if (data_type == std::string("float16"))
+                return search_disk_index<diskann::float16_t>(
+                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
+                    use_reorder_data, print_io_time, extra_opts);
 
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,

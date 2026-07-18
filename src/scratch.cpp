@@ -258,10 +258,12 @@ template DISKANN_DLLEXPORT class InMemQueryScratch<diskann::float16_t>;
 template DISKANN_DLLEXPORT class SSDQueryScratch<int8_t>;
 template DISKANN_DLLEXPORT class SSDQueryScratch<uint8_t>;
 template DISKANN_DLLEXPORT class SSDQueryScratch<float>;
+template DISKANN_DLLEXPORT class SSDQueryScratch<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class BasicScrath<uint8_t>;
 template DISKANN_DLLEXPORT class BasicScrath<int8_t>;
 template DISKANN_DLLEXPORT class BasicScrath<float>;
+template DISKANN_DLLEXPORT class BasicScrath<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class PQScratch<int8_t>;
 template DISKANN_DLLEXPORT class PQScratch<uint8_t>;
@@ -272,8 +274,10 @@ template DISKANN_DLLEXPORT class SSDThreadData<int8_t>;
 template DISKANN_DLLEXPORT class SSDThreadData<uint8_t>;
 template DISKANN_DLLEXPORT class SSDThreadData<float>;
 template DISKANN_DLLEXPORT class SSDThreadData<float, uint8_t>;
+template DISKANN_DLLEXPORT class SSDThreadData<diskann::float16_t>;
 
 template DISKANN_DLLEXPORT class cache_t<int8_t>;
 template DISKANN_DLLEXPORT class cache_t<uint8_t>;
 template DISKANN_DLLEXPORT class cache_t<float>;
+template DISKANN_DLLEXPORT class cache_t<diskann::float16_t>;
 } // namespace diskann

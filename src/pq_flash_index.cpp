@@ -2478,5 +2478,7 @@ template class PQFlashIndex<float, uint8_t>;
 template class PQFlashIndex<uint8_t, uint8_t, uint16_t>;
 template class PQFlashIndex<int8_t, int8_t, uint16_t>;
 template class PQFlashIndex<float, float, uint16_t>;
+template class PQFlashIndex<diskann::float16_t>;
+template class PQFlashIndex<diskann::float16_t, diskann::float16_t, uint16_t>;
 
 } // namespace diskann
