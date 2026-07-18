@@ -111,6 +111,36 @@ float l2_float16_avx512(const float16_t *a, const float16_t *b, uint32_t length)
     return _mm512_reduce_add_ps(sum);
 }
 
+// ------------------------------------------------------------------
+// uint8 L2: 32 bytes/iter. Same scheme as the AVX2 kernel but 512-bit:
+// widen 32 uint8 -> 32 int16 with _mm512_cvtepu8_epi16, subtract in int16,
+// _mm512_madd_epi16(diff, diff) squares pairs into 16 int32 lanes,
+// accumulate in a __m512i, reduce, scalar tail for size % 32.
+// ------------------------------------------------------------------
+float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size)
+{
+    __m512i acc = _mm512_setzero_si512();
+    uint32_t i = 0;
+    for (; i + 32 <= size; i += 32)
+    {
+        __m256i a8 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(a + i));
+        __m256i b8 = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(b + i));
+        __m512i a16 = _mm512_cvtepu8_epi16(a8);
+        __m512i b16 = _mm512_cvtepu8_epi16(b8);
+        __m512i diff = _mm512_sub_epi16(a16, b16);
+        __m512i sq = _mm512_madd_epi16(diff, diff);
+        acc = _mm512_add_epi32(acc, sq);
+    }
+    int32_t result = _mm512_reduce_add_epi32(acc);
+    // Scalar tail (size % 32, in [0, 31]).
+    for (; i < size; i++)
+    {
+        int32_t d = (int32_t)((int16_t)a[i] - (int16_t)b[i]);
+        result += d * d;
+    }
+    return (float)result;
+}
+
 } // namespace diskann
 
 #endif // USE_AVX512

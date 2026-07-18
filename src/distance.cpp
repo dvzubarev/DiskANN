@@ -216,6 +216,55 @@ float l2_float16_avx2(const float16_t *a, const float16_t *b, uint32_t length)
     return result;
 }
 
+// ---- uint8 L2 -----------------------------------------------------
+// sum((a[i]-b[i])^2). Widens 16 uint8 -> 16 int16 (zero-extend, range
+// [0,255]) with _mm256_cvtepu8_epi16, subtracts in int16 (range [-255,255],
+// fits), then _mm256_madd_epi16(diff, diff) squares pairs into 8 int32 lanes
+// (each lane max 2*65025 = 130050, fits int32). Accumulates in a __m256i,
+// horizontal-sums, scalar tail for size % 16. Matches the original cast chain
+// `uint8 -> int16 -> diff -> int32 square` exactly.
+float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size)
+{
+#ifdef USE_AVX2
+    __m256i acc = _mm256_setzero_si256();
+    uint32_t i = 0;
+    for (; i + 16 <= size; i += 16)
+    {
+        __m128i a8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i));
+        __m128i b8 = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i));
+        __m256i a16 = _mm256_cvtepu8_epi16(a8);
+        __m256i b16 = _mm256_cvtepu8_epi16(b8);
+        __m256i diff = _mm256_sub_epi16(a16, b16);
+        __m256i sq = _mm256_madd_epi16(diff, diff);
+        acc = _mm256_add_epi32(acc, sq);
+    }
+    // Horizontal sum of 8 int32 lanes.
+    __m128i lo = _mm256_castsi256_si128(acc);
+    __m128i hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s = _mm_add_epi32(lo, hi);
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    int32_t result = _mm_cvtsi128_si32(s);
+    // Scalar tail (size % 16, in [0, 15]).
+    for (; i < size; i++)
+    {
+        int32_t d = (int32_t)((int16_t)a[i] - (int16_t)b[i]);
+        result += d * d;
+    }
+    return (float)result;
+#else
+    uint32_t result = 0;
+#ifndef _WINDOWS
+#pragma omp simd reduction(+ : result) aligned(a, b : 8)
+#endif
+    for (int32_t i = 0; i < (int32_t)size; i++)
+    {
+        result += ((int32_t)((int16_t)a[i] - (int16_t)b[i])) * ((int32_t)((int16_t)a[i] - (int16_t)b[i]));
+    }
+    return (float)result;
+#endif
+}
+
 // ==================================================================
 // Step 5 — Runtime dispatch initializer + wrappers.
 //
@@ -276,6 +325,19 @@ float l2_float16_dispatch(const float16_t *a, const float16_t *b, uint32_t lengt
 {
     static const L2Float16Kernel kernel = pick_l2_float16_kernel();
     return kernel(a, b, length);
+}
+
+L2UInt8Kernel pick_l2_uint8_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return l2_uint8_avx512;
+    return l2_uint8_avx2;
+}
+
+float l2_uint8_dispatch(const uint8_t *a, const uint8_t *b, uint32_t size)
+{
+    static const L2UInt8Kernel kernel = pick_l2_uint8_kernel();
+    return kernel(a, b, size);
 }
 
 //
@@ -418,15 +480,7 @@ float DistanceL2Int8::compare(const int8_t *a, const int8_t *b, uint32_t size) c
 
 float DistanceL2UInt8::compare(const uint8_t *a, const uint8_t *b, uint32_t size) const
 {
-    uint32_t result = 0;
-#ifndef _WINDOWS
-#pragma omp simd reduction(+ : result) aligned(a, b : 8)
-#endif
-    for (int32_t i = 0; i < (int32_t)size; i++)
-    {
-        result += ((int32_t)((int16_t)a[i] - (int16_t)b[i])) * ((int32_t)((int16_t)a[i] - (int16_t)b[i]));
-    }
-    return (float)result;
+    return l2_uint8_dispatch(a, b, size);
 }
 
 #ifndef _WINDOWS
