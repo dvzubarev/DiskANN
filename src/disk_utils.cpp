@@ -636,15 +636,15 @@ void extract_shard_labels(const std::string &in_label_file, const std::string &s
 
 template <typename T, typename LabelT>
 int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
-                              std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R,
+                              const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R,
                               double sampling_rate, double ram_budget, std::string mem_index_path,
                               std::string medoids_file, std::string centroids_file, size_t build_pq_bytes, bool use_opq,
                               uint32_t num_threads, bool use_filters, const std::string &label_file,
                               const std::string &labels_to_medoids_file, const std::string &universal_label,
                               const uint32_t Lf)
 {
-    size_t base_num, base_dim;
-    diskann::get_bin_metadata(base_file, base_num, base_dim);
+    size_t base_num = data_file.num_points;
+    size_t base_dim = data_file.dim;
 
     double full_index_ram = estimate_ram_usage(base_num, (uint32_t)base_dim, sizeof(T), R);
 
@@ -678,15 +678,28 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                                                build_pq_bytes > 0, build_pq_bytes, use_opq, use_filters,
                                                starters_path, extra_opts.graph_vamana_starters_as_init_topk);
         if (!use_filters)
-            _index.build(base_file.c_str(), base_num);
+        {
+            // Build from the in-memory mmaped buffer so that we respect
+            // data_file.num_points (which may be < num_points_total_ when only
+            // a prefix of the base file is being used). No temp compact file is
+            // needed. NOTE: assumes build_pq_bytes == 0 (in-memory build overload
+            // does not support PQ distance build).
+            diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+            _index.build(mmaped_data_file.buf_as<T>(), base_num, std::vector<TagT>{});
+        }
         else
         {
+            // TODO
+            // NOTE: the filtered path still relies on a path-based build which
+            // reads num_points_total_ from the file header. When
+            // data_file.num_points < num_points_total_ this is not yet supported
+            // here (filtered build is out of scope for this refactor).
             if (universal_label != "")
             { //  indicates no universal label
                 LabelT unv_label_as_num = 0;
                 _index.set_universal_label(unv_label_as_num);
             }
-            _index.build_filtered_index(base_file.c_str(), label_file, base_num);
+            _index.build_filtered_index(data_file.path.c_str(), label_file, base_num);
         }
         _index.save(mem_index_path.c_str());
 
@@ -712,7 +725,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
     Timer timer;
     int num_parts =
-        partition_with_ram_budget<T>(base_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
+        partition_with_ram_budget<T>(data_file.path, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
     diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
     std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
@@ -731,7 +744,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
         std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
 
-        retrieve_shard_data_from_ids<T>(base_file, shard_ids_file, shard_base_file);
+        retrieve_shard_data_from_ids<T>(data_file.path, shard_ids_file, shard_base_file);
 
         std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
 
@@ -1486,20 +1499,17 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
         // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
         timer.reset();
         if (extra_opts.graph.empty() or extra_opts.graph == "vamana") {
-            //build couldn't work only with part of the base file.
-            //If we only need first N points from base, create temporary file, which contains those N points,
-            //otherwise use the original file.
-
-            auto temp_path = index_prefix_path + "_temp_base.fbin";
-            auto temp_data_file = maybe_create_temp_compact_file(data_file, temp_path);
-            diskann::cout << timer.elapsed_seconds_for_step("Creating temp base file") << std::endl;
+            // build_merged_vamana_index now takes the high-level fbin_file_t and
+            // honors data_file.num_points internally, so no temp compact base
+            // file is needed anymore (a partial base is handled via mmaped
+            // buffer + in-memory build).
             timer.reset();
 
             double sampling_rate = 1'000'000 / data_file.num_points;
 
 
             diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
-                                                          temp_data_file.path.c_str(), diskann::Metric::L2, L, R, sampling_rate,
+                                                          data_file, diskann::Metric::L2, L, R, sampling_rate,
                                                           indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
                                                           build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
                                                           labels_to_medoids_path, universal_label, Lf);
@@ -1512,8 +1522,8 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
                                                   .build();
 
             dispatch_index_building<T>(extra_opts, data_file,
-                                    diskann::Metric::L2,
-                                    params, mem_index_path);
+                                       diskann::Metric::L2,
+                                       params, mem_index_path);
         }
         diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
     }
@@ -1747,38 +1757,38 @@ template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint32_t>(co
 
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<float, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<uint8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
 // Label=16_t
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<float, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<uint8_t, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
-    std::string base_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
+    const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
     double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
     size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
     const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);

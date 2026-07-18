@@ -189,11 +189,9 @@ template <typename T, typename TagT, typename LabelT> Index<T, TagT, LabelT>::~I
 }
 
 template <typename T, typename TagT, typename LabelT>
-void Index<T, TagT, LabelT>::init_starters(const char *base_file){
+void Index<T, TagT, LabelT>::init_starters(const T *base_data, size_t num_points){
 
     diskann::Timer timer;
-
-    diskann::mmaped_fbin_file_t mmaped_data_file{base_file};
 
     // bfKnn requires vectorType == queryType, so we need to match types.
     // Vectors are centroids (small), queries are data points (large).
@@ -204,17 +202,17 @@ void Index<T, TagT, LabelT>::init_starters(const char *base_file){
     std::unique_ptr<diskann::float16_t[]> fp16_centers_buf; // temp buffer for center conversion
 
     if constexpr (std::is_same_v<T, float>) {
-        base_vecs = mmaped_data_file.buf_as<float>();
+        base_vecs = base_data;
         data_type = faiss::gpu::DistanceDataType::F32;
     } else if constexpr (std::is_same_v<T, diskann::float16_t>) {
-        base_vecs = mmaped_data_file.buf_as<diskann::float16_t>();
+        base_vecs = base_data;
         data_type = faiss::gpu::DistanceDataType::F16;
     } else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>) {
         // bfKnn_tiling doesn't support int8/uint8 directly, convert to float16
-        size_t n = mmaped_data_file.num_points;
-        size_t d = mmaped_data_file.dim;
+        size_t n = num_points;
+        size_t d = _dim;
         fp16_data_buf = std::make_unique<diskann::float16_t[]>(n * d);
-        T* src = mmaped_data_file.buf_as<T>();
+        const T* src = base_data;
         #pragma omp parallel for
         for (size_t i = 0; i < n * d; i++) {
             fp16_data_buf[i] = static_cast<diskann::float16_t>(src[i]);
@@ -248,8 +246,8 @@ void Index<T, TagT, LabelT>::init_starters(const char *base_file){
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
 
     auto k = _starters_topk;
-    std::vector<float> dist(k * mmaped_data_file.num_points);
-    _base_centroids.resize(k * mmaped_data_file.num_points);
+    std::vector<float> dist(k * num_points);
+    _base_centroids.resize(k * num_points);
 
     faiss::gpu::GpuDistanceParams args;
     args.k = k;
@@ -259,7 +257,7 @@ void Index<T, TagT, LabelT>::init_starters(const char *base_file){
     args.numVectors = centers_num;
     args.queries = base_vecs;
     args.queryType = data_type;
-    args.numQueries = mmaped_data_file.num_points;
+    args.numQueries = num_points;
     args.ignoreOutDistances = true;
     args.outDistances = dist.data();
     args.outIndices = _base_centroids.data();
@@ -1703,6 +1701,8 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
         throw ANNException("ERROR: DO not use this build interface with PQ distance", -1, __FUNCSIG__, __FILE__,
                            __LINE__);
     }
+    if (not _starter_centers_path.empty())
+        init_starters(data, num_points_to_load);
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);
 
@@ -1719,8 +1719,10 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
 template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::build(const char *filename, const size_t num_points_to_load, const std::vector<TagT> &tags)
 {
-    if (not _starter_centers_path.empty())
-        init_starters(filename);
+    if (not _starter_centers_path.empty()) {
+        diskann::mmaped_fbin_file_t mmaped_data_file{filename};
+        init_starters(mmaped_data_file.buf_as<T>(), mmaped_data_file.num_points);
+    }
     // idealy this should call build_filtered_index based on params passed
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);

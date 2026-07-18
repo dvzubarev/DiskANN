@@ -252,7 +252,7 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
 
     std::unordered_map<std::string, LabelT> load_label_map(const std::string &map_file);
 
-    void init_starters(const char *base_file);
+    void init_starters(const T *base_data, size_t num_points);
 
     // Returns the locations of start point and frozen points suitable for use
     // with iterate_to_fixed_point.
