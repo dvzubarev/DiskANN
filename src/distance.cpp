@@ -187,13 +187,29 @@ float ip_float_avx2(const float *a, const float *b, uint32_t size)
     return result;
 }
 
-// ---- fp16 L2 (scalar baseline) ----------------------------------
-// Identical to the historical SlowDistanceL2<float16_t> body; the F16C / native
-// fp16 speedups live in distance_avx512.cpp / distance_avx512_spr.cpp.
+// ---- fp16 L2 (F16C-vectorized baseline) -----------------------
+// Widens 8 fp16 -> 8 fp32 with _mm256_cvtph_ps (F16C, available on every
+// AVX2 CPU since Haswell) and computes the L2 in AVX2 fp32. Scalar tail
+// handles lengths that are not a multiple of 8. -mf16c is part of the project's
+// common-code floor (CMakeLists.txt), so this TU may use F16C intrinsics
+// directly; the higher-ISA paths (native fp16, AVX512_FP16) live in
+// distance_avx512.cpp / distance_avx512_spr.cpp.
 float l2_float16_avx2(const float16_t *a, const float16_t *b, uint32_t length)
 {
-    float result = 0.0f;
-    for (uint32_t i = 0; i < length; i++)
+    __m256 sum = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= length; i += 8)
+    {
+        __m128i ah = _mm_loadu_si128(reinterpret_cast<const __m128i *>(a + i));
+        __m128i bh = _mm_loadu_si128(reinterpret_cast<const __m128i *>(b + i));
+        __m256 av = _mm256_cvtph_ps(ah);
+        __m256 bv = _mm256_cvtph_ps(bh);
+        __m256 d = _mm256_sub_ps(av, bv);
+        sum = _mm256_fmadd_ps(d, d, sum);
+    }
+    float result = _mm256_reduce_add_ps(sum);
+    // Scalar tail (length % 8, in [0, 7]).
+    for (; i < length; i++)
     {
         result += ((float)(a[i] - b[i])) * (a[i] - b[i]);
     }

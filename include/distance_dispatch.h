@@ -12,17 +12,17 @@
 // Each kernel has one implementation per ISA level:
 //
 //   * AVX2 baseline  (`*_avx2`,    defined in src/distance.cpp)
-//     — compiled with -mavx2 -mfma (the project's common-code floor). Always
+//     — compiled with -mavx2 -mfma -mf16c (the project's common-code floor;
+//       -mf16c is universally available on AVX2 CPUs since Haswell). Always
 //       available; the runtime falls back to it on AVX2-only CPUs. The float16
-//       baseline is the scalar loop (F16C is NOT part of the AVX2 baseline
-//       flags, so no conversion intrinsics are usable here).
+//       baseline uses F16C to widen 8 fp16 -> 8 fp32 and compute in fp32.
 //
 //   * AVX512         (`*_avx512`,  defined in src/distance_avx512.cpp)
 //     — compiled with -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw.
 //       512-bit fp32 kernels, plus an F16C-style float16 path that widens 16
 //       fp16 to fp32 with _mm512_cvtph_ps (AVX512F) and computes in fp32. This
-//       is the immediately-useful float16 speedup and works on every AVX512F
-//       CPU (including the Zen 4 dev box).
+//       is a further ~2x over the AVX2+F16C path (16 vs 8 lanes/iter) and works
+//       on every AVX512F CPU (including the Zen 4 dev box).
 //
 //   * AVX512_SPR     (`*_avx512_spr`, defined in src/distance_avx512_spr.cpp)
 //     — compiled with the AVX512 flags above plus -mavx512fp16. Native fp16
