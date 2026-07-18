@@ -309,9 +309,15 @@ else()
     set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g -DDEBUG")
     if (NOT PYBIND)
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG -Ofast")
-        if (NOT PORTABLE)
-            set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native -mtune=native")
-        endif()
+        # NOTE: -march=native is intentionally disabled under dynamic dispatch.
+        # Common code must stay at the AVX2 baseline so the binary runs on any
+        # AVX2+ CPU; -march=native would bake the build host's full ISA (e.g.
+        # AVX512/FP16) into every TU and SIGILL on lesser CPUs. Per-ISA code
+        # lives in dedicated TUs (src/distance_avx512*.cpp) that get their own
+        # -m flags via set_source_files_properties in src/CMakeLists.txt.
+        # if (NOT PORTABLE)
+        #     set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -march=native -mtune=native")
+        # endif()
     else()
         # -Ofast is not supported in a python extension module
         set(CMAKE_CXX_FLAGS_RELEASE "${CMAKE_CXX_FLAGS_RELEASE} -DNDEBUG -fPIC")
