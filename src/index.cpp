@@ -194,13 +194,56 @@ void Index<T, TagT, LabelT>::init_starters(const char *base_file){
     diskann::Timer timer;
 
     diskann::mmaped_fbin_file_t mmaped_data_file{base_file};
-    float* base_vecs = mmaped_data_file.buf();
+
+    // bfKnn requires vectorType == queryType, so we need to match types.
+    // Vectors are centroids (small), queries are data points (large).
+    // Strategy: convert centroids to match data type when needed.
+    const void* base_vecs;
+    faiss::gpu::DistanceDataType data_type;
+    std::unique_ptr<diskann::float16_t[]> fp16_data_buf; // temp buffer for data conversion
+    std::unique_ptr<diskann::float16_t[]> fp16_centers_buf; // temp buffer for center conversion
+
+    if constexpr (std::is_same_v<T, float>) {
+        base_vecs = mmaped_data_file.buf_as<float>();
+        data_type = faiss::gpu::DistanceDataType::F32;
+    } else if constexpr (std::is_same_v<T, diskann::float16_t>) {
+        base_vecs = mmaped_data_file.buf_as<diskann::float16_t>();
+        data_type = faiss::gpu::DistanceDataType::F16;
+    } else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>) {
+        // bfKnn_tiling doesn't support int8/uint8 directly, convert to float16
+        size_t n = mmaped_data_file.num_points;
+        size_t d = mmaped_data_file.dim;
+        fp16_data_buf = std::make_unique<diskann::float16_t[]>(n * d);
+        T* src = mmaped_data_file.buf_as<T>();
+        #pragma omp parallel for
+        for (size_t i = 0; i < n * d; i++) {
+            fp16_data_buf[i] = static_cast<diskann::float16_t>(src[i]);
+        }
+        base_vecs = fp16_data_buf.get();
+        data_type = faiss::gpu::DistanceDataType::F16;
+    } else {
+        static_assert(std::is_same_v<T, float> || std::is_same_v<T, diskann::float16_t> ||
+                      std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>,
+                      "Unsupported data type for init_starters");
+    }
 
     size_t centers_num, centers_dim;
     float* center_vecs;
     std::unique_ptr<float[]> starter_vecs_guard;
     diskann::load_bin<float>(_starter_centers_path, center_vecs, centers_num, centers_dim);
     starter_vecs_guard.reset(center_vecs);
+
+    // bfKnn requires vectorType == queryType.
+    // If data is F16, convert centroids from F32 to F16.
+    const void* vectors_ptr = center_vecs;
+    if (data_type == faiss::gpu::DistanceDataType::F16) {
+        fp16_centers_buf = std::make_unique<diskann::float16_t[]>(centers_num * centers_dim);
+        #pragma omp parallel for
+        for (size_t i = 0; i < centers_num * centers_dim; i++) {
+            fp16_centers_buf[i] = static_cast<diskann::float16_t>(center_vecs[i]);
+        }
+        vectors_ptr = fp16_centers_buf.get();
+    }
 
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
 
@@ -211,9 +254,11 @@ void Index<T, TagT, LabelT>::init_starters(const char *base_file){
     faiss::gpu::GpuDistanceParams args;
     args.k = k;
     args.dims = centers_dim;
-    args.vectors = center_vecs;
+    args.vectors = vectors_ptr;
+    args.vectorType = data_type;
     args.numVectors = centers_num;
     args.queries = base_vecs;
+    args.queryType = data_type;
     args.numQueries = mmaped_data_file.num_points;
     args.ignoreOutDistances = true;
     args.outDistances = dist.data();
