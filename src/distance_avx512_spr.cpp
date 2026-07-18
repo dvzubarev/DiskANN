@@ -9,8 +9,13 @@
 // USE_AVX512 and USE_AVX512_SPR defined. It is selected at runtime only when
 // the host CPU supports AVX512_FP16 (__builtin_cpu_supports("avx512fp16")).
 //
-// Stub for now — implementations land in a subsequent step.
+// Step 4 (deferred): native fp16 kernels (l2_float16_avx512_spr etc.) using
+// _mm512_*_ph intrinsics — 32 fp16 lanes/iter. Until these land, the runtime
+// dispatch routes float16 L2 to the F16C-style AVX512 path
+// (l2_float16_avx512, defined in distance_avx512.cpp) even on SPR boxes; that
+// path already captures the bandwidth + AVX512-fp32 gains. Native fp16 compute
+// (the additional ~2x) is what this TU will add.
 
 #ifdef USE_AVX512_SPR
-// TODO: AVX512_FP16 distance kernels (native half-precision L2 / InnerProduct).
+// TODO (step 4): AVX512_FP16 distance kernels (native half-precision L2 / IP).
 #endif

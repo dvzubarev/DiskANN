@@ -15,12 +15,252 @@
 #include <iostream>
 
 #include "distance.h"
+#include "distance_dispatch.h"
 #include "utils.h"
 #include "logger.h"
 #include "ann_exception.h"
 
 namespace diskann
 {
+
+// ==================================================================
+// Step 2 — AVX2 baseline kernels (free functions).
+//
+// The bodies of the float / float16 Distance subclass methods live here as
+// plain free functions so the runtime dispatch (Step 5) can swap in higher-ISA
+// variants (distance_avx512.cpp / distance_avx512_spr.cpp) without touching
+// the class hierarchy. The class methods below are now one-line wrappers.
+//
+// This TU is compiled at the project's AVX2 floor (-mavx2 -mfma -msse2,
+// -DUSE_AVX2), so only `_mm256_*` intrinsics are used. F16C is NOT enabled at
+// the floor, so the float16 baseline stays scalar (the historical
+// SlowDistanceL2<float16_t> body); the F16C / native-fp16 paths live in the
+// per-ISA TUs.
+// ==================================================================
+
+// ---- fp32 L2 -----------------------------------------------------
+float l2_float_avx2(const float *a, const float *b, uint32_t size)
+{
+#ifndef _WINDOWS
+    a = (const float *)__builtin_assume_aligned(a, 32);
+    b = (const float *)__builtin_assume_aligned(b, 32);
+#endif
+    float result = 0;
+#ifdef USE_AVX2
+    // assume size is divisible by 8
+    uint16_t niters = (uint16_t)(size / 8);
+    __m256 sum = _mm256_setzero_ps();
+    for (uint16_t j = 0; j < niters; j++)
+    {
+        // scope is a[8j:8j+7], b[8j:8j+7]
+        // load a_vec
+        if (j < (niters - 1))
+        {
+            _mm_prefetch((char *)(a + 8 * (j + 1)), _MM_HINT_T0);
+            _mm_prefetch((char *)(b + 8 * (j + 1)), _MM_HINT_T0);
+        }
+        __m256 a_vec = _mm256_load_ps(a + 8 * j);
+        // load b_vec
+        __m256 b_vec = _mm256_load_ps(b + 8 * j);
+        // a_vec - b_vec
+        __m256 tmp_vec = _mm256_sub_ps(a_vec, b_vec);
+
+        sum = _mm256_fmadd_ps(tmp_vec, tmp_vec, sum);
+    }
+
+    // horizontal add sum
+    result = _mm256_reduce_add_ps(sum);
+#else
+#ifndef _WINDOWS
+#pragma omp simd reduction(+ : result) aligned(a, b : 32)
+#endif
+    for (int32_t i = 0; i < (int32_t)size; i++)
+    {
+        result += (a[i] - b[i]) * (a[i] - b[i]);
+    }
+#endif
+    return result;
+}
+
+// ---- fp32 Inner Product -----------------------------------------
+float ip_float_avx2(const float *a, const float *b, uint32_t size)
+{
+    float result = 0;
+
+#ifdef __GNUC__
+#ifdef USE_AVX2
+#define AVX_DOT(addr1, addr2, dest, tmp1, tmp2)                                                                        \
+    tmp1 = _mm256_loadu_ps(addr1);                                                                                     \
+    tmp2 = _mm256_loadu_ps(addr2);                                                                                     \
+    tmp1 = _mm256_mul_ps(tmp1, tmp2);                                                                                  \
+    dest = _mm256_add_ps(dest, tmp1);
+
+    __m256 sum;
+    __m256 l0, l1;
+    __m256 r0, r1;
+    uint32_t D = (size + 7) & ~7U;
+    uint32_t DR = D % 16;
+    uint32_t DD = D - DR;
+    const float *l = (float *)a;
+    const float *r = (float *)b;
+    const float *e_l = l + DD;
+    const float *e_r = r + DD;
+    float unpack[8] __attribute__((aligned(32))) = {0, 0, 0, 0, 0, 0, 0, 0};
+
+    sum = _mm256_loadu_ps(unpack);
+    if (DR)
+    {
+        AVX_DOT(e_l, e_r, sum, l0, r0);
+    }
+
+    for (uint32_t i = 0; i < DD; i += 16, l += 16, r += 16)
+    {
+        AVX_DOT(l, r, sum, l0, r0);
+        AVX_DOT(l + 8, r + 8, sum, l1, r1);
+    }
+    _mm256_storeu_ps(unpack, sum);
+    result = unpack[0] + unpack[1] + unpack[2] + unpack[3] + unpack[4] + unpack[5] + unpack[6] + unpack[7];
+#else
+#ifdef __SSE2__
+#define SSE_DOT(addr1, addr2, dest, tmp1, tmp2)                                                                        \
+    tmp1 = _mm128_loadu_ps(addr1);                                                                                     \
+    tmp2 = _mm128_loadu_ps(addr2);                                                                                     \
+    tmp1 = _mm128_mul_ps(tmp1, tmp2);                                                                                  \
+    dest = _mm128_add_ps(dest, tmp1);
+    __m128 sum;
+    __m128 l0, l1, l2, l3;
+    __m128 r0, r1, r2, r3;
+    uint32_t D = (size + 3) & ~3U;
+    uint32_t DR = D % 16;
+    uint32_t DD = D - DR;
+    const float *l = a;
+    const float *r = b;
+    const float *e_l = l + DD;
+    const float *e_r = r + DD;
+    float unpack[4] __attribute__((aligned(16))) = {0, 0, 0, 0};
+
+    sum = _mm_load_ps(unpack);
+    switch (DR)
+    {
+    case 12:
+        SSE_DOT(e_l + 8, e_r + 8, sum, l2, r2);
+    case 8:
+        SSE_DOT(e_l + 4, e_r + 4, sum, l1, r1);
+    case 4:
+        SSE_DOT(e_l, e_r, sum, l0, r0);
+    default:
+        break;
+    }
+    for (uint32_t i = 0; i < DD; i += 16, l += 16, r += 16)
+    {
+        SSE_DOT(l, r, sum, l0, r0);
+        SSE_DOT(l + 4, r + 4, sum, l1, r1);
+        SSE_DOT(l + 8, r + 8, sum, l2, r2);
+        SSE_DOT(l + 12, r + 12, sum, l3, r3);
+    }
+    _mm_storeu_ps(unpack, sum);
+    result += unpack[0] + unpack[1] + unpack[2] + unpack[3];
+#else
+    float dot0, dot1, dot2, dot3;
+    const float *last = a + size;
+    const float *unroll_group = last - 3;
+
+    /* Process 4 items with each loop for efficiency. */
+    while (a < unroll_group)
+    {
+        dot0 = a[0] * b[0];
+        dot1 = a[1] * b[1];
+        dot2 = a[2] * b[2];
+        dot3 = a[3] * b[3];
+        result += dot0 + dot1 + dot2 + dot3;
+        a += 4;
+        b += 4;
+    }
+    /* Process last 0-3 pixels.  Not needed for standard vector lengths. */
+    while (a < last)
+    {
+        result += *a++ * *b++;
+    }
+#endif
+#endif
+#endif
+    return result;
+}
+
+// ---- fp16 L2 (scalar baseline) ----------------------------------
+// Identical to the historical SlowDistanceL2<float16_t> body; the F16C / native
+// fp16 speedups live in distance_avx512.cpp / distance_avx512_spr.cpp.
+float l2_float16_avx2(const float16_t *a, const float16_t *b, uint32_t length)
+{
+    float result = 0.0f;
+    for (uint32_t i = 0; i < length; i++)
+    {
+        result += ((float)(a[i] - b[i])) * (a[i] - b[i]);
+    }
+    return result;
+}
+
+// ==================================================================
+// Step 5 — Runtime dispatch initializer + wrappers.
+//
+// `pick_*_kernel()` probes the host CPU exactly once with
+// __builtin_cpu_supports and returns the highest-ISA kernel function pointer
+// available. The `*_dispatch` wrappers cache that pointer in a thread-safe
+// static local, so every distance comparison costs a single indirect call and
+// zero CPUID probes.
+//
+// Gating (per AVX512_DISPATCH_PLAN.md):
+//   * fp32 L2 / IP      : avx512f  -> AVX512 fp32, else AVX2.
+//   * fp16 L2            : avx512f  -> F16C-style AVX512 fp32 path, else scalar.
+//                         Native fp16 (avx512fp16) is gated separately and is
+//                         the subject of Step 4 (deferred).
+// We never gate on tier labels ("SPR" etc.), only on CPUID feature bits, so
+// Zen 4 (avx512f but no avx512fp16) safely takes the AVX512 path without
+// SIGILL'ing on a native-fp16 instruction.
+// ==================================================================
+L2FloatKernel pick_l2_float_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return l2_float_avx512;
+    return l2_float_avx2;
+}
+
+IPFloatKernel pick_ip_float_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return ip_float_avx512;
+    return ip_float_avx2;
+}
+
+L2Float16Kernel pick_l2_float16_kernel()
+{
+    // NOTE: avx512fp16 (native fp16, Step 4) is intentionally NOT gated here
+    // yet — the native kernel l2_float16_avx512_spr is unimplemented. Until it
+    // lands, SPR boxes use the F16C-style AVX512 fp32 path
+    // (l2_float16_avx512), which already captures the bandwidth + AVX512-fp32
+    // gains and is correct on every AVX512F CPU.
+    if (__builtin_cpu_supports("avx512f"))
+        return l2_float16_avx512;
+    return l2_float16_avx2;
+}
+
+float l2_float_dispatch(const float *a, const float *b, uint32_t size)
+{
+    static const L2FloatKernel kernel = pick_l2_float_kernel();
+    return kernel(a, b, size);
+}
+
+float ip_float_dispatch(const float *a, const float *b, uint32_t size)
+{
+    static const IPFloatKernel kernel = pick_ip_float_kernel();
+    return kernel(a, b, size);
+}
+
+float l2_float16_dispatch(const float16_t *a, const float16_t *b, uint32_t length)
+{
+    static const L2Float16Kernel kernel = pick_l2_float16_kernel();
+    return kernel(a, b, length);
+}
 
 //
 // Base Class Implementatons
@@ -176,58 +416,30 @@ float DistanceL2UInt8::compare(const uint8_t *a, const uint8_t *b, uint32_t size
 #ifndef _WINDOWS
 float DistanceL2Float::compare(const float *a, const float *b, uint32_t size) const
 {
-    a = (const float *)__builtin_assume_aligned(a, 32);
-    b = (const float *)__builtin_assume_aligned(b, 32);
+    return l2_float_dispatch(a, b, size);
+}
 #else
 float DistanceL2Float::compare(const float *a, const float *b, uint32_t size) const
 {
-#endif
-
-    float result = 0;
-#ifdef USE_AVX2
-    // assume size is divisible by 8
-    uint16_t niters = (uint16_t)(size / 8);
-    __m256 sum = _mm256_setzero_ps();
-    for (uint16_t j = 0; j < niters; j++)
-    {
-        // scope is a[8j:8j+7], b[8j:8j+7]
-        // load a_vec
-        if (j < (niters - 1))
-        {
-            _mm_prefetch((char *)(a + 8 * (j + 1)), _MM_HINT_T0);
-            _mm_prefetch((char *)(b + 8 * (j + 1)), _MM_HINT_T0);
-        }
-        __m256 a_vec = _mm256_load_ps(a + 8 * j);
-        // load b_vec
-        __m256 b_vec = _mm256_load_ps(b + 8 * j);
-        // a_vec - b_vec
-        __m256 tmp_vec = _mm256_sub_ps(a_vec, b_vec);
-
-        sum = _mm256_fmadd_ps(tmp_vec, tmp_vec, sum);
-    }
-
-    // horizontal add sum
-    result = _mm256_reduce_add_ps(sum);
-#else
-#ifndef _WINDOWS
-#pragma omp simd reduction(+ : result) aligned(a, b : 32)
-#endif
-    for (int32_t i = 0; i < (int32_t)size; i++)
-    {
-        result += (a[i] - b[i]) * (a[i] - b[i]);
-    }
-#endif
-    return result;
+    return l2_float_dispatch(a, b, size);
 }
+#endif
 
 template <typename T> float SlowDistanceL2<T>::compare(const T *a, const T *b, uint32_t length) const
 {
-    float result = 0.0f;
-    for (uint32_t i = 0; i < length; i++)
+    if constexpr (std::is_same_v<T, diskann::float16_t>)
     {
-        result += ((float)(a[i] - b[i])) * (a[i] - b[i]);
+        return l2_float16_dispatch(a, b, length);
     }
-    return result;
+    else
+    {
+        float result = 0.0f;
+        for (uint32_t i = 0; i < length; i++)
+        {
+            result += ((float)(a[i] - b[i])) * (a[i] - b[i]);
+        }
+        return result;
+    }
 }
 
 #ifdef _WINDOWS
@@ -305,6 +517,15 @@ template <typename T> float DistanceInnerProduct<T>::inner_product(const T *a, c
         diskann::cerr << "ERROR: Inner Product only defined for float currently." << std::endl;
         throw diskann::ANNException("ERROR: Inner Product only defined for float currently.", -1, __FUNCSIG__, __FILE__,
                                     __LINE__);
+    }
+
+    // Route the float specialization through the dynamic dispatch so AVX512
+    // (and later AVX512_FP16) kernels are picked when the host CPU supports
+    // them. The generic AVX2/SSE/scalar fallback below is kept for any other
+    // floating-point instantiation that does not have a dedicated kernel.
+    if constexpr (std::is_same_v<T, float>)
+    {
+        return ip_float_dispatch(a, b, size);
     }
 
     float result = 0;
@@ -521,44 +742,8 @@ template <typename T> float DistanceFastL2<T>::norm(const T *a, uint32_t size) c
 
 float AVXDistanceInnerProductFloat::compare(const float *a, const float *b, uint32_t size) const
 {
-    float result = 0.0f;
-#define AVX_DOT(addr1, addr2, dest, tmp1, tmp2)                                                                        \
-    tmp1 = _mm256_loadu_ps(addr1);                                                                                     \
-    tmp2 = _mm256_loadu_ps(addr2);                                                                                     \
-    tmp1 = _mm256_mul_ps(tmp1, tmp2);                                                                                  \
-    dest = _mm256_add_ps(dest, tmp1);
-
-    __m256 sum;
-    __m256 l0, l1;
-    __m256 r0, r1;
-    uint32_t D = (size + 7) & ~7U;
-    uint32_t DR = D % 16;
-    uint32_t DD = D - DR;
-    const float *l = (float *)a;
-    const float *r = (float *)b;
-    const float *e_l = l + DD;
-    const float *e_r = r + DD;
-#ifndef _WINDOWS
-    float unpack[8] __attribute__((aligned(32))) = {0, 0, 0, 0, 0, 0, 0, 0};
-#else
-    __declspec(align(32)) float unpack[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-#endif
-
-    sum = _mm256_loadu_ps(unpack);
-    if (DR)
-    {
-        AVX_DOT(e_l, e_r, sum, l0, r0);
-    }
-
-    for (uint32_t i = 0; i < DD; i += 16, l += 16, r += 16)
-    {
-        AVX_DOT(l, r, sum, l0, r0);
-        AVX_DOT(l + 8, r + 8, sum, l1, r1);
-    }
-    _mm256_storeu_ps(unpack, sum);
-    result = unpack[0] + unpack[1] + unpack[2] + unpack[3] + unpack[4] + unpack[5] + unpack[6] + unpack[7];
-
-    return -result;
+    // Distance convention: return the negation of the inner product.
+    return -ip_float_dispatch(a, b, size);
 }
 
 uint32_t AVXNormalizedCosineDistanceFloat::post_normalization_dimension(uint32_t orig_dimension) const

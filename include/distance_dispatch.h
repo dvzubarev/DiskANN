@@ -1,0 +1,86 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT license.
+
+#pragma once
+
+#include <cstdint>
+
+#include "fp16_type.h"
+
+// Dynamic-dispatch declarations for the float / float16 distance kernels.
+//
+// Each kernel has one implementation per ISA level:
+//
+//   * AVX2 baseline  (`*_avx2`,    defined in src/distance.cpp)
+//     — compiled with -mavx2 -mfma (the project's common-code floor). Always
+//       available; the runtime falls back to it on AVX2-only CPUs. The float16
+//       baseline is the scalar loop (F16C is NOT part of the AVX2 baseline
+//       flags, so no conversion intrinsics are usable here).
+//
+//   * AVX512         (`*_avx512`,  defined in src/distance_avx512.cpp)
+//     — compiled with -mavx512f -mavx512cd -mavx512vl -mavx512dq -mavx512bw.
+//       512-bit fp32 kernels, plus an F16C-style float16 path that widens 16
+//       fp16 to fp32 with _mm512_cvtph_ps (AVX512F) and computes in fp32. This
+//       is the immediately-useful float16 speedup and works on every AVX512F
+//       CPU (including the Zen 4 dev box).
+//
+//   * AVX512_SPR     (`*_avx512_spr`, defined in src/distance_avx512_spr.cpp)
+//     — compiled with the AVX512 flags above plus -mavx512fp16. Native fp16
+//       arithmetic, 32 fp16 lanes/iter. Selected only when the host CPU
+//       reports avx512fp16. (Kernel implementations land in a later step;
+//       until then the dispatch does not route to this level.)
+//
+// The dispatch initializer (src/distance.cpp, `pick_*_kernel`) selects the
+// highest available kernel once via __builtin_cpu_supports and exposes
+// thin dispatch wrappers (`*_dispatch`) that indirect through a static
+// function pointer — so per-comparison overhead is a single indirect call,
+// never a CPUID probe.
+
+namespace diskann
+{
+
+// ------------------------------------------------------------------
+// Kernel typedefs.
+// ------------------------------------------------------------------
+using L2FloatKernel = float (*)(const float *a, const float *b, uint32_t size);
+using IPFloatKernel = float (*)(const float *a, const float *b, uint32_t size);
+using L2Float16Kernel = float (*)(const float16_t *a, const float16_t *b, uint32_t length);
+
+// ------------------------------------------------------------------
+// AVX2 baseline kernels (src/distance.cpp). Always linked; the fallback.
+// ------------------------------------------------------------------
+float l2_float_avx2(const float *a, const float *b, uint32_t size);
+float ip_float_avx2(const float *a, const float *b, uint32_t size);
+// Scalar loop — the historical SlowDistanceL2<float16_t> body, unchanged.
+float l2_float16_avx2(const float16_t *a, const float16_t *b, uint32_t length);
+
+// ------------------------------------------------------------------
+// AVX512 kernels (src/distance_avx512.cpp). 512-bit fp32 + F16C-style fp16.
+// ------------------------------------------------------------------
+float l2_float_avx512(const float *a, const float *b, uint32_t size);
+float ip_float_avx512(const float *a, const float *b, uint32_t size);
+float l2_float16_avx512(const float16_t *a, const float16_t *b, uint32_t length);
+
+// ------------------------------------------------------------------
+// AVX512_SPR kernels (src/distance_avx512_spr.cpp). Native fp16 math.
+// Declared for completeness; not yet implemented or selected by dispatch.
+// ------------------------------------------------------------------
+float l2_float16_avx512_spr(const float16_t *a, const float16_t *b, uint32_t length);
+
+// ------------------------------------------------------------------
+// Dispatch initializer + wrappers (src/distance.cpp).
+//
+// `pick_*_kernel()` probes the host CPU once and returns the selected kernel
+// function pointer. The `*_dispatch` wrappers cache that pointer in a
+// thread-safe static local, so every call costs one indirect call and zero
+// CPUID probes. Call sites are the Distance subclass `compare` methods.
+// ------------------------------------------------------------------
+L2FloatKernel pick_l2_float_kernel();
+IPFloatKernel pick_ip_float_kernel();
+L2Float16Kernel pick_l2_float16_kernel();
+
+float l2_float_dispatch(const float *a, const float *b, uint32_t size);
+float ip_float_dispatch(const float *a, const float *b, uint32_t size);
+float l2_float16_dispatch(const float16_t *a, const float16_t *b, uint32_t length);
+
+} // namespace diskann
