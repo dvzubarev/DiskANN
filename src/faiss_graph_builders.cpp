@@ -133,8 +133,16 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
     double peak_usage_mem_b = mf - ( 2ul << 30 );
     //see https://docs.rapids.ai/api/cuvs/stable/indexes/cagra/#build-peak-memory-usage
     size_t max_intermediate_degree =(peak_usage_mem_b / (double) num_vecs - 4) / (sizeof(uint32_t) + 1);
-    // size_t temp_inter = std::min(3 * params.max_degree, params.max_occlusion_size);
-    size_t temp_inter = params.max_occlusion_size;
+    // intermediate_graph_degree controls nn-descent's internal candidate set
+    // during KNN-graph construction. cuvs's own default is 128 and the
+    // nn-descent docs recommend intermediate_graph_degree >= 1.5 *
+    // graph_degree. Prefer an explicit override if provided, otherwise a
+    // cagra-aware default.
+    //
+    // ceil(1.5 * max_degree) via integer math: (3*R + 1) / 2.
+    size_t temp_inter = opts.graph_cagra_intermediate_graph_degree > 0
+        ? opts.graph_cagra_intermediate_graph_degree
+        : std::max<size_t>(128, (3 * params.max_degree + 1) / 2);
     index_params.intermediate_graph_degree = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
 
     diskann::cout << "Cagra: free mem MiB"<<mf/1024/1024<<"  guarantee_connectivity="<<index_params.guarantee_connectivity

@@ -86,6 +86,7 @@ struct disk_builder_extra_opts_t{
     std::string graph_cagra_build_type = "nndescent";
     bool graph_cagra_ensure_conn = false;
     uint32_t graph_cagra_nndescent_iters = 30;
+    uint32_t graph_cagra_intermediate_graph_degree = 0;
     uint32_t graph_cagra_ivfpq_nprobes = 0;
     uint32_t graph_cagra_ivfpq_pq_dim = 0;
     uint32_t graph_cagra_ivfpq_nlists = 0;

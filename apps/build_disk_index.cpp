@@ -74,7 +74,7 @@ int main(int argc, char **argv)
                                        "Speed up some building steps using gpu. ");
         optional_configs.add_options()("graph_max_candidates_size",
                                        po::value<uint32_t>(&extra_opts.graph_max_candidates_size)->default_value(extra_opts.graph_max_candidates_size),
-                                       "For vamana/hnsw it is max_occlusion_size, for cagra it is intermediate_degree.");
+                                       "For vamana/hnsw it is max_occlusion_size.");
         optional_configs.add_options()("graph_nsg_query_mem_limit",
                                        po::value<size_t>(&extra_opts.graph_nsg_query_mem_limit)->default_value(extra_opts.graph_nsg_query_mem_limit),
                                        "When graph_nsg_use_gpu is true, set limit to the memory usage by query vectors.");
@@ -108,6 +108,11 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_cagra_nndescent_iters",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_nndescent_iters)->default_value(extra_opts.graph_cagra_nndescent_iters),
                                        "This flag has effect when cagra build type == nndescent. Number of iterations of nndescent method."),
+        optional_configs.add_options()("graph_cagra_intermediate_graph_degree",
+                                       po::value<uint32_t>(&extra_opts.graph_cagra_intermediate_graph_degree)->default_value(extra_opts.graph_cagra_intermediate_graph_degree),
+                                       "This flag has effect when cagra build type == nndescent. Overrides nn-descent intermediate_graph_degree. "
+                                       "If 0 (default), use a cagra-aware default of max(128, ceil(1.5*R)) which matches cuvs's default and "
+                                       "stays above the nn-descent recommended floor of 1.5 * graph_degree."),
         optional_configs.add_options()("graph_vamana_gpu_max_fraction",
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
