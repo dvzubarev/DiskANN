@@ -1,16 +1,16 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
-// AVX512_SPR (Sapphire Rapids / Zen 5) specialization of the float16 L2
-// kernel, using native FP16 arithmetic via AVX512_FP16.
+// AVX512_FP16 specialization of the float16 L2 kernel, using native FP16
+// arithmetic via the AVX512_FP16 ISA extension.
 //
 // This translation unit is compiled with -mavx512f -mavx512cd -mavx512vl
 // -mavx512dq -mavx512bw -mavx512fp16 (see src/CMakeLists.txt) and both
 // USE_AVX512 and USE_AVX512_SPR defined. It is selected at runtime only when
 // the host CPU supports AVX512_FP16 (__builtin_cpu_supports("avx512fp16")).
-// The dispatch gates on the avx512fp16 CPUID bit specifically, never on
-// avx512f alone: Zen 4 has avx512f but no avx512fp16 and would SIGILL on a
-// native fp16 instruction.
+// The dispatch gates on the avx512fp16 CPUID bit, never on avx512f alone:
+// some AVX512 CPUs lack avx512fp16, and dispatching them to a native-fp16
+// kernel would SIGILL.
 //
 // l2_float16_avx512_spr: 32 fp16 lanes/iter via _mm512_loadu_ph /
 // _mm512_sub_ph / _mm512_fmadd_ph, with a masked tail so any length (not only

@@ -13,10 +13,10 @@
 //
 //   * An F16C-style float16 L2 kernel (l2_float16_avx512): load 16 fp16, widen
 //     to fp32 with `_mm512_cvtph_ps` (an AVX512F intrinsic — no -mf16c flag
-//     needed), compute the L2 in fp32, reduce. Works on every AVX512F CPU,
-//     including the Zen 4 dev box. This is the immediately-useful fp16 speedup;
-//     native fp16 arithmetic (32 lanes/iter, AVX512_FP16) lives in
-//     distance_avx512_spr.cpp and is selected only on Sapphire Rapids / Zen 5.
+//     needed), compute the L2 in fp32, reduce. Works on every AVX512F CPU.
+//     This is the immediately-useful fp16 speedup; native fp16 arithmetic
+//     (32 lanes/iter, AVX512_FP16) lives in distance_avx512_spr.cpp and is
+//     selected only on CPUs that report avx512fp16.
 //
 // Kernels are free functions declared in include/distance_dispatch.h and
 // selected at runtime by the dispatch initializer in distance.cpp.

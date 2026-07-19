@@ -22,12 +22,12 @@
 //       512-bit fp32 kernels, plus an F16C-style float16 path that widens 16
 //       fp16 to fp32 with _mm512_cvtph_ps (AVX512F) and computes in fp32. This
 //       is a further ~2x over the AVX2+F16C path (16 vs 8 lanes/iter) and works
-//       on every AVX512F CPU (including the Zen 4 dev box).
+//       on every AVX512F CPU.
 //
 //   * AVX512_SPR     (`*_avx512_spr`, defined in src/distance_avx512_spr.cpp)
 //     — compiled with the AVX512 flags above plus -mavx512fp16. Native fp16
 //       arithmetic, 32 fp16 lanes/iter. Selected only when the host CPU
-//       reports avx512fp16 (Sapphire Rapids / Zen 5).
+//       reports avx512fp16.
 //
 // The dispatch initializer (src/distance.cpp, `pick_*_kernel`) selects the
 // highest available kernel once via __builtin_cpu_supports and exposes

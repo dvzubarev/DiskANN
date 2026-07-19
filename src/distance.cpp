@@ -24,18 +24,18 @@ namespace diskann
 {
 
 // ==================================================================
-// Step 2 — AVX2 baseline kernels (free functions).
+// AVX2 baseline kernels (free functions).
 //
 // The bodies of the float / float16 Distance subclass methods live here as
-// plain free functions so the runtime dispatch (Step 5) can swap in higher-ISA
+// plain free functions so the runtime dispatch can swap in higher-ISA
 // variants (distance_avx512.cpp / distance_avx512_spr.cpp) without touching
 // the class hierarchy. The class methods below are now one-line wrappers.
 //
-// This TU is compiled at the project's AVX2 floor (-mavx2 -mfma -msse2,
-// -DUSE_AVX2), so only `_mm256_*` intrinsics are used. F16C is NOT enabled at
-// the floor, so the float16 baseline stays scalar (the historical
-// SlowDistanceL2<float16_t> body); the F16C / native-fp16 paths live in the
-// per-ISA TUs.
+// This TU is compiled at the project's AVX2 floor (-mavx2 -mfma -mf16c
+// -msse2, -DUSE_AVX2), so only `_mm256_*` and F16C intrinsics are used. The
+// float16 baseline (l2_float16_avx2) widens 8 fp16 -> 8 fp32 via F16C and
+// computes in AVX2 fp32; higher-ISA fp16 paths (AVX512 F16C-style, native
+// AVX512_FP16) live in the per-ISA TUs.
 // ==================================================================
 
 // ---- fp32 L2 -----------------------------------------------------
@@ -266,7 +266,8 @@ float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size)
 }
 
 // ==================================================================
-// Step 5 — Runtime dispatch initializer + wrappers.
+// ==================================================================
+// Runtime dispatch initializer + wrappers.
 //
 // `pick_*_kernel()` probes the host CPU exactly once with
 // __builtin_cpu_supports and returns the highest-ISA kernel function pointer
@@ -274,14 +275,15 @@ float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size)
 // static local, so every distance comparison costs a single indirect call and
 // zero CPUID probes.
 //
-// Gating (per AVX512_DISPATCH_PLAN.md):
+// Gating — always on CPUID feature bits, never on tier labels:
 //   * fp32 L2 / IP : avx512f    -> AVX512 fp32, else AVX2.
-//   * fp16 L2       : avx512fp16 -> native AVX512_FP16 (SPR/Zen 5, 32 fp16
-//                  lanes/iter, no fp32 widening); else avx512f -> the
-//                  F16C-style AVX512 fp32 path; else the AVX2+F16C baseline.
-// We never gate on tier labels ("SPR" etc.), only on CPUID feature bits, so
-// Zen 4 (avx512f but no avx512fp16) safely takes the AVX512 fp32 path without
-// SIGILL'ing on a native-fp16 instruction.
+//   * fp16 L2       : avx512fp16 -> native AVX512_FP16 (32 fp16 lanes/iter,
+//                  no fp32 widening); else avx512f -> the F16C-style AVX512
+//                  fp32 path; else the AVX2+F16C baseline.
+// Gating the fp16 path on avx512f alone would be unsound: some AVX512 CPUs
+// lack avx512fp16, and dispatching them to a native-fp16 kernel would SIGILL.
+// Gating on the avx512fp16 bit instead lets such CPUs fall through to the
+// AVX512 fp32 path, which is correct on every AVX512F CPU.
 // ==================================================================
 L2FloatKernel pick_l2_float_kernel()
 {
@@ -299,12 +301,12 @@ IPFloatKernel pick_ip_float_kernel()
 
 L2Float16Kernel pick_l2_float16_kernel()
 {
-    // Native fp16 (AVX512_FP16, Step 4) is the highest tier: 32 fp16 lanes/iter
-    // via _mm512_*_ph with no fp32 widening. Gated on the avx512fp16 CPUID bit
-    // specifically — Zen 4 has avx512f but NOT avx512fp16, so gating on
-    // avx512f alone would route Zen 4 to a kernel that SIGILLs. Boxes without
-    // avx512fp16 fall through to the F16C-style AVX512 fp32 path (correct on
-    // every AVX512F CPU) or the AVX2+F16C baseline.
+    // Native fp16 (AVX512_FP16) is the highest tier: 32 fp16 lanes/iter via
+    // _mm512_*_ph with no fp32 widening. Gated on the avx512fp16 CPUID bit —
+    // not avx512f, because some AVX512 CPUs lack avx512fp16 and would SIGILL
+    // on a native-fp16 instruction. Boxes without avx512fp16 fall through to
+    // the F16C-style AVX512 fp32 path (correct on every AVX512F CPU) or the
+    // AVX2+F16C baseline.
     if (__builtin_cpu_supports("avx512fp16"))
         return l2_float16_avx512_spr;
     if (__builtin_cpu_supports("avx512f"))
