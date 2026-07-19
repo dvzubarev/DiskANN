@@ -45,13 +45,14 @@
             pkgs.llvmPackages.libllvm
             pkgs.gdb
             pkgs.cudaPackages.cuda_sanitizer_api
+            pkgs.perf
           ];
 
           shellHook = ''
           export OMP_PATH=${pkgs.mkl}/lib
           export MKL_PREFIX=${pkgs.mkl}
           export PATH=$(pwd)/build/apps:$(pwd)/build/apps/utils:$PATH
-          export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/nvidia/current/:$LD_LIBRARY_PATH
+          export LD_LIBRARY_PATH=/usr/lib/x86_64-linux-gnu/nvidia/current/:/nix/var/nix/nvidia/current:$LD_LIBRARY_PATH
           export PYTHONPATH=$(pwd):$PYTHONPATH
 
           echo "%compile_commands.json" > .ccls
