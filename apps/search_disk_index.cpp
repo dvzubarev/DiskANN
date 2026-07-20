@@ -114,27 +114,14 @@ void alloc_on_gpu(void** on_dev_ptr, float* data, size_t sz){
 // * Batched search
 
 template <typename T,  typename CT = T, typename LabelT = uint32_t>
-class BatchedSearch
-{
-public:
-
-    template <class... KW>
-    BatchedSearch(KW&&...){
-        throw diskann::ANNException("For batched queries only float type is supported", -1);
-    }
-    template <class... KW>
-    void search(KW&&...){}
-};
-
-template <>
-class BatchedSearch<float, float, uint32_t>{
+class BatchedSearch{
     using starter_idxs_t = std::vector<int64_t>;
 
 public:
     BatchedSearch(faiss::IndexFlatCodes* storage,
                   starters_t&& starters,
                   const search_disk_extra_opts& opts,
-                  const float* query,
+                  const T* query,
                   size_t query_num,
                   size_t dim,
                   diskann::QueryStats* stats):
@@ -151,6 +138,16 @@ public:
                       cbs_on_dev_ptr_(nullptr)
 
     {
+        if constexpr(std::is_same_v<float, T>){
+            query_float_ = query;
+        }else{
+            query_float_guard_ = std::make_unique<float[]>(query_num * dim);
+            #pragma omp parallel for
+            for (size_t i = 0; i < query_num * dim; i++) {
+                query_float_guard_[i] = static_cast<float>(query[i]);
+            }
+            query_float_ = query_float_guard_.get();
+        }
         for (auto i=0; i < max_lut_slots_; ++i)
             free_precomp_slots_.push(i);
 
@@ -170,7 +167,7 @@ public:
 
             if (!opts.precompute_on_gpu)
                 precompute_func_ = [this, iaq](size_t i0, size_t i1, float* lut){
-                    iaq->aq->compute_LUT(i1 - i0, query_ + (i0 * query_dim_), lut);
+                    iaq->aq->compute_LUT(i1 - i0, query_float_ + (i0 * query_dim_), lut);
                 };
             else{
                 device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
@@ -188,7 +185,7 @@ public:
                     args.dims = query_dim_;
                     args.vectors = cbs_on_dev_ptr_;
                     args.numVectors = NCb_;
-                    args.queries = query_ + i0 * query_dim_;
+                    args.queries = query_float_ + i0 * query_dim_;
                     args.numQueries = i1 - i0;
                     args.outDistances = lut;
                     args.device = device_;
@@ -287,7 +284,7 @@ public:
         args.dims = query_dim_;
         args.vectors = starters_on_dev_ptr_;
         args.numVectors = starters_num_;
-        args.queries = query_ + i0 * query_dim_;
+        args.queries = query_float_ + i0 * query_dim_;
         args.numQueries = i1 - i0;
         args.outDistances = starter_dists_slots_[precomp_slot].data();
         args.outIndices = starter_idxs_slots_[precomp_slot].data();
@@ -349,7 +346,7 @@ public:
     }
 
 
-    void search(diskann::PQFlashIndex<float, float, uint32_t>* flash_index,
+    void search(diskann::PQFlashIndex<T, CT, LabelT>* flash_index,
                 uint32_t L, uint32_t SL,
                 const uint32_t recall_at,
                 uint32_t optimized_beamwidth,
@@ -421,7 +418,9 @@ public:
     search_disk_extra_opts opts_;
     uint32_t batch_size_;
 
-    const float* query_;
+    const T* query_;
+    const float* query_float_;
+    std::unique_ptr<float[]> query_float_guard_;
     size_t query_num_;
     size_t query_dim_;
     diskann::QueryStats* stats_;
