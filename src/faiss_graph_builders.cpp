@@ -19,16 +19,27 @@
 
 
 
+#include <cstdint>
 #include <memory>
+#include <type_traits>
 
 namespace diskann{
 
-// CUVS uses CUDA 'half' (__half) for fp16. diskann::float16_t has the same
-// 2-byte IEEE-754 binary16 layout, so a reinterpret_cast is safe for
-// passing raw buffers into CUVS.
-static_assert(sizeof(diskann::float16_t) == sizeof(half), "float16 size mismatch");
+// CUVS uses CUDA 'half' (__half) for fp16. diskann::float16_t (_Float16) is a
+// distinct type with the same 2-byte IEEE-754 binary16 layout, so a
+// reinterpret_cast is safe for handing raw buffers to CUVS: cuvs only uses the
+// pointer to feed cudaMemcpy (raw byte copy) into device memory, and the host
+// never reads through the half* pointer.
+static_assert(sizeof(diskann::float16_t) == sizeof(half),  "float16 size mismatch");
+static_assert(alignof(diskann::float16_t) == alignof(half), "float16 alignment mismatch");
+static_assert(std::is_trivially_copyable_v<half>,
+             "cuvs half must be trivially copyable (required for cudaMemcpy)");
+static_assert(std::is_trivially_copyable_v<diskann::float16_t>,
+             "diskann::float16_t must be trivially copyable");
+static_assert(std::is_standard_layout_v<half>,
+             "cuvs half must be standard-layout (no ABI padding/vptr)");
 
-namespace detail {
+namespace detail{
     template <typename T>
     struct cuvs_fp16_helper {
         using type = T;
@@ -142,8 +153,19 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
     // ceil(1.5 * max_degree) via integer math: (3*R + 1) / 2.
     size_t temp_inter = opts.graph_cagra_intermediate_graph_degree > 0
         ? opts.graph_cagra_intermediate_graph_degree
-        : std::max<size_t>(128, (3 * params.max_degree + 1) / 2);
-    index_params.intermediate_graph_degree = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
+        : std::max<size_t>(128, (3 * (size_t)params.max_degree + 1) / 2);
+    // Clamp to at least 8 so a tight-GPU-memory situation cannot drive the
+    // intermediate graph degree to 0 (which would break nn-descent / ivf-pq
+    // graph building). 8 is the smallest multiple-of-8 ROUND_DOWN can produce.
+    size_t chosen_inter = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
+    if (chosen_inter < 8) {
+        throw std::runtime_error(
+            "FaissIndexBuilding:cagra: too little free GPU memory ("
+            + std::to_string(mf / (1024 * 1024)) + " MiB free) to choose a valid "
+            "intermediate_graph_degree (max_intermediate_degree="
+            + std::to_string(max_intermediate_degree) + ").");
+    }
+    index_params.intermediate_graph_degree = chosen_inter;
 
     diskann::cout << "Cagra: free mem MiB"<<mf/1024/1024<<"  guarantee_connectivity="<<index_params.guarantee_connectivity
     <<", graph_degree="<<params.max_degree<<std::endl;
@@ -207,8 +229,20 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
 
         entry_point = calculate_medoid(vecs, num_vecs, dim);
 
-        assert (num_vecs == index.size());
-        assert (params.max_degree == index.graph_degree());
+        if (num_vecs != index.size()) {
+            throw std::runtime_error(
+                "FaissIndexBuilding:cagra: built index size ("
+                + std::to_string(index.size())
+                + ") does not match input num_vecs ("
+                + std::to_string(num_vecs) + ")");
+        }
+        if (params.max_degree != index.graph_degree()) {
+            throw std::runtime_error(
+                "FaissIndexBuilding:cagra: built graph_degree ("
+                + std::to_string(index.graph_degree())
+                + ") does not match params.max_degree ("
+                + std::to_string(params.max_degree) + ")");
+        }
         for (size_t i = 0; i < num_vecs; i++) {
             for (size_t j = 0; j < params.max_degree; j++) {
                 auto nn = graph(i, j);
