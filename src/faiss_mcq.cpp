@@ -110,6 +110,7 @@ int train_mcq(float* train_data,
 
 }
 
+template<class T>
 int encode_vecs_with_mcq(const fbin_file_t& data_file,
                          const std::string &mcq_path,
                          const std::string &mcq_compressed_vectors_path,
@@ -157,7 +158,9 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
         block_size = 10000;
     }
 
-    std::vector<float> block_data_float(block_size * data_file.dim);
+    std::unique_ptr<T[]> block_data_T = std::make_unique<T[]>(block_size * data_file.dim);
+    std::unique_ptr<float[]> block_data_float = std::make_unique<float[]>(block_size * data_file.dim);
+
 
     size_t num_blocks = DIV_ROUND_UP(data_file.num_points, block_size);
 
@@ -167,8 +170,8 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
         size_t end_id = (std::min)((block + 1) * block_size, data_file.num_points);
         size_t cur_blk_size = end_id - start_id;
 
-        preader->read((char *)(block_data_float.data()), sizeof(float) * (cur_blk_size * data_file.dim));
-        // diskann::convert_types<T, float>(block_data_T.get(), block_data_tmp.get(), cur_blk_size, dim);
+        preader->read((char *)(block_data_T.get()), sizeof(T) * (cur_blk_size * data_file.dim));
+        diskann::convert_types<T, float>(block_data_T.get(), block_data_float.get(), cur_blk_size, data_file.dim);
 
         diskann::cout << "Processing points  [" << start_id << ", " << end_id << ").." << std::flush;
 
@@ -177,7 +180,7 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
                 block_data_float[p * data_file.dim + d] -= centroid[d];
             }
         }
-        index->add(cur_blk_size, block_data_float.data());
+        index->add(cur_blk_size, block_data_float.get());
 
         diskann::cout << ".done." << std::endl;
     }
@@ -242,7 +245,7 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
         diskann::cout << "Skip Training with predefined pivots in: " << mcq_path << std::endl;
     }
     if (work_mode & WM_ENCODE_BASE) {
-        encode_vecs_with_mcq(data_file, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
+        encode_vecs_with_mcq<T>(data_file, mcq_path, mcq_compressed_vectors_path, faiss_factory_str);
     }
 
 

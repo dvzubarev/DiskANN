@@ -1483,10 +1483,7 @@ int build_disk_index(const char *dataFilePath, const char *indexFilePath, const 
     diskann::cout << timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
 
     if(extra_opts.work_mode & WM_TRAIN_STARTERS and extra_opts.create_n_starters > 0){
-        if (not std::is_same<T, float>::value){
-            throw diskann::ANNException("For now starters are only supported for floats.", -1);
-        }
-        train_starters(data_file, center_vecs_path, diskann::Metric::L2, extra_opts);
+        train_starters<T>(data_file, center_vecs_path, diskann::Metric::L2, extra_opts);
         diskann::cout << timer.elapsed_seconds_for_step("train starters") << std::endl;
     }
 

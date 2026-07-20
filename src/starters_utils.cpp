@@ -29,16 +29,32 @@ namespace diskann{
 
 // * Cluster code
 
-void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
-                      const diskann::Metric compareMetric,
-                      const disk_builder_extra_opts_t& opts,
-                      const std::string& out_file,
-                      bool use_gpu = true)
+template <typename T>
+void faiss_clusterize(T* vecs, size_t num_train, uint32_t dim,
+                     const diskann::Metric compareMetric,
+                     const disk_builder_extra_opts_t& opts,
+                     const std::string& out_file,
+                     bool use_gpu = true)
 {
     if (compareMetric == diskann::Metric::INNER_PRODUCT){
         throw std::runtime_error("FaissClusterize: Inner_product is not supported for now!");
     }
     diskann::cout << "Clusterize (spherical? "<<opts.starters_clust_spherical<<") " << num_train << " vecs ("<< dim<<" dim) using faiss K-means." << std::endl;
+
+    // faiss::Clustering::train only accepts float* — convert the (possibly
+    // narrower) on-disk type to float once into a temporary buffer.
+    float* train_vecs = nullptr;
+    std::unique_ptr<float[]> float_buf;
+    if constexpr (std::is_same_v<T, float>) {
+        train_vecs = vecs;
+    } else {
+        float_buf = std::make_unique<float[]>(num_train * dim);
+        #pragma omp parallel for
+        for (size_t i = 0; i < num_train * dim; i++) {
+            float_buf[i] = static_cast<float>(vecs[i]);
+        }
+        train_vecs = float_buf.get();
+    }
 
     faiss::ClusteringParameters cp;
     cp.niter = opts.starters_clust_niters;
@@ -53,10 +69,10 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
             diskann::cout<<"Clusterize on GPU"<<std::endl;
             std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
             faiss::gpu::GpuIndexFlatL2 index(gpu_res.get(), dim);
-            kMeans.train(num_train, vecs, index);
+            kMeans.train(num_train, train_vecs, index);
         }else{
             faiss::IndexFlat index(dim, faiss::METRIC_L2);
-            kMeans.train(num_train, vecs, index);
+            kMeans.train(num_train, train_vecs, index);
         }
     }catch(const std::exception& e){
         diskann::cerr<<"Unexpected error while clustering:"<<e.what()<<std::endl;
@@ -66,7 +82,8 @@ void faiss_clusterize(float* vecs, size_t num_train, uint32_t dim,
     diskann::save_bin(out_file, kMeans.centroids.data(), opts.create_n_starters, dim);
 }
 
-void cuvs_clusterize(float* vecs, size_t num_train, uint32_t dim,
+template <typename T>
+void cuvs_clusterize(T* vecs, size_t num_train, uint32_t dim,
                      const diskann::Metric compareMetric,
                      const disk_builder_extra_opts_t& opts,
                      const std::string& out_file, bool use_gpu = true)
@@ -84,25 +101,37 @@ void cuvs_clusterize(float* vecs, size_t num_train, uint32_t dim,
     resources->initializeForDevice(device);
     const raft::resources& raft_handle = resources->getRaftHandleCurrentDevice();
 
+    // cuvs kmeans::fit overloads natively accept float / int8_t (kmeans++) and
+    // float / half / int8_t / uint8_t (balanced kmeans). float16_t maps to
+    // cuvs 'half' via detail::cuvs_ptr (same 2-byte IEEE-754 binary16 layout).
+    // For algo/type combinations not supported natively, fall back to float.
+    using cuvs_t = std::remove_const_t<std::remove_pointer_t<decltype(detail::cuvs_ptr(vecs))>>;
+    constexpr size_t cuvs_elem_bytes = sizeof(cuvs_t);
+
+
     size_t mf, mt;
     cudaMemGetInfo(&mf, &mt);
-    auto device_mem_needed = num_train * dim * 4 + opts.create_n_starters * dim * 4;
+    auto device_mem_needed = num_train * dim * cuvs_elem_bytes + opts.create_n_starters * dim * sizeof(float);
     if (device_mem_needed > mf) {
-        auto possib_train_num = mf - opts.create_n_starters * dim * 4;
-        possib_train_num = possib_train_num / dim / 4;
+        auto possib_train_num = mf - opts.create_n_starters * dim * sizeof(float);
+        possib_train_num = possib_train_num / dim / cuvs_elem_bytes;
         throw diskann::ANNException("cuvs_clusters: reduce train size to " + std::to_string(possib_train_num),
                                     -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 
-    auto train_data = raft::make_device_matrix<float, int64_t>(raft_handle, num_train, dim);
-    raft::copy(train_data.data_handle(),
-               vecs,
-               num_train * dim,
-               raft::resource::get_cuda_stream(raft_handle));
     auto centroids = raft::make_device_matrix<float, int64_t>(raft_handle, opts.create_n_starters, dim);
+    auto stream = raft::resource::get_cuda_stream(raft_handle);
 
+    // Helper that copies training data to the device in type DevT and runs
+    // the clustering lambda. DevT can be cuvs_t (native) or float.
+    auto copy_to_dev_and_run = [&]<class DevT>(auto run_algo, auto* host_src) {
+        auto train_data = raft::make_device_matrix<DevT, int64_t>(raft_handle, num_train, dim);
+        raft::copy(train_data.data_handle(), host_src, num_train * dim, stream);
+        auto view = raft::make_device_matrix_view<const DevT, int64_t>(train_data.data_handle(), num_train, dim);
+        run_algo(view);
+    };
 
-    if (opts.starters_clusterize_algo == "kmeans++") {
+    auto run_kmeans_pp = [&](auto view) {
         diskann::cout << "Clusterize  " << num_train << " vecs ("<< dim<<" dim) using cuvs K-means++." << std::endl;
 
         auto params = cuvs::cluster::kmeans::params();
@@ -112,39 +141,66 @@ void cuvs_clusterize(float* vecs, size_t num_train, uint32_t dim,
         auto inertia = raft::make_host_scalar<float>(0);
         auto n_iter  = raft::make_host_scalar<int64_t>(0);
 
-        cuvs::cluster::kmeans::fit(raft_handle,
-                                   params,
-                                   raft::make_device_matrix_view<const float, int64_t>(train_data.data_handle(), num_train, dim),
-                                   std::nullopt,
-                                   raft::make_device_matrix_view<float, int64_t>(centroids.data_handle(), params.n_clusters, dim),
-                                   inertia.view(),
-                                   n_iter.view());
+        cuvs::cluster::kmeans::fit(raft_handle, params, view, std::nullopt,
+                                   raft::make_device_matrix_view<float, int64_t>(centroids.data_handle(), opts.create_n_starters, dim),
+                                   inertia.view(), n_iter.view());
         diskann::cout<<"Clustering done, num of iters="<<n_iter(0)<<", inertia="<<inertia(0)<<std::endl;
+    };
 
-
-    }else if(opts.starters_clusterize_algo == "bal-kmeans"){
+    auto run_balanced = [&](auto view) {
         diskann::cout << "Clusterize  " << num_train << " vecs ("<< dim<<" dim) using balanced K-means." << std::endl;
 
         auto params = cuvs::cluster::kmeans::balanced_params();
         params.n_iters = 20;
         params.metric = cuvs::distance::DistanceType::L2Expanded;
-        cuvs::cluster::kmeans::fit(raft_handle,
-                                   params,
-                                   raft::make_device_matrix_view<const float, int64_t>(train_data.data_handle(), num_train, dim),
+        cuvs::cluster::kmeans::fit(raft_handle, params, view,
                                    raft::make_device_matrix_view<float, int64_t>(centroids.data_handle(), opts.create_n_starters, dim));
+    };
+
+    const bool is_balanced = opts.starters_clusterize_algo == "bal-kmeans";
+    if (is_balanced) {
+        // balanced kmeans: natively supports float / half / int8 / uint8.
+        constexpr bool balanced_native =
+            std::is_same_v<T, float> || std::is_same_v<T, int8_t> ||
+            std::is_same_v<T, uint8_t> || std::is_same_v<T, diskann::float16_t>;
+        if constexpr (balanced_native) {
+            copy_to_dev_and_run.template operator()<cuvs_t>(run_balanced, detail::cuvs_ptr(vecs));
+        } else {
+            auto float_buf = std::make_unique<float[]>(num_train * dim);
+            #pragma omp parallel for
+            for (size_t i = 0; i < num_train * dim; i++)
+                float_buf[i] = static_cast<float>(vecs[i]);
+            copy_to_dev_and_run.template operator()<float>(run_balanced, float_buf.get());
+        }
+    } else {
+        // kmeans++ (kmeans::params) supports float/int8_t/double — but the int8_t
+        // overload only accepts `int` as the index type, while we use int64_t.
+        // So only float is natively usable here without index-type gymnastics.
+        if constexpr (std::is_same_v<T, float>) {
+            copy_to_dev_and_run.template operator()<float>(run_kmeans_pp, vecs);
+            // upload_and_run(detail::cuvs_ptr(vecs), static_cast<cuvs_t*>(nullptr), cuvs_elem_bytes, run_kmeans_pp);
+        } else {
+            auto float_buf = std::make_unique<float[]>(num_train * dim);
+            #pragma omp parallel for
+            for (size_t i = 0; i < num_train * dim; i++)
+                float_buf[i] = static_cast<float>(vecs[i]);
+            copy_to_dev_and_run.template operator()<float>(run_kmeans_pp, float_buf.get());
+        }
     }
+
     auto host_centrs = raft::make_host_matrix<float, int64_t>(opts.create_n_starters, dim);
     raft::copy(host_centrs.data_handle(),
                centroids.data_handle(),
                centroids.size(),
-               raft::resource::get_cuda_stream(raft_handle));
+               stream);
     raft::resource::sync_stream(raft_handle);
 
 
     diskann::save_bin(out_file, host_centrs.data_handle(), opts.create_n_starters, dim);
 }
 
-void dispatch_clusterize(float* vecs, size_t num_train, uint32_t dim,
+template <typename T>
+void dispatch_clusterize(T* vecs, size_t num_train, uint32_t dim,
                          const diskann::Metric compareMetric,
                          const disk_builder_extra_opts_t& opts,
                          const std::string& out_file,
@@ -159,6 +215,9 @@ void dispatch_clusterize(float* vecs, size_t num_train, uint32_t dim,
     }
 
 }
+// explicit instantiation for the unused create_or_prepend_starters path
+// that still passes a float buffer.
+template void dispatch_clusterize<float>(float*, size_t, uint32_t, const diskann::Metric, const disk_builder_extra_opts_t&, const std::string&, bool);
 
 // * Relict (unused code)
 
@@ -1335,6 +1394,7 @@ void assign_points_to_starters(const disk_builder_extra_opts_t& opts,
 }
 
 // * Main entry points
+template <typename T>
 void train_starters(const fbin_file_t& data_file,
                     const std::string &center_vecs_path,
                     const diskann::Metric compareMetric,
@@ -1343,8 +1403,8 @@ void train_starters(const fbin_file_t& data_file,
 
     if(opts.create_n_starters > 0){
         diskann::cout << "Clusterize " << data_file.path << " to obtain starter vectors." << std::endl;
-        std::unique_ptr<float[]> train_data_guard {load_vecs_from_data_file(data_file)};
-        float* train_data = train_data_guard.get();
+        diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+        T* train_data = mmaped_data_file.buf_as<T>();
         //TODO add timer
         dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, center_vecs_path, true);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< center_vecs_path<< " file";
@@ -1381,7 +1441,14 @@ void assign_starters (const fbin_file_t& data_file,
 
 }
 
+
 // Explicit instantiations
+
+template void train_starters<float>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
+template void train_starters<int8_t>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
+template void train_starters<uint8_t>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
+template void train_starters<diskann::float16_t>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
+
 template void assign_starters<float>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
 template void assign_starters<int8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
 template void assign_starters<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);

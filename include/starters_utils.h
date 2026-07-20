@@ -21,6 +21,7 @@ uint32_t create_or_prepend_starters
  std::string& new_data_file);
 
 
+template <typename T>
 void train_starters(const fbin_file_t& data_file,
                     const std::string &starters_vecs_path,
                     const diskann::Metric compareMetric,
