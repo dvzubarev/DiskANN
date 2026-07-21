@@ -19,6 +19,7 @@
 
 
 #include "in_mem_graph_store.h"
+#include "mmaped_graph_store.h"
 #include "faiss_graph_builders.h"
 
 #include <boost/unordered/unordered_flat_map.hpp>
@@ -676,7 +677,7 @@ struct batched_assign_finalize_helper_t{
 
     batched_assign_finalize_helper_t(const disk_builder_extra_opts_t& opts,
                                      uint32_t SR,
-                                     const InMemGraphStore& graph, uint32_t* assigned_starters,
+                                     const mmaped_graph_t& graph, uint32_t* assigned_starters,
                                      const dist_helper_t<T>& dh,
                                      batched_starters_assign_stat_t& stat)
     :opts_(opts), graph_(graph), dh_(dh), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
@@ -773,7 +774,7 @@ struct batched_assign_finalize_helper_t{
     }
 
     const disk_builder_extra_opts_t& opts_;
-    const InMemGraphStore& graph_;
+    const mmaped_graph_t& graph_;
     const dist_helper_t<T>& dh_;
     batched_starters_assign_stat_t& stat_;
 
@@ -974,7 +975,8 @@ struct batched_assign_helper_t{
 
     }
 
-    auto finalize(const InMemGraphStore& graph, const T* base_vecs, size_t num_data_points)
+    template <typename mmaped_graph_t>
+    auto finalize(const mmaped_graph_t& graph, const T* base_vecs, size_t num_data_points)
     {
         uint32_t SR = starters_graph_degree_;
         size_t interim_starters_per_centr = SR * opts_.starters_interim_cnt_factor;
@@ -1096,10 +1098,8 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
 
     //finalize
 
-    InMemGraphStore graph(data_file.num_points, 0);
-    //TODO mmap graph
-    auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
-    assert (temp_num == data_file.num_points);
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    assert (graph.num_nodes() == data_file.num_points);
 
     auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph, base_vecs, data_file.num_points);
     InMemGraphStore starters_graph(centers_num, hb.starters_graph_degree_);

@@ -1,0 +1,147 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT license.
+
+#include "mmaped_graph_store.h"
+
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <stdexcept>
+
+#include "utils.h"
+
+namespace diskann
+{
+
+mmaped_graph_t::mmaped_graph_t(const std::string &filename, size_t expected_num_points)
+{
+    init(filename, expected_num_points);
+}
+
+mmaped_graph_t::~mmaped_graph_t()
+{
+    if (buf_)
+    {
+        munmap(buf_, fileSize_);
+    }
+}
+
+mmaped_graph_t::mmaped_graph_t(mmaped_graph_t &&o) noexcept
+{
+    *this = std::move(o);
+}
+
+mmaped_graph_t &mmaped_graph_t::operator=(mmaped_graph_t &&o) noexcept
+{
+    if (this != &o)
+    {
+        if (buf_)
+            munmap(buf_, fileSize_);
+        buf_ = o.buf_;
+        fileSize_ = o.fileSize_;
+        node_offsets_ = std::move(o.node_offsets_);
+        expected_file_size_ = o.expected_file_size_;
+        max_observed_degree_ = o.max_observed_degree_;
+        start_ = o.start_;
+        file_frozen_pts_ = o.file_frozen_pts_;
+        max_range_of_graph_ = o.max_range_of_graph_;
+        nodes_read_ = o.nodes_read_;
+        fixed_degree_ = o.fixed_degree_;
+        o.buf_ = nullptr;
+        o.fileSize_ = 0;
+    }
+    return *this;
+}
+
+void mmaped_graph_t::init(const std::string &filename, size_t expected_num_points)
+{
+    int fd = ::open(filename.c_str(), O_RDONLY);
+    if (fd < 0)
+    {
+        std::cerr << "mmaped_graph_t: failed to open: " << filename << std::endl;
+        throw std::runtime_error("mmaped_graph_t: open failed");
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0)
+    {
+        std::cerr << "mmaped_graph_t: fstat failed: " << filename << std::endl;
+        ::close(fd);
+        throw std::runtime_error("mmaped_graph_t: fstat failed");
+    }
+    fileSize_ = sb.st_size;
+    buf_ = (char *)mmap(NULL, fileSize_, PROT_READ, MAP_PRIVATE, fd, 0);
+    ::close(fd);
+    if (buf_ == MAP_FAILED)
+    {
+        buf_ = nullptr;
+        std::cerr << "mmaped_graph_t: mmap failed: " << filename << std::endl;
+        throw std::runtime_error("mmaped_graph_t: mmap failed");
+    }
+
+    const char *p = buf_;
+    expected_file_size_ = *(const size_t *)p;
+    p += sizeof(size_t);
+    max_observed_degree_ = *(const uint32_t *)p;
+    p += sizeof(uint32_t);
+    start_ = *(const uint32_t *)p;
+    p += sizeof(uint32_t);
+    file_frozen_pts_ = *(const size_t *)p;
+    p += sizeof(size_t);
+
+    diskann::cout << "From graph header, expected_file_size: " << expected_file_size_
+                  << ", _max_observed_degree: " << max_observed_degree_ << ", _start: " << start_
+                  << ", file_frozen_pts: " << file_frozen_pts_ << std::endl;
+    diskann::cout << "Mmaping vamana graph " << filename << "..." << std::flush;
+
+    const size_t body_size = expected_file_size_ - kHeaderSize;
+
+    // Fixed-degree fast path: if the body size matches N nodes of exactly
+    // (D+1) uint32_t each (k field + D neighbour ids), then every node must
+    // have exactly D neighbours (sum(k_i) == N*D with k_i <= D  =>  all k_i == D).
+    // No per-node index is needed in that case; offsets are computed arithmetically.
+    const size_t fixed_stride = sizeof(uint32_t) * (max_observed_degree_ + 1);
+    if (max_observed_degree_ > 0 && expected_num_points > 0 && body_size == expected_num_points * fixed_stride)
+    {
+        fixed_degree_ = max_observed_degree_;
+        nodes_read_ = (uint32_t)expected_num_points;
+        max_range_of_graph_ = fixed_degree_;
+        diskann::cout << "done. Index has " << nodes_read_ << " nodes (fixed degree " << fixed_degree_
+                      << "), _start is set to " << start_ << std::endl;
+        return;
+    }
+
+    // Variable-length records: walk once to build a per-node pointer index.
+    fixed_degree_ = 0;
+    node_offsets_.reserve(expected_num_points);
+    size_t bytes_read = kHeaderSize;
+    while (bytes_read != expected_file_size_)
+    {
+        const uint32_t *kp = (const uint32_t *)(buf_ + bytes_read);
+        uint32_t k = *kp;
+        node_offsets_.push_back(kp);
+        bytes_read += sizeof(uint32_t) * ((size_t)k + 1);
+        if (k > max_range_of_graph_)
+            max_range_of_graph_ = k;
+    }
+    nodes_read_ = (uint32_t)node_offsets_.size();
+
+    diskann::cout << "done. Index has " << nodes_read_ << " nodes (variable degree), _start is set to " << start_
+                  << std::endl;
+}
+
+std::span<const location_t> mmaped_graph_t::get_neighbours(location_t i) const
+{
+    if (fixed_degree_ != 0)
+    {
+        const uint32_t *neighbors =
+            (const uint32_t *)(buf_ + kHeaderSize + (i * (fixed_degree_ + 1) + 1) * sizeof(uint32_t));
+        return std::span<const location_t>(neighbors, fixed_degree_);
+    }
+    const uint32_t *kp = node_offsets_[i];
+    uint32_t k = *kp;
+    return std::span<const location_t>(kp + 1, k);
+}
+
+} // namespace diskann
