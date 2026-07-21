@@ -609,7 +609,7 @@ auto collect_starter_candidates(const disk_builder_extra_opts_t& opts,
         <<" all points."<<std::endl;
 
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
-        if (use_gpu)
+        if (use_gpu and gpu_avail())
             gpu_res = get_faiss_gpu_res();
         auto [dist, idxs] = assign_most_similar_from_vecs(center_vecs, centers_num, dim, C, vecs, vecs_num, gpu_res.get());
         //map idxs to global base vec idxs
@@ -870,7 +870,7 @@ struct batched_assign_helper_t{
                       uint32_t batch_idx_offs)
     {
         std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
-        if (use_gpu)
+        if (use_gpu and gpu_avail())
             gpu_res = get_faiss_gpu_res();
         auto topk = opts_.starters_nns_max_cands;
         auto [knn_dists, knn_result] = assign_most_similar_from_vecs<T>(centrs, centrs_cnt_, dim_, topk,
@@ -1269,7 +1269,7 @@ void assign_starters_from_nns(const disk_builder_extra_opts_t& opts,
     T* base_vecs = mmaped_data_file.buf_as<T>();
 
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
-    if (use_gpu)
+    if (use_gpu and gpu_avail())
         gpu_res = get_faiss_gpu_res();
     auto [all_dist, all_idxs] = assign_most_similar_from_vecs<T>(center_vecs, centers_num, dim, topk,
                                                                  base_vecs, data_file.num_points, gpu_res.get());
