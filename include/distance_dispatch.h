@@ -4,6 +4,7 @@
 #pragma once
 
 #include <cstdint>
+#include <type_traits>
 
 #include "fp16_type.h"
 
@@ -90,5 +91,32 @@ float l2_float_dispatch(const float *a, const float *b, uint32_t size);
 float ip_float_dispatch(const float *a, const float *b, uint32_t size);
 float l2_float16_dispatch(const float16_t *a, const float16_t *b, uint32_t length);
 float l2_uint8_dispatch(const uint8_t *a, const uint8_t *b, uint32_t size);
+
+template <typename T>
+inline float l2_dist(const T *a, const T *b, uint32_t size)
+{
+    if constexpr (std::is_same_v<T, float>)
+    {
+        return l2_float_dispatch(a, b, size);
+    }
+    else if constexpr (std::is_same_v<T, float16_t>)
+    {
+        return l2_float16_dispatch(a, b, size);
+    }
+    else if constexpr (std::is_same_v<T, uint8_t>)
+    {
+        return l2_uint8_dispatch(a, b, size);
+    }
+    else
+    {
+        float result = 0.0f;
+        for (uint32_t i = 0; i < size; i++)
+        {
+            float d = static_cast<float>(a[i]) - static_cast<float>(b[i]);
+            result += d * d;
+        }
+        return result;
+    }
+}
 
 } // namespace diskann

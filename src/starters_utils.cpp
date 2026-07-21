@@ -21,6 +21,7 @@
 #include "in_mem_graph_store.h"
 #include "mmaped_graph_store.h"
 #include "faiss_graph_builders.h"
+#include "distance_dispatch.h"
 
 #include <boost/unordered/unordered_flat_map.hpp>
 #include <unordered_set>
@@ -367,33 +368,25 @@ struct dist_helper_t
 
     float dist_between_nns(size_t base_idx1, size_t base_idx2)const
     {
-        float dist;
-        if constexpr (std::is_same_v<T, float>) {
-            faiss::fvec_L2sqr_ny(&dist, data_ + base_idx1 * dim_, data_ + base_idx2 * dim_, dim_, 1);
-        } else {
-            // knn_L2sqr only supports float — convert two vectors on demand
-            std::vector<float> tmp1(dim_), tmp2(dim_);
-            for (size_t i = 0; i < dim_; ++i) {
-                tmp1[i] = static_cast<float>(data_[base_idx1 * dim_ + i]);
-                tmp2[i] = static_cast<float>(data_[base_idx2 * dim_ + i]);
-            }
-            faiss::fvec_L2sqr_ny(&dist, tmp1.data(), tmp2.data(), dim_, 1);
-        }
-        return dist;
+        return l2_dist(data_ + base_idx1 * dim_, data_ + base_idx2 * dim_,
+                       static_cast<uint32_t>(dim_));
     }
 
     float angular_sim(size_t base_idx1, size_t base_idx2)const
     {
         const T* v1 = data_ + base_idx1 * dim_;
         const T* v2 = data_ + base_idx2 * dim_;
-        float r1, r2, n1 = 0, n2 = 0, dot = 0;
-        for(size_t i = 0; i < dim_; ++i){
-            r1 = static_cast<float>(v1[i]) - center_[i];
-            n1 += r1 * r1;
-            r2 = static_cast<float>(v2[i]) - center_[i];
-            n2 += r2 * r2;
-            dot += r1 * r2;
+        const uint32_t dim = static_cast<uint32_t>(dim_);
+        // This is centered cosine, not plain cosine: each vector is first made
+        // mean-zero by subtracting center_ (which is always float).
+        std::vector<float> c1(dim), c2(dim);
+        for (uint32_t i = 0; i < dim; ++i) {
+            c1[i] = static_cast<float>(v1[i]) - center_[i];
+            c2[i] = static_cast<float>(v2[i]) - center_[i];
         }
+        float n1  = ip_float_dispatch(c1.data(), c1.data(), dim);
+        float n2  = ip_float_dispatch(c2.data(), c2.data(), dim);
+        float dot = ip_float_dispatch(c1.data(), c2.data(), dim);
         float cos_m = dot / std::sqrt(n1) / std::sqrt(n2);
         float ang_dist = std::acos(cos_m - 1e-5) / M_PI;
 
@@ -666,7 +659,7 @@ struct batched_starters_assign_stat_t{
         pruned_total += o.pruned_total;
         avg_dist_between_nns += o.avg_dist_between_nns;
         avg_dist_between_center += o.avg_dist_between_center;
-        dists_computed += dists_computed;
+        dists_computed += o.dists_computed;
         return *this;
     }
 };
@@ -1038,7 +1031,8 @@ struct batched_assign_helper_t{
         std::cout<<"AsignStarters(Batched algo) stat: zero_scores="<<stat.zero_score_cnt<<
         ", avg_score="<<stat.avg_score / stat.assigned_total<<
         ", avg_assigned="<<stat.assigned_total / centrs_cnt_<<
-        ", pruned="<<stat.pruned_total<<", avg_dist_nns="<<avg_dist_between_nns<<
+        ", pruned="<<stat.pruned_total<<", dists_computed="<<stat.dists_computed<<
+        ", avg_dist_nns="<<avg_dist_between_nns<<
         ", avg_center_dist="<<avg_center_dist<<
         std::endl;
         return std::tuple(std::move(starters_cnt_arr), std::move(assigned_starters));
