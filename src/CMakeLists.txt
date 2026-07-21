@@ -31,7 +31,7 @@ else()
     endif()
     add_library(${PROJECT_NAME} ${CPP_SOURCES})
     # add_library(${PROJECT_NAME}_s STATIC ${CPP_SOURCES})
-    target_link_libraries(${PROJECT_NAME} faiss faiss_gpu_objs cuvs::cuvs)
+    target_link_libraries(${PROJECT_NAME} faiss faiss_gpu_objs cuvs::cuvs Boost::headers)
     target_include_directories(${PROJECT_NAME} PRIVATE ${LIBAIO_INCLUDE_DIR})
 
     # Per-file ISA flags for the SIMD-specialized distance kernels.

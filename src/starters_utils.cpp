@@ -21,6 +21,7 @@
 #include "in_mem_graph_store.h"
 #include "faiss_graph_builders.h"
 
+#include <boost/unordered/unordered_flat_map.hpp>
 #include <unordered_set>
 #include <ranges>
 
@@ -674,11 +675,15 @@ struct batched_assign_finalize_helper_t{
     using vertex_id_type = location_t;
 
     batched_assign_finalize_helper_t(const disk_builder_extra_opts_t& opts,
+                                     uint32_t SR,
                                      const InMemGraphStore& graph, uint32_t* assigned_starters,
                                      const dist_helper_t<T>& dh,
                                      batched_starters_assign_stat_t& stat)
     :opts_(opts), graph_(graph), dh_(dh), stat_(stat), ntotal_(0), assigned_starters_(assigned_starters), assigned_cnt_(0)
     {
+        // Pre-size the freq table: SR * (1 + avg_graph_degree) candidates per centroid.
+        const size_t expected_entries = SR * (opts_.starters_interim_cnt_factor * opts_.starters_max_assigned_batches + 1);
+        starters_freq_.reserve(expected_entries);
     }
     void add(int64_t idx, int64_t* cands, size_t n)
     {
@@ -773,7 +778,7 @@ struct batched_assign_finalize_helper_t{
     batched_starters_assign_stat_t& stat_;
 
     uint32_t ntotal_;
-    std::unordered_map<vertex_id_type, uint32_t> starters_freq_;
+    boost::unordered_flat_map<vertex_id_type, uint32_t> starters_freq_;
     std::vector<float> avg_cands_angular_sim_;
 
 
@@ -996,7 +1001,7 @@ struct batched_assign_helper_t{
             dist_helper_t<T> dh(base_vecs, dim_, std::span(dists, ncands), center);
 
             uint32_t* out_table = assigned_starters.data() + c * SR;
-            batched_assign_finalize_helper_t<T> helper(opts_, graph, out_table, dh, stat_arr[c]);
+            batched_assign_finalize_helper_t<T> helper(opts_, starters_graph_degree_, graph, out_table, dh, stat_arr[c]);
 
             std::vector<float> renormed_dists(ncands);
             std::memcpy(renormed_dists.data(), dists, ncands * sizeof(float));

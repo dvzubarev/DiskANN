@@ -93,6 +93,7 @@ endif()
 find_package(CUDAToolkit REQUIRED)
 find_package(cuvs)
 find_package(faiss REQUIRED)
+find_package(Boost CONFIG REQUIRED)
 
 # DiskANN core uses header-only libraries. Only DiskANN tools need program_options which has a linker library,
 # but its size is small. Reduce number of dependent DLLs by linking statically.
