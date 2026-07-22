@@ -648,8 +648,12 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
     double full_index_ram = estimate_ram_usage(base_num, (uint32_t)base_dim, sizeof(T), R);
 
+    using wm_t = diskann::DiskannBuildWorkMode;
+    bool has_partition_mode = work_mode_is_partitioned(extra_opts.work_mode);
+
     // TODO: Make this honest when there is filter support
-    if (full_index_ram < ram_budget * 1024 * 1024 * 1024)
+    // Skip one-shot path when any partition mode is active.
+    if (!has_partition_mode && full_index_ram < ram_budget * 1024 * 1024 * 1024)
     {
         diskann::cout << "Full index fits in RAM budget, should consume at most "
                       << full_index_ram / (1024 * 1024 * 1024) << "GiBs, so building in one shot" << std::endl;
@@ -718,107 +722,156 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         return 0;
     }
 
+    // Partitioned build path
     // where the universal label is to be saved in the final graph
     std::string final_index_universal_label_file = mem_index_path + "_universal_label.txt";
 
     std::string merged_index_prefix = mem_index_path + "_tempFiles";
 
     Timer timer;
-    int num_parts =
-        partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
-    diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
+    int num_parts = 0;
+    bool did_partition = false;
 
-    std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
-    std::rename(cur_centroid_filepath.c_str(), centroids_file.c_str());
-
-    timer.reset();
-    for (int p = 0; p < num_parts; p++)
+    // --- Phase 1: Partition ---
+    if (!has_partition_mode || (extra_opts.work_mode & wm_t::WM_PARTITION_INIT))
     {
+        num_parts =
+            partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
+        diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
+
+        std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
+        std::rename(cur_centroid_filepath.c_str(), centroids_file.c_str());
+        did_partition = true;
+    }
+
+    if (extra_opts.work_mode & wm_t::WM_PARTITION_INIT)
+        return 0;
+
+    // --- Phase 2: Build indices on shards ---
+    if (!has_partition_mode || (extra_opts.work_mode & wm_t::WM_PARTITION_BUILD_INDEX))
+    {
+        if (!did_partition)
+        {
+            // Re-derive num_parts from existing shard files
+            num_parts = 0;
+            while (file_exists(merged_index_prefix + "_subshard-" + std::to_string(num_parts) + "_ids_uint32.bin"))
+                num_parts++;
+        }
+
+        int shard_start = 0;
+        int shard_end = num_parts;
+        if (extra_opts.work_mode & wm_t::WM_PARTITION_BUILD_INDEX)
+        {
+            shard_start = static_cast<int>(extra_opts.partition_num);
+            shard_end = shard_start + 1;
+            if (shard_start >= num_parts)
+                throw std::runtime_error("partition_num " + std::to_string(extra_opts.partition_num) +
+                                         " >= num_parts " + std::to_string(num_parts));
+        }
+
+        timer.reset();
+        for (int p = shard_start; p < shard_end; p++)
+        {
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
-        MallocExtension::instance()->ReleaseFreeMemory();
+            MallocExtension::instance()->ReleaseFreeMemory();
 #endif
 
-        std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
+            std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
 
-        std::string shard_ids_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
+            std::string shard_ids_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
 
-        std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
+            std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
 
-        retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
+            retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
 
-        std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
 
-        diskann::IndexWriteParameters low_degree_params = diskann::IndexWriteParametersBuilder(L, 2 * R / 3)
+            diskann::IndexWriteParameters low_degree_params = diskann::IndexWriteParametersBuilder(L, 2 * R / 3)
                                                               .with_filter_list_size(Lf)
                                                               .with_saturate_graph(false)
                                                               .with_num_threads(num_threads)
                                                               .build();
 
-        uint64_t shard_base_dim, shard_base_pts;
-        get_bin_metadata(shard_base_file, shard_base_pts, shard_base_dim);
+            uint64_t shard_base_dim, shard_base_pts;
+            get_bin_metadata(shard_base_file, shard_base_pts, shard_base_dim);
 
-        diskann::Index<T> _index(compareMetric, shard_base_dim, shard_base_pts,
-                                 std::make_shared<diskann::IndexWriteParameters>(low_degree_params), nullptr,
-                                 defaults::NUM_FROZEN_POINTS_STATIC, false, false, false, build_pq_bytes > 0,
-                                 build_pq_bytes, use_opq);
-        if (!use_filters)
-        {
-            _index.build(shard_base_file.c_str(), shard_base_pts);
-        }
-        else
-        {
-            diskann::extract_shard_labels(label_file, shard_ids_file, shard_labels_file);
-            if (universal_label != "")
-            { //  indicates no universal label
-                LabelT unv_label_as_num = 0;
-                _index.set_universal_label(unv_label_as_num);
-            }
-            _index.build_filtered_index(shard_base_file.c_str(), shard_labels_file, shard_base_pts);
-        }
-        _index.save(shard_index_file.c_str());
-        // copy universal label file from first shard to the final destination
-        // index, since all shards anyway share the universal label
-        if (p == 0)
-        {
-            std::string shard_universal_label_file = shard_index_file + "_universal_label.txt";
-            if (universal_label != "")
+            diskann::Index<T> _index(compareMetric, shard_base_dim, shard_base_pts,
+                                     std::make_shared<diskann::IndexWriteParameters>(low_degree_params), nullptr,
+                                     defaults::NUM_FROZEN_POINTS_STATIC, false, false, false, build_pq_bytes > 0,
+                                     build_pq_bytes, use_opq);
+            if (!use_filters)
             {
-                copy_file(shard_universal_label_file, final_index_universal_label_file);
+                _index.build(shard_base_file.c_str(), shard_base_pts);
             }
+            else
+            {
+                diskann::extract_shard_labels(label_file, shard_ids_file, shard_labels_file);
+                if (universal_label != "")
+                { //  indicates no universal label
+                    LabelT unv_label_as_num = 0;
+                    _index.set_universal_label(unv_label_as_num);
+                }
+                _index.build_filtered_index(shard_base_file.c_str(), shard_labels_file, shard_base_pts);
+            }
+            _index.save(shard_index_file.c_str());
+            // copy universal label file from first shard to the final destination
+            // index, since all shards anyway share the universal label
+            if (p == 0)
+            {
+                std::string shard_universal_label_file = shard_index_file + "_universal_label.txt";
+                if (universal_label != "")
+                {
+                    copy_file(shard_universal_label_file, final_index_universal_label_file);
+                }
+            }
+
+            std::remove(shard_base_file.c_str());
+        }
+        diskann::cout << timer.elapsed_seconds_for_step("building indices on shards") << std::endl;
+    }
+
+    if (extra_opts.work_mode & wm_t::WM_PARTITION_BUILD_INDEX)
+        return 0;
+
+    // --- Phase 3: Merge shards ---
+    if (!has_partition_mode || (extra_opts.work_mode & wm_t::WM_PARTITION_MERGE))
+    {
+        if (num_parts == 0)
+        {
+            // Re-derive num_parts from existing shard files
+            while (file_exists(merged_index_prefix + "_subshard-" + std::to_string(num_parts) + "_ids_uint32.bin"))
+                num_parts++;
         }
 
-        std::remove(shard_base_file.c_str());
-    }
-    diskann::cout << timer.elapsed_seconds_for_step("building indices on shards") << std::endl;
+        timer.reset();
+        diskann::merge_shards(merged_index_prefix + "_subshard-", "_mem.index", merged_index_prefix + "_subshard-",
+                              "_ids_uint32.bin", num_parts, R, mem_index_path, medoids_file, use_filters,
+                              labels_to_medoids_file);
+        diskann::cout << timer.elapsed_seconds_for_step("merging indices") << std::endl;
 
-    timer.reset();
-    diskann::merge_shards(merged_index_prefix + "_subshard-", "_mem.index", merged_index_prefix + "_subshard-",
-                          "_ids_uint32.bin", num_parts, R, mem_index_path, medoids_file, use_filters,
-                          labels_to_medoids_file);
-    diskann::cout << timer.elapsed_seconds_for_step("merging indices") << std::endl;
-
-    // delete tempFiles
-    for (int p = 0; p < num_parts; p++)
-    {
-        std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
-        std::string shard_id_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
-        std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
-        std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
-        std::string shard_index_file_data = shard_index_file + ".data";
-
-        std::remove(shard_base_file.c_str());
-        std::remove(shard_id_file.c_str());
-        std::remove(shard_index_file.c_str());
-        std::remove(shard_index_file_data.c_str());
-        if (use_filters)
+        // delete tempFiles
+        for (int p = 0; p < num_parts; p++)
         {
-            std::string shard_index_label_file = shard_index_file + "_labels.txt";
-            std::string shard_index_univ_label_file = shard_index_file + "_universal_label.txt";
-            std::string shard_index_label_map_file = shard_index_file + "_labels_to_medoids.txt";
-            std::remove(shard_labels_file.c_str());
-            std::remove(shard_index_label_file.c_str());
-            std::remove(shard_index_label_map_file.c_str());
-            std::remove(shard_index_univ_label_file.c_str());
+            std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
+            std::string shard_id_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
+            std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
+            std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            std::string shard_index_file_data = shard_index_file + ".data";
+
+            std::remove(shard_base_file.c_str());
+            std::remove(shard_id_file.c_str());
+            std::remove(shard_index_file.c_str());
+            std::remove(shard_index_file_data.c_str());
+            if (use_filters)
+            {
+                std::string shard_index_label_file = shard_index_file + "_labels.txt";
+                std::string shard_index_univ_label_file = shard_index_file + "_universal_label.txt";
+                std::string shard_index_label_map_file = shard_index_file + "_labels_to_medoids.txt";
+                std::remove(shard_labels_file.c_str());
+                std::remove(shard_index_label_file.c_str());
+                std::remove(shard_index_label_map_file.c_str());
+                std::remove(shard_index_univ_label_file.c_str());
+            }
         }
     }
     return 0;

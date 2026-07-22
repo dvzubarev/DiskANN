@@ -297,6 +297,12 @@ int main(int argc, char **argv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ASSIGN_STARTERS);
             else if(std::string_view(m) == "create_disc_layout"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_CREATE_DISC_LAYOUT);
+            else if(std::string_view(m) == "partition_init"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_PARTITION_INIT);
+            else if(std::string_view(m) == "partition_build_index"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_PARTITION_BUILD_INDEX);
+            else if(std::string_view(m) == "partition_merge"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_PARTITION_MERGE);
             else
                 throw std::runtime_error("Unknown work mode: " + std::string(m.data()));
         }

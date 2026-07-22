@@ -16,9 +16,17 @@ enum DiskannBuildWorkMode : uint32_t
     WM_BUILD_GRAPH = 8,
     WM_ASSIGN_STARTERS = 16,
     WM_CREATE_DISC_LAYOUT = 32,
+    WM_PARTITION_INIT = 64,
+    WM_PARTITION_BUILD_INDEX = 128,
+    WM_PARTITION_MERGE = 256,
 };
 inline bool work_mode_contain_training(DiskannBuildWorkMode wm){
     return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS;
+}
+inline bool work_mode_is_partitioned(DiskannBuildWorkMode wm){
+    return wm & DiskannBuildWorkMode::WM_PARTITION_INIT ||
+           wm & DiskannBuildWorkMode::WM_PARTITION_BUILD_INDEX ||
+           wm & DiskannBuildWorkMode::WM_PARTITION_MERGE;
 }
 
 struct disk_builder_extra_opts_t{
@@ -92,6 +100,8 @@ struct disk_builder_extra_opts_t{
     uint32_t graph_cagra_ivfpq_nlists = 0;
 
     float graph_vamana_gpu_max_fraction = 0.06;
+
+    uint32_t partition_num = 0; // number of partitions for WM_PARTITION_BUILD_INDEX
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){
