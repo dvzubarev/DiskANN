@@ -8,6 +8,7 @@
   mkl,
   gperftools,
   faiss-git,
+  aws-cpp-s3,
   llvmPackages,
   llvm-env?false,
   debug?false,
@@ -21,7 +22,7 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [cmake];
   buildInputs=
-    [libaio boost mkl gperftools faiss-git] ++
+    [libaio boost mkl gperftools faiss-git aws-cpp-s3.dev] ++
     lib.optionals llvm-env [llvmPackages.openmp];
   cmakeFlags = [
     "-DOMP_PATH=${mkl}/lib"

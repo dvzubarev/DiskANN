@@ -16,6 +16,7 @@
         };
     in {
       overlays.default = final: prev: {
+        aws-cpp-s3 = prev.aws-sdk-cpp.override{apis=["s3"];};
         diskann = final.callPackage ./nix {src=self;};
         diskann_debug = final.callPackage ./nix {src=self; debug=true;};
         diskann_clang = final.callPackage ./nix {

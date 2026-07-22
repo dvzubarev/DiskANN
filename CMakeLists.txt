@@ -94,6 +94,9 @@ find_package(CUDAToolkit REQUIRED)
 find_package(cuvs)
 find_package(faiss REQUIRED)
 find_package(Boost CONFIG REQUIRED)
+# find_package(aws-cpp-sdk-s3 REQUIRED)
+find_package(AWSSDK REQUIRED COMPONENTS s3 NO_CMAKE_SYSTEM_PATH)
+
 
 # DiskANN core uses header-only libraries. Only DiskANN tools need program_options which has a linker library,
 # but its size is small. Reduce number of dependent DLLs by linking statically.
