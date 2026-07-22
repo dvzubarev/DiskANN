@@ -210,6 +210,24 @@ int main(int argc, char **argv)
         optional_configs.add_options()("limit_train_size",
                                        po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
                                        "Load only train_points_limit from training data.");
+
+        // Storage configuration
+        optional_configs.add_options()("s3_bucket",
+                                       po::value<std::string>(&extra_opts.s3_bucket)->default_value(extra_opts.s3_bucket),
+                                       "S3 bucket name (empty = local-only)");
+        optional_configs.add_options()("s3_endpoint",
+                                       po::value<std::string>(&extra_opts.s3_endpoint)->default_value(extra_opts.s3_endpoint),
+                                       "S3-compatible endpoint URL (e.g., http://localhost:9000 for MinIO)");
+        optional_configs.add_options()("s3_region",
+                                       po::value<std::string>(&extra_opts.s3_region)->default_value(extra_opts.s3_region),
+                                       "S3 region (default: us-east-1)");
+        optional_configs.add_options()("local_cache_dir",
+                                       po::value<std::string>(&extra_opts.local_cache_dir)->default_value(extra_opts.local_cache_dir),
+                                       "Directory for S3 object cache (default: system temp)");
+        optional_configs.add_options()("local_tmp_dir",
+                                       po::value<std::string>(&extra_opts.local_tmp_dir)->default_value(extra_opts.local_tmp_dir),
+                                       "Directory for temporary files (default: system temp)");
+
         optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout"),
                                        "Comma separated list of modes (train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout)");
         optional_configs.add_options()("generate_sample_from_base", po::bool_switch()->default_value(false),

@@ -3,6 +3,7 @@
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/IndexPQ.h>
 #include <faiss/index_io.h>
+#include <faiss/impl/io.h>
 #include <faiss/index_factory.h>
 
 
@@ -14,6 +15,72 @@
 #define BLOCK_SIZE 50000
 
 namespace diskann{
+
+// --------------------------------------------------------------------------
+// Forward declarations
+// --------------------------------------------------------------------------
+void center_vecs(size_t num_train, uint32_t dim, float* train_data, std::vector<float>& centroid);
+void set_index_opts(faiss::IndexFlatCodes* index);
+
+// --------------------------------------------------------------------------
+// BackendIOWriter: faiss IOWriter that writes through a StorageBackend.
+// This avoids creating temp files or temp buffers when writing faiss
+// indexes to S3 or other backends.
+// --------------------------------------------------------------------------
+class BackendIOWriter : public faiss::IOWriter {
+    std::unique_ptr<std::ostream> stream_;
+
+public:
+    explicit BackendIOWriter(std::unique_ptr<std::ostream> stream)
+        : stream_(std::move(stream)) {
+        this->name = "BackendIOWriter";
+    }
+
+    size_t operator()(const void* ptr, size_t size, size_t nitems) override {
+        if (size == 0 || nitems == 0) return 0;
+        auto& s = *stream_;
+        s.write(static_cast<const char*>(ptr), size * nitems);
+        if (s.fail()) return 0;
+        return nitems;
+    }
+
+    int filedescriptor() override { return -1; }
+
+    // Give access to the stream so callers can flush/close before
+    // the IOWriter destructor runs.
+    std::ostream& stream() { return *stream_; }
+    void close_stream() { stream_.reset(); }
+};
+
+// Core training logic shared by both train_mcq overloads.
+// Returns (trained index, centroid, compressed_vec_bytes).
+static std::tuple<std::unique_ptr<faiss::IndexFlatCodes>, std::vector<float>, size_t>
+train_mcq_impl(float* train_data, size_t num_train, uint32_t dim,
+               const std::string& faiss_factory_str, bool make_zero_mean) {
+    std::vector<float> centroid(dim);
+    std::fill(std::begin(centroid), std::end(centroid), 0);
+
+    if (make_zero_mean) {
+        center_vecs(num_train, dim, train_data, centroid);
+    }
+
+    auto index = faiss::index_factory(dim, faiss_factory_str.c_str(), faiss::MetricType::METRIC_L2);
+    std::unique_ptr<faiss::IndexFlatCodes> storage;
+    if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index)) {
+        storage.reset(flat_codes_index);
+    } else {
+        delete index;
+        throw diskann::ANNException("Faiss index should be subclass of IndexFlatCodes", -1);
+    }
+    set_index_opts(storage.get());
+
+    Timer timer;
+    storage->train(num_train, train_data);
+    diskann::cout << timer.elapsed_seconds_for_step("training_faiss_index") << std::endl;
+
+    size_t compressed_vec_bytes = storage->code_size;
+    return {std::move(storage), std::move(centroid), compressed_vec_bytes};
+}
 
 void center_vecs(size_t num_train, uint32_t dim, float* train_data, std::vector<float>& centroid){
 
@@ -67,47 +134,21 @@ int train_mcq(float* train_data,
               std::string mcq_path,
               bool make_zero_mean)
 {
-    std::vector<float> centroid(dim);
-    std::fill(std::begin(centroid), std::end(centroid), 0);
+    auto [storage, centroid, compressed_vec_bytes] =
+        train_mcq_impl(train_data, num_train, dim, faiss_factory_str, make_zero_mean);
 
-
-    if (make_zero_mean){
-        center_vecs(num_train, dim, train_data, centroid);
-    }
-
-
-    //TODO hardcore metric for now
-    auto index = faiss::index_factory(dim, faiss_factory_str.c_str(), faiss::MetricType::METRIC_L2);
-    std::unique_ptr<faiss::IndexFlatCodes> storage;
-    if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index)){
-        storage.reset(flat_codes_index);
-    }else{
-        delete index;
-        throw diskann::ANNException("Faiss index should be subclass of IndexFlatCodes", -1);
-    }
-    set_index_opts(storage.get());
-
-    Timer timer;
-    storage->train(num_train, train_data);
-    diskann::cout << timer.elapsed_seconds_for_step("training_faiss_index") << std::endl;
-
-    size_t compressed_vec_bytes = storage->code_size;
     faiss::write_index(storage.get(), mcq_path.c_str());
 
-
-    //save meta file with all required information
-    std::vector<size_t> cumul_bytes(4, 0);
+    // save meta file with all required information
     auto mcq_meta_path = mcq_path + ".meta";
     std::ofstream writer;
     open_file_to_write(writer, mcq_meta_path);
-    //mimic diskann format of pq tables
     writer.write((char *)&compressed_vec_bytes, sizeof(uint32_t));
     writer.write((char *)&dim, sizeof(uint32_t));
     diskann::save_bin<float>(mcq_meta_path.c_str(), centroid.data(), 1z, (size_t)dim, 8);
     diskann::cout << "Saved mcq data to " << mcq_path << std::endl;
 
     return 0;
-
 }
 
 template<class T>

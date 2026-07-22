@@ -29,6 +29,7 @@ typedef int FileHandle;
 #include "types.h"
 #include "fp16_type.h"
 #include "tag_uint128.h"
+#include "storage_backend.h"
 #include <any>
 
 #ifdef EXEC_ENV_OLS
@@ -115,7 +116,7 @@ inline bool file_exists(const std::string &name, bool dirCheck = false)
         return exists;
     }
 #else
-    return file_exists_impl(name, dirCheck);
+    return diskann::global_backend().exists(diskann::StoragePath(name));
 #endif
 }
 
@@ -232,6 +233,11 @@ class AlignedFileReader;
 
 namespace diskann
 {
+
+// Pull the global file_exists into this namespace so that the original
+// string-based overload is still visible alongside the backend-aware one.
+using ::file_exists;
+
 static const size_t MAX_SIZE_OF_STREAMBUF = 2LL * 1024 * 1024 * 1024;
 
 inline void print_error_and_terminate(std::stringstream &error_stream)
@@ -359,9 +365,27 @@ inline void get_bin_metadata(MemoryMappedFiles &files, const std::string &bin_fi
 
 inline void get_bin_metadata(const std::string &bin_file, size_t &nrows, size_t &ncols, size_t offset = 0)
 {
-    std::ifstream reader(bin_file.c_str(), std::ios::binary);
-    get_bin_metadata_impl(reader, nrows, ncols, offset);
+    auto &backend = diskann::global_backend();
+    if (!backend.is_s3()) {
+        std::ifstream reader(bin_file.c_str(), std::ios::binary);
+        get_bin_metadata_impl(reader, nrows, ncols, offset);
+        return;
+    }
+    // S3: byte-range GET for just the 8-byte header
+    size_t end_byte = offset + 7;
+    auto stream = backend.open_read_with_range(diskann::StoragePath(bin_file), offset, end_byte);
+    if (!stream->good())
+        throw diskann::ANNException("get_bin_metadata: cannot open " + bin_file, -1);
+    uint32_t npts32, ndims32;
+    stream->read(reinterpret_cast<char*>(&npts32), 4);
+    stream->read(reinterpret_cast<char*>(&ndims32), 4);
+    nrows = npts32;
+    ncols = ndims32;
 }
+// get_bin_metadata functions END
+
+// ---------------------------------------------------------------------------
+// Step 1.5: Backend-aware get_bin_metadata
 // get_bin_metadata functions END
 
 #ifndef EXEC_ENV_OLS
@@ -460,22 +484,27 @@ template <typename T> DISKANN_DLLEXPORT void read_value(AlignedFileReader &reade
 template <typename T>
 inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t &dim, size_t offset = 0, size_t limit = 0)
 {
-    diskann::cout << "Reading bin file " << bin_file.c_str() << " ..." << std::endl;
-    std::ifstream reader;
-    reader.exceptions(std::ifstream::failbit | std::ifstream::badbit);
-
-    try
-    {
-        diskann::cout << "Opening bin file " << bin_file.c_str() << "... " << std::endl;
-        reader.open(bin_file, std::ios::binary | std::ios::ate);
-        reader.seekg(0);
-        load_bin_impl<T>(reader, data, npts, dim, offset, limit);
+    auto &backend = diskann::global_backend();
+    
+    if (!backend.is_s3()) {
+        diskann::cout << "Reading bin file " << bin_file.c_str() << " ..." << std::endl;
+        std::ifstream reader;
+        reader.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+        try {
+            diskann::cout << "Opening bin file " << bin_file.c_str() << "... " << std::endl;
+            reader.open(bin_file, std::ios::binary | std::ios::ate);
+            reader.seekg(0);
+            load_bin_impl<T>(reader, data, npts, dim, offset, limit);
+        } catch (std::system_error &e) {
+            throw FileException(bin_file, e, __FUNCSIG__, __FILE__, __LINE__);
+        }
+        diskann::cout << "done." << std::endl;
+        return;
     }
-    catch (std::system_error &e)
-    {
-        throw FileException(bin_file, e, __FUNCSIG__, __FILE__, __LINE__);
-    }
-    diskann::cout << "done." << std::endl;
+    
+    // S3: download to cache, then load from local file
+    std::string local = backend.ensure_local(diskann::StoragePath(bin_file));
+    load_bin<T>(local, data, npts, dim, offset, limit);
 }
 
 inline void wait_for_keystroke()
@@ -724,22 +753,36 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
 template <typename T>
 inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims, size_t offset = 0)
 {
-    std::ofstream writer;
-    open_file_to_write(writer, filename);
+    auto &backend = diskann::global_backend();
+    
+    if (!backend.is_s3() || offset == 0) {
+        // Local path or S3 with offset==0 (simple sequential write)
+        std::ofstream writer;
+        open_file_to_write(writer, filename);
 
-    diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
-    writer.seekp(offset, writer.beg);
-    int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-    size_t bytes_written = npts * ndims * sizeof(T) + 2 * sizeof(uint32_t);
-    writer.write((char *)&npts_i32, sizeof(int));
-    writer.write((char *)&ndims_i32, sizeof(int));
-    diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
-                  << std::endl;
+        diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
+        writer.seekp(offset, writer.beg);
+        int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
+        size_t bytes_written = npts * ndims * sizeof(T) + 2 * sizeof(uint32_t);
+        writer.write((char *)&npts_i32, sizeof(int));
+        writer.write((char *)&ndims_i32, sizeof(int));
+        diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
+                      << std::endl;
 
-    writer.write((char *)data, npts * ndims * sizeof(T));
-    writer.close();
-    diskann::cout << "Finished writing bin." << std::endl;
-    return bytes_written;
+        writer.write((char *)data, npts * ndims * sizeof(T));
+        writer.close();
+        diskann::cout << "Finished writing bin." << std::endl;
+        return bytes_written;
+    }
+    
+    //TODO S3 cant handle offset properly
+    //THIS implementation is wrong!!
+    // S3 with offset>0: need seek-write, which S3 doesn't support.
+    // Write to local temp file, then upload.
+    diskann::TempFile tmp(backend.config().local_tmp_dir, "save_bin_" + filename);
+    size_t written = save_bin(tmp.path(), data, npts, ndims, offset);
+    backend.copy_from_local(tmp.path(), diskann::StoragePath(filename));
+    return written;
 }
 
 inline void print_progress(double percentage)

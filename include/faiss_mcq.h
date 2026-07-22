@@ -19,8 +19,6 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
                              const std::string& faiss_factory_str,
                              DiskannBuildWorkMode work_mode);
 
-
 }
-
 
 #endif // FAISS_MCQ_H_

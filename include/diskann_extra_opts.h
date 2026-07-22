@@ -102,6 +102,13 @@ struct disk_builder_extra_opts_t{
     float graph_vamana_gpu_max_fraction = 0.06;
 
     uint32_t partition_num = 0; // number of partitions for WM_PARTITION_BUILD_INDEX
+
+    // Storage configuration
+    std::string s3_bucket;            // empty = local-only
+    std::string s3_endpoint;          // for non-AWS S3-compatible (e.g., MinIO)
+    std::string s3_region = "us-east-1";
+    std::string local_cache_dir;      // where ensure_local() stores downloads
+    std::string local_tmp_dir;        // where intermediate files go
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){

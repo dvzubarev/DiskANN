@@ -62,6 +62,7 @@ void fbin_file_t::assign(const fbin_file_t& f){
 }
 
 
+
 mmaped_fbin_file_t::mmaped_fbin_file_t(const std::string& path, const size_t points_limit,
                                        const size_t hard_limit, bool own_file)
 :fbin_file_t(path, points_limit, hard_limit, own_file)
@@ -94,16 +95,21 @@ mmaped_fbin_file_t& mmaped_fbin_file_t::operator=(mmaped_fbin_file_t&& f){
 
 
 void mmaped_fbin_file_t::init_buf(){
-    int fd = open(path.c_str(), O_RDONLY);
+    std::string local_path = path;
+    if (global_backend().is_s3()) {
+        local_path = global_backend().ensure_local(StoragePath(path));
+    }
+
+    int fd = open(local_path.c_str(), O_RDONLY);
     if (fd <= 0)
     {
-        std::cerr << "Failed to open: "<< path << std::endl;
+        std::cerr << "Failed to open: "<< local_path << std::endl;
         return;
     }
     struct stat sb;
     if (fstat(fd, &sb) != 0)
     {
-        std::cerr << "Failed to fstat: "<<path << std::endl;
+        std::cerr << "Failed to fstat: "<<local_path << std::endl;
         close(fd);
         return;
     }
@@ -116,11 +122,14 @@ void mmaped_fbin_file_t::init_buf(){
 }
 
 
-
 std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file, size_t read_blk_size)
 {
+    std::string local_path = data_file.path;
+    if (global_backend().is_s3()) {
+        local_path = global_backend().ensure_local(StoragePath(data_file.path));
+    }
 
-    auto preader = std::make_unique<cached_ifstream>(data_file.path, read_blk_size);
+    auto preader = std::make_unique<cached_ifstream>(local_path, read_blk_size);
 
     uint32_t npts32;
     uint32_t basedim32;
@@ -135,7 +144,11 @@ std::unique_ptr<float[]> load_vecs_from_data_file(const fbin_file_t& data_file)
     size_t num, dim;
     float* vecs;
     std::unique_ptr<float[]> vecs_guard;
-    diskann::load_bin<float>(data_file.path, vecs, num, dim, 0, data_file.num_points);
+    std::string load_path = data_file.path;
+    if (global_backend().is_s3()) {
+        load_path = global_backend().ensure_local(StoragePath(data_file.path));
+    }
+    diskann::load_bin<float>(load_path, vecs, num, dim, 0, data_file.num_points);
     vecs_guard.reset(vecs);
     assert (dim == data_file.dim);
 

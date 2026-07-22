@@ -1068,8 +1068,8 @@ void generate_disk_quantized_data(const fbin_file_t& data_file, const std::strin
     size_t train_size, train_dim;
     float *train_data;
 
-    // instantiates train_data with random sample updates train_size
-    gen_random_slice<T>(data_file.path, data_file.p_val(), train_data, train_size, train_dim);
+    // Step 1.10: Use resolved_path() so S3 files go through ensure_local()
+    gen_random_slice<T>(data_file.resolved_path(), data_file.p_val(), train_data, train_size, train_dim);
     diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
     if (disk_pq_dims > train_dim)
@@ -1098,8 +1098,8 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
     float *train_data;
     if (work_mode & WM_TRAIN_CODEC and  !file_exists(pq_pivots_path))
     {
-        // instantiates train_data with random sample updates train_size
-        gen_random_slice<T>(data_file.path, data_file.p_val(), train_data, train_size, train_dim);
+        // Step 1.10: Use resolved_path() so S3 files go through ensure_local()
+        gen_random_slice<T>(data_file.resolved_path(), data_file.p_val(), train_data, train_size, train_dim);
         diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = true;
@@ -1131,8 +1131,6 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
     }
 
 }
-
-// Instantations of supported templates
 
 template DISKANN_DLLEXPORT int generate_pq_data_from_pivots<int8_t>(const fbin_file_t& data_file, uint32_t num_centers,
                                                                     uint32_t num_pq_chunks,
@@ -1196,4 +1194,5 @@ template DISKANN_DLLEXPORT void generate_quantized_data<diskann::float16_t>(cons
                                                                diskann::Metric compareMetric,
                                                                const size_t num_pq_chunks, const bool use_opq,
                                                                const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+
 } // namespace diskann
