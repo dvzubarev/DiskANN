@@ -258,8 +258,12 @@ public:
     // Single-shot PutObject from a local file (small objects only).
     void put_object(const std::string &local_path, const StoragePath &path);
 
-private:
+    // Accessors for streaming upload classes (S3MultipartOutputStream).
     struct Impl;
+    Impl &impl() { return *impl_; }
+    const Impl &impl() const { return *impl_; }
+
+private:
     std::unique_ptr<Impl> impl_;
     StorageConfig config_;
 };

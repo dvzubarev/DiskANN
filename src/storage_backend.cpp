@@ -18,12 +18,18 @@
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
 #include <aws/s3/S3Client.h>
+#include <aws/s3/model/AbortMultipartUploadRequest.h>
+#include <aws/s3/model/CompleteMultipartUploadRequest.h>
+#include <aws/s3/model/CompletedMultipartUpload.h>
+#include <aws/s3/model/CompletedPart.h>
 #include <aws/s3/model/CopyObjectRequest.h>
 #include <aws/s3/model/CreateBucketRequest.h>
+#include <aws/s3/model/CreateMultipartUploadRequest.h>
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/PutObjectRequest.h>
+#include <aws/s3/model/UploadPartRequest.h>
 #include <aws/transfer/TransferManager.h>
 #include <aws/core/utils/threading/DefaultExecutor.h>
 
@@ -296,84 +302,6 @@ namespace
         return {size, mtime};
     }
 
-// ============================================================================
-// S3OutputStream: a temp-file-backed output stream that uploads to S3 on
-// destruction using TransferManager (streams from disk in parts with bounded
-// buffer memory; no whole-file RAM load).
-// ============================================================================
-// Usage:
-//   auto os = backend->open_write(path);
-//   os->write(data, size);
-//   os->flush();
-//   // os destructor uploads the temp file to S3 and cleans up.
-//
-class S3OutputStream : public std::ostream
-{
-public:
-    S3OutputStream(const StoragePath &path, S3StorageBackend *backend)
-        : std::ostream(&buf_), backend_(backend), path_(path)
-    {
-        // Prepare temp file path in fast local tmp dir.
-        std::string tmp_dir = backend_->config().local_tmp_dir;
-        if (tmp_dir.empty())
-            tmp_dir = "/tmp";
-        std::error_code ec;
-        std::filesystem::create_directories(tmp_dir, ec);
-
-        tmp_path_ = tmp_dir + "/s3_write_" + mangle(path.logical_path());
-
-        // Open the filebuf in binary write mode.
-        // std::filebuf needs the out flag explicitly.
-        if (!buf_.open(tmp_path_, std::ios::binary | std::ios::trunc | std::ios::out))
-            throw diskann::ANNException(
-                "S3OutputStream: cannot create temp file " + tmp_path_, -1);
-    }
-
-    ~S3OutputStream() override
-    {
-        // Close the filebuf first.
-        buf_.close();
-
-        if (!backend_)
-        {
-            std::error_code ec;
-            std::filesystem::remove(tmp_path_, ec);
-            return;
-        }
-
-        try
-        {
-            // Upload the temp file to S3, choosing single PutObject for
-            // small files and parallel multipart via TransferManager for
-            // large files.  No whole-file RAM load in either path:
-            // - PutObject streams from disk via FStream
-            // - TransferManager reads in 5 MiB parts.
-            backend_->upload_file(tmp_path_, path_);
-        }
-        catch (const std::exception &e)
-        {
-            diskann::cerr << "S3OutputStream::~S3OutputStream: upload failed: "
-                          << e.what() << std::endl;
-        }
-
-        // Always remove the temp file.
-        std::error_code ec;
-        std::filesystem::remove(tmp_path_, ec);
-    }
-
-    // Non-copyable, non-movable
-    S3OutputStream(const S3OutputStream &) = delete;
-    S3OutputStream &operator=(const S3OutputStream &) = delete;
-    S3OutputStream(S3OutputStream &&) = delete;
-    S3OutputStream &operator=(S3OutputStream &&) = delete;
-
-private:
-    std::filebuf buf_;
-    S3StorageBackend *backend_;
-    StoragePath path_;
-    std::string tmp_path_;
-};
-
 } // anonymous namespace
 
 // ============================================================================
@@ -551,6 +479,330 @@ private:
 };
 
 // ---------------------------------------------------------------------------
+// S3 multipart upload helpers – used by S3MultipartOutputStream below.
+// ---------------------------------------------------------------------------
+
+static constexpr size_t S3_PART_SIZE = 5ULL * 1024 * 1024; // 5 MiB – S3 minimum part size
+
+// RAII guard that aborts a multipart upload on destruction unless
+// explicitly dismissed (i.e., after a successful Complete).
+class MultipartUploadGuard
+{
+public:
+    MultipartUploadGuard(std::shared_ptr<Aws::S3::S3Client> client,
+                         const std::string &bucket, const std::string &key,
+                         std::string upload_id)
+        : client_(std::move(client)), bucket_(bucket), key_(key),
+          upload_id_(std::move(upload_id)) {}
+
+    ~MultipartUploadGuard()
+    {
+        if (dismissed_)
+            return;
+        // Best-effort abort; swallow errors.
+        Aws::S3::Model::AbortMultipartUploadRequest req;
+        req.SetBucket(bucket_);
+        req.SetKey(key_);
+        req.SetUploadId(upload_id_);
+        client_->AbortMultipartUpload(req);
+    }
+
+    void dismiss() { dismissed_ = true; }
+    const std::string &upload_id() const { return upload_id_; }
+
+    // Non-copyable, non-movable
+    MultipartUploadGuard(const MultipartUploadGuard &) = delete;
+    MultipartUploadGuard &operator=(const MultipartUploadGuard &) = delete;
+
+private:
+    std::shared_ptr<Aws::S3::S3Client> client_;
+    std::string bucket_;
+    std::string key_;
+    std::string upload_id_;
+    bool dismissed_ = false;
+};
+
+// Upload a single part (zero-copy via PreallocatedStreamBuf).
+// Returns a CompletedPart with part number and ETag.
+static Aws::S3::Model::CompletedPart upload_part(
+    const std::shared_ptr<Aws::S3::S3Client> &client,
+    const std::string &bucket, const std::string &key,
+    const std::string &upload_id, int part_number,
+    const char *data, size_t len)
+{
+    Aws::Utils::Stream::PreallocatedStreamBuf streambuf(
+        reinterpret_cast<unsigned char *>(const_cast<char *>(data)),
+        static_cast<uint64_t>(len));
+    auto body = Aws::MakeShared<Aws::IOStream>("upload_part", &streambuf);
+
+    Aws::S3::Model::UploadPartRequest req;
+    req.SetBucket(bucket);
+    req.SetKey(key);
+    req.SetUploadId(upload_id);
+    req.SetPartNumber(part_number);
+    req.SetContentLength(static_cast<long long>(len));
+    req.SetBody(body);
+
+    auto outcome = client->UploadPart(req);
+    if (!outcome.IsSuccess())
+    {
+        throw diskann::ANNException(
+            "S3MultipartUpload: UploadPart " + std::to_string(part_number) +
+                " failed: " + outcome.GetError().GetMessage(),
+            -1);
+    }
+
+    Aws::S3::Model::CompletedPart cp;
+    cp.SetETag(outcome.GetResult().GetETag());
+    cp.SetPartNumber(part_number);
+    return cp;
+}
+
+// Complete a multipart upload.
+static void complete_multipart_upload(
+    const std::shared_ptr<Aws::S3::S3Client> &client,
+    const std::string &bucket, const std::string &key,
+    const std::string &upload_id,
+    const Aws::Vector<Aws::S3::Model::CompletedPart> &parts)
+{
+    Aws::S3::Model::CompletedMultipartUpload completed;
+    for (const auto &p : parts)
+        completed.AddParts(p);
+
+    Aws::S3::Model::CompleteMultipartUploadRequest req;
+    req.SetBucket(bucket);
+    req.SetKey(key);
+    req.SetUploadId(upload_id);
+    req.SetMultipartUpload(completed);
+
+    auto outcome = client->CompleteMultipartUpload(req);
+    if (!outcome.IsSuccess())
+    {
+        throw diskann::ANNException(
+            "S3MultipartUpload: CompleteMultipartUpload failed: " +
+                outcome.GetError().GetMessage(),
+            -1);
+    }
+}
+
+// Create a multipart upload and return the upload_id.
+static std::string create_multipart_upload(
+    const std::shared_ptr<Aws::S3::S3Client> &client,
+    const std::string &bucket, const std::string &key)
+{
+    Aws::S3::Model::CreateMultipartUploadRequest req;
+    req.SetBucket(bucket);
+    req.SetKey(key);
+
+    auto outcome = client->CreateMultipartUpload(req);
+    if (!outcome.IsSuccess())
+    {
+        throw diskann::ANNException(
+            "S3MultipartUpload: CreateMultipartUpload failed: " +
+                outcome.GetError().GetMessage(),
+            -1);
+    }
+    return outcome.GetResult().GetUploadId();
+}
+
+// ===========================================================================
+// S3MultipartStreamBuf: a custom std::streambuf that uploads to S3 using
+// multipart upload.  No temp files.  Only one part (5 MiB) in memory at a time.
+//
+// Design:
+//   - Internal buffer of S3_PART_SIZE (5 MiB)
+//   - When buffer fills → upload as a part (zero-copy via PreallocatedStreamBuf)
+//   - On sync/destruction → upload remaining data as final part
+//   - Lazy initiation: CreateMultipartUpload is called on first write
+//   - If nothing was written, no S3 API calls are made at all
+//
+// Thread safety: NOT thread-safe (same as std::ostream).
+// ===========================================================================
+class S3MultipartStreamBuf : public std::streambuf
+{
+public:
+    S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path)
+        : backend_(backend), path_(path), buffer_(S3_PART_SIZE)
+    {
+        // Set up the put area.  setp(base, end) – put pointer starts at base.
+        setp(buffer_.data(), buffer_.data() + S3_PART_SIZE);
+    }
+
+    ~S3MultipartStreamBuf()
+    {
+        try
+        {
+            finalize();
+        }
+        catch (const std::exception &e)
+        {
+            diskann::cerr << "S3MultipartStreamBuf::~S3MultipartStreamBuf: "
+                          << e.what() << std::endl;
+            if (guard_)
+                guard_.reset(); // destructor aborts
+        }
+    }
+
+    // Non-copyable, non-movable
+    S3MultipartStreamBuf(const S3MultipartStreamBuf &) = delete;
+    S3MultipartStreamBuf &operator=(const S3MultipartStreamBuf &) = delete;
+
+protected:
+    // overflow(ch) is called when the put area is full and ch needs to be
+    // written.  We upload the current buffer as a part, reset, and store ch.
+    int_type overflow(int_type ch) override
+    {
+        if (ch == traits_type::eof())
+            return traits_type::eof();
+
+        // Upload the full buffer as a part.
+        flush_part();
+
+        // Reset put area and store ch.
+        setp(buffer_.data(), buffer_.data() + S3_PART_SIZE);
+        *pptr() = static_cast<char>(ch);
+        pbump(1);
+        return traits_type::to_int_type(ch);
+    }
+
+    // sync() is called on flush().  We cannot upload a partial part
+    // (S3 requires >= 5 MiB except for the last part), so we just
+    // ensure the stream state is clean.  The data will be uploaded
+    // when the buffer fills or on destruction.
+    int sync() override
+    {
+        return 0; // success
+    }
+
+    // S3 multipart uploads are write-only and sequential.
+    // Seeking is not supported.
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir,
+                     std::ios_base::openmode which) override
+    {
+        throw diskann::ANNException(
+            "S3MultipartStreamBuf: seekp() is not supported on S3 write streams", -1);
+    }
+
+    pos_type seekpos(pos_type pos, std::ios_base::openmode which) override
+    {
+        throw diskann::ANNException(
+            "S3MultipartStreamBuf: seekp() is not supported on S3 write streams", -1);
+    }
+
+private:
+    // Ensure multipart upload is initiated (lazy).
+    void ensure_initiated()
+    {
+        if (guard_)
+            return;
+        auto &impl = backend_->impl();
+        std::string upload_id = create_multipart_upload(
+            impl.client, impl.bucket, path_.logical_path());
+        guard_ = std::make_unique<MultipartUploadGuard>(
+            impl.client, impl.bucket, path_.logical_path(), upload_id);
+    }
+
+    // Upload the current put area as a part.
+    void flush_part()
+    {
+        size_t len = static_cast<size_t>(pptr() - pbase());
+        if (len == 0)
+            return;
+
+        ensure_initiated();
+
+        auto &impl = backend_->impl();
+        part_number_++;
+        auto cp = upload_part(
+            impl.client, impl.bucket, path_.logical_path(),
+            guard_->upload_id(), part_number_, buffer_.data(), len);
+        parts_.push_back(std::move(cp));
+    }
+
+    // Finalize: upload remaining data + complete multipart upload.
+    // If nothing was written, this is a no-op.
+    // If data fits in one part (< 5 MiB), uses PutObject for efficiency.
+    void finalize()
+    {
+        if (!guard_)
+        {
+            // Nothing was ever written or data fits in one part.
+            size_t len = static_cast<size_t>(pptr() - pbase());
+            if (len == 0)
+                return;
+            // Entire object fits in one part (< 5 MiB).  Use PutObject.
+            auto &impl = backend_->impl();
+            Aws::Utils::Stream::PreallocatedStreamBuf streambuf(
+                reinterpret_cast<unsigned char *>(
+                    const_cast<char *>(buffer_.data())),
+                static_cast<uint64_t>(len));
+            auto body =
+                Aws::MakeShared<Aws::IOStream>("put_buffer", &streambuf);
+
+            Aws::S3::Model::PutObjectRequest req;
+            req.SetBucket(impl.bucket);
+            req.SetKey(path_.logical_path());
+            req.SetBody(body);
+
+            auto outcome = impl.client->PutObject(req);
+            if (!outcome.IsSuccess())
+            {
+                throw diskann::ANNException(
+                    "S3MultipartStreamBuf: PutObject failed: " +
+                        outcome.GetError().GetMessage(),
+                    -1);
+            }
+            return;
+        }
+
+        // Upload remaining data as the final part.
+        size_t remaining = static_cast<size_t>(pptr() - pbase());
+        if (remaining > 0)
+        {
+            auto &impl = backend_->impl();
+            part_number_++;
+            auto cp = upload_part(
+                impl.client, impl.bucket, path_.logical_path(),
+                guard_->upload_id(), part_number_, buffer_.data(), remaining);
+            parts_.push_back(std::move(cp));
+        }
+
+        // Complete the multipart upload.
+        auto &impl = backend_->impl();
+        complete_multipart_upload(
+            impl.client, impl.bucket, path_.logical_path(),
+            guard_->upload_id(), parts_);
+
+        guard_->dismiss(); // success – prevent abort in guard destructor
+    }
+
+    S3StorageBackend *backend_;
+    StoragePath path_;
+    std::vector<char> buffer_;
+    int part_number_ = 0;
+    Aws::Vector<Aws::S3::Model::CompletedPart> parts_;
+    std::unique_ptr<MultipartUploadGuard> guard_;
+};
+
+// ===========================================================================
+// S3MultipartOutputStream: a thin std::ostream wrapper around
+// S3MultipartStreamBuf.  No temp files.  No full-content buffering.
+// ===========================================================================
+class S3MultipartOutputStream : public std::ostream
+{
+public:
+    S3MultipartOutputStream(const StoragePath &path, S3StorageBackend *backend)
+        : std::ostream(&buf_), buf_(backend, path) {}
+
+    // Non-copyable, non-movable
+    S3MultipartOutputStream(const S3MultipartOutputStream &) = delete;
+    S3MultipartOutputStream &operator=(const S3MultipartOutputStream &) = delete;
+
+private:
+    S3MultipartStreamBuf buf_;
+};
+
+// ---------------------------------------------------------------------------
 // open_read  –  full-object GET, returns a zero-copy streaming istream
 // ---------------------------------------------------------------------------
 std::unique_ptr<std::istream> S3StorageBackend::open_read(const StoragePath &path)
@@ -599,12 +851,13 @@ std::unique_ptr<std::istream> S3StorageBackend::open_read_with_range(
 }
 
 // ---------------------------------------------------------------------------
-// open_write  –  returns an S3OutputStream that buffers in memory and
-//                uploads to S3 on destruction.
+// open_write  –  returns a streaming output stream (no temp files, no
+//                full-content buffering).  Uses multipart upload under the
+//                hood: 5 MiB buffer, uploaded as parts, completed on close.
 // ---------------------------------------------------------------------------
 std::unique_ptr<std::ostream> S3StorageBackend::open_write(const StoragePath &path)
 {
-    return std::make_unique<S3OutputStream>(path, this);
+    return std::make_unique<S3MultipartOutputStream>(path, this);
 }
 
 // ---------------------------------------------------------------------------

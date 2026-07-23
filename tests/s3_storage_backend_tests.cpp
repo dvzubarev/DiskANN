@@ -529,3 +529,387 @@ BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy_cross_bucket, * utf::precondition(Requir
 }
 
 BOOST_AUTO_TEST_SUITE_END()
+
+// ===========================================================================
+// Streaming multipart upload tests (S3MultipartOutputStream)
+// ===========================================================================
+BOOST_FIXTURE_TEST_SUITE(S3MultipartUpload_tests, MinioFixture)
+
+// ---------------------------------------------------------------------------
+// 1. Empty stream: open + close without writing anything.
+//    No S3 object should be created.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_empty, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_empty.bin";
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        // Write nothing.
+    }
+
+    // Object should NOT exist (no S3 API calls for empty stream).
+    BOOST_TEST(!b.exists(diskann::StoragePath(key)));
+}
+
+// ---------------------------------------------------------------------------
+// 2. Micro data: just a few bytes (well under 5 MiB).
+//    Should use PutObject (not multipart).
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_micro, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_micro.bin";
+    std::string content = "hello";
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        *os<<content;
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == content.size());
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back == content);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Single byte write.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_single_byte, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_one_byte.bin";
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        char c = 'X';
+        os->write(&c, 1);
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == 1u);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back == "X");
+}
+
+// ---------------------------------------------------------------------------
+// 4. Exactly 5 MiB – one full part boundary.
+//    Buffer fills exactly, no overflow triggered, finalize uploads as
+//    the single (last) part.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_exact_5mib, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_exact_5mib.bin";
+    const size_t size = 5ULL * 1024 * 1024; // exactly 5 MiB
+    std::string content = make_random_content(size);
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == size);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == size);
+    // Spot-check a few positions.
+    BOOST_TEST(read_back[0] == content[0]);
+    BOOST_TEST(read_back[size - 1] == content[size - 1]);
+    BOOST_TEST(read_back[size / 2] == content[size / 2]);
+}
+
+// ---------------------------------------------------------------------------
+// 5. Exactly 5 MiB + 1 byte – triggers one overflow.
+//    First 5 MiB uploaded as part 1, remaining 1 byte as final part 2.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_5mib_plus_one, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_5mib_plus1.bin";
+    const size_t size = 5ULL * 1024 * 1024 + 1;
+    std::string content = make_random_content(size);
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == size);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == size);
+    BOOST_TEST(read_back[0] == content[0]);
+    BOOST_TEST(read_back[size - 1] == content[size - 1]);
+    BOOST_TEST(read_back[5 * 1024 * 1024] == content[5 * 1024 * 1024]);
+}
+
+// ---------------------------------------------------------------------------
+// 6. 10 MiB – exactly two full parts.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_exact_10mib, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_exact_10mib.bin";
+    const size_t size = 10ULL * 1024 * 1024;
+    std::string content = make_random_content(size);
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == size);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == size);
+    BOOST_TEST(read_back[0] == content[0]);
+    BOOST_TEST(read_back[size - 1] == content[size - 1]);
+    BOOST_TEST(read_back[size / 2] == content[size / 2]);
+}
+
+// ---------------------------------------------------------------------------
+// 7. 15 MiB – three full parts.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_15mib, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_15mib.bin";
+    const size_t size = 15ULL * 1024 * 1024;
+    std::string content = make_random_content(size);
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == size);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == size);
+    BOOST_TEST(read_back[0] == content[0]);
+    BOOST_TEST(read_back[size - 1] == content[size - 1]);
+    BOOST_TEST(read_back[5 * 1024 * 1024] == content[5 * 1024 * 1024]);
+    BOOST_TEST(read_back[10 * 1024 * 1024] == content[10 * 1024 * 1024]);
+}
+
+// ---------------------------------------------------------------------------
+// 8. Multiple small writes that accumulate to under 5 MiB.
+//    Should use PutObject (no multipart).
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_many_small_writes, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_many_writes.bin";
+
+    // Build expected content from many small writes.
+    std::string expected;
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        for (int i = 0; i < 1000; i++)
+        {
+            std::string chunk = "chunk_" + std::to_string(i) + "|";
+            os->write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            expected += chunk;
+        }
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == expected.size());
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back == expected);
+}
+
+// ---------------------------------------------------------------------------
+// 9. Multiple small writes that accumulate to > 5 MiB.
+//    Triggers multipart upload across multiple small writes.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_small_writes_cross_part_boundary, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_cross_boundary.bin";
+
+    // Write 100 KiB chunks until we exceed 6 MiB.
+    const size_t chunk_size = 100 * 1024; // 100 KiB
+    const size_t total = 6ULL * 1024 * 1024; // 6 MiB
+    std::string chunk = make_random_content(chunk_size);
+
+    std::string expected;
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        size_t written = 0;
+        while (written < total)
+        {
+            size_t to_write = std::min(chunk_size, total - written);
+            os->write(chunk.data(), static_cast<std::streamsize>(to_write));
+            expected.append(chunk.data(), to_write);
+            written += to_write;
+        }
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == total);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == total);
+    BOOST_TEST(read_back == expected);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Exactly 1 byte under 5 MiB (4 MiB + 1024*1024 - 1).
+//     Should use PutObject, not multipart.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_just_under_5mib, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_under_5mib.bin";
+    const size_t size = 5ULL * 1024 * 1024 - 1;
+    std::string content = make_random_content(size);
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == size);
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == size);
+    BOOST_TEST(read_back[0] == content[0]);
+    BOOST_TEST(read_back[size - 1] == content[size - 1]);
+}
+
+// ---------------------------------------------------------------------------
+// 11. Write via putc/sputn (character-level writes).
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_putc, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_putc.bin";
+
+    std::string expected;
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        for (char c = 'A'; c <= 'Z'; c++)
+        {
+            os->put(c);
+            expected += c;
+        }
+    }
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back == expected);
+}
+
+// ---------------------------------------------------------------------------
+// 12. Flush is a no-op (doesn't upload partial parts).
+//     Data is still uploaded on destruction.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_flush_noop, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_flush.bin";
+    std::string content = "flush test data";
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        os->write(content.data(), static_cast<std::streamsize>(content.size()));
+        os->flush(); // Should be a no-op
+        // Still in scope, destructor hasn't run yet.
+    }
+    // Now destructor has run, data should be on S3.
+
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back == content);
+}
+
+// ---------------------------------------------------------------------------
+// 13. Large sequential writes (each 1 MiB) totaling 12 MiB.
+//     Exercises overflow across multiple write() calls.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_1mib_writes, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_1mib_writes.bin";
+    const size_t chunk_size = 1ULL * 1024 * 1024; // 1 MiB
+    const int num_chunks = 12;
+    const size_t total = chunk_size * num_chunks;
+
+    std::vector<std::string> chunks;
+    for (int i = 0; i < num_chunks; i++)
+        chunks.push_back(make_random_content(chunk_size));
+
+    {
+        auto os = b.open_write(diskann::StoragePath(key));
+        for (const auto &chunk : chunks)
+            os->write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+    }
+
+    auto info = b.head_object(diskann::StoragePath(key));
+    BOOST_TEST(info.size == total);
+
+    // Verify content by reading back and comparing chunk by chunk.
+    auto stream = b.open_read(diskann::StoragePath(key));
+    std::string read_back((std::istreambuf_iterator<char>(*stream)),
+                          std::istreambuf_iterator<char>());
+    BOOST_TEST(read_back.size() == total);
+
+    size_t offset = 0;
+    for (const auto &chunk : chunks)
+    {
+        BOOST_TEST(read_back.substr(offset, chunk_size) == chunk);
+        offset += chunk_size;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 14. seekp() is not supported and should throw.
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_stream_seekp_throws, * utf::precondition(RequireMinio()))
+{
+    auto &b = *backend;
+    const std::string key = "stream_seekp.bin";
+
+    auto os = b.open_write(diskann::StoragePath(key));
+    os->write("data", 4);
+
+    // seekp should throw because S3 write streams are sequential-only.
+    BOOST_CHECK_THROW(os->seekp(0), diskann::ANNException);
+    BOOST_CHECK_THROW(os->seekp(0, std::ios::beg), diskann::ANNException);
+    BOOST_CHECK_THROW(os->seekp(0, std::ios::cur), diskann::ANNException);
+    BOOST_CHECK_THROW(os->seekp(0, std::ios::end), diskann::ANNException);
+}
+
+BOOST_AUTO_TEST_SUITE_END()
