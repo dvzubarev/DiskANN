@@ -255,8 +255,6 @@ public:
     //   >= MULTIPART_THRESHOLD          : TransferManager parallel multipart
     void upload_file(const std::string &local_path, const StoragePath &path);
 
-    // Single-shot PutObject from a local file (small objects only).
-    void put_object(const std::string &local_path, const StoragePath &path);
 
     // Accessors for streaming upload classes (S3MultipartOutputStream).
     struct Impl;
@@ -264,6 +262,9 @@ public:
     const Impl &impl() const { return *impl_; }
 
 private:
+    // Single-shot PutObject from a local file
+    void put_object(const std::string &local_path, const StoragePath &path);
+
     std::unique_ptr<Impl> impl_;
     StorageConfig config_;
 };
