@@ -1411,6 +1411,14 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     // disk needed!
     if (compareMetric == diskann::Metric::INNER_PRODUCT)
     {
+        //Code below does not work in general case. It may work for some
+        //specific datasets that hold some prerequisites conditions. For example
+        //it does not work on text2image dataset, you need to use other at least
+        //10 extra dimensions to approx IP with l2 on text2image.
+        //So instead of half-baked support just throw exception.
+        throw new diskann::ANNException("Inner product is not supported", -1, __FUNCTION__, __FILE__,
+                                        __LINE__);
+
         Timer timer;
         std::cout << "Using Inner Product search, so need to pre-process base "
                      "data into temp file. Please ensure there is additional "
