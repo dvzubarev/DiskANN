@@ -16,6 +16,7 @@
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/utils/stream/PreallocatedStreamBuf.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/CopyObjectRequest.h>
 #include <aws/s3/model/CreateBucketRequest.h>
@@ -695,17 +696,23 @@ void S3StorageBackend::copy_from_local(const std::string &local_path, const Stor
 }
 
 // ---------------------------------------------------------------------------
-// put_buffer  –  upload raw bytes to S3
+// put_buffer  –  upload raw bytes to S3 (zero-copy)
 // ---------------------------------------------------------------------------
 void S3StorageBackend::put_buffer(const StoragePath &path, const char *data, size_t len)
 {
-    auto body = std::make_shared<std::stringstream>(std::ios::binary | std::ios::in | std::ios::out);
-    body->write(data, static_cast<std::streamsize>(len));
-    body->seekg(0);
+    // Use PreallocatedStreamBuf to wrap the existing buffer without copying.
+    // The streambuf does NOT take ownership; caller must ensure buffer outlives
+    // the PutObject call (which is synchronous, so this is guaranteed here).
+    Aws::Utils::Stream::PreallocatedStreamBuf streambuf(
+        reinterpret_cast<unsigned char *>(const_cast<char *>(data)),
+        static_cast<uint64_t>(len));
+
+    auto body = Aws::MakeShared<Aws::IOStream>("put_buffer", &streambuf);
 
     Aws::S3::Model::PutObjectRequest req;
     req.SetBucket(impl_->bucket);
     req.SetKey(path.logical_path());
+    req.SetContentLength(static_cast<long long>(len));
     req.SetBody(body);
 
     auto outcome = impl_->client->PutObject(req);
