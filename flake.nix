@@ -12,11 +12,14 @@
           overlays = [ self.overlays.default faiss.overlays.default ];
           config = {
             allowUnfree = true;
+            permittedInsecurePackages = [
+              "minio-2025-10-15T17-29-55Z"
+            ];
           };
         };
     in {
       overlays.default = final: prev: {
-        aws-cpp-s3 = prev.aws-sdk-cpp.override{apis=["s3"];};
+        aws-cpp-s3 = prev.aws-sdk-cpp.override{apis=["s3" "transfer"];};
         diskann = final.callPackage ./nix {src=self;};
         diskann_debug = final.callPackage ./nix {src=self; debug=true;};
         diskann_clang = final.callPackage ./nix {

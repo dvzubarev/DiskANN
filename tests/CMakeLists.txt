@@ -5,7 +5,7 @@ if (NOT CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     set(CMAKE_COMPILE_WARNING_AS_ERROR ON)
 endif()
 
-find_package(Boost COMPONENTS unit_test_framework)
+find_package(Boost COMPONENTS unit_test_framework process)
 
 # For Windows, fall back to nuget version if find_package didn't find it.
 if (MSVC AND NOT Boost_FOUND)
@@ -36,8 +36,18 @@ endif()
 
 set(DISKANN_UNIT_TEST_SOURCES main.cpp index_write_parameters_builder_tests.cpp io_primitives_tests.cpp)
 
+# S3/MinIO tests.  Only built when curl is available (needed to verify MinIO
+# readiness) and when the test source file is present.
+find_program(CURL_EXECUTABLE curl)
+if (CURL_EXECUTABLE AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/s3_storage_backend_tests.cpp")
+    list(APPEND DISKANN_UNIT_TEST_SOURCES s3_storage_backend_tests.cpp)
+    message(STATUS "S3/MinIO unit tests enabled")
+else()
+    message(STATUS "S3/MinIO unit tests disabled (curl not found or source missing)")
+endif()
+
 add_executable(${PROJECT_NAME}_unit_tests ${DISKANN_SOURCES} ${DISKANN_UNIT_TEST_SOURCES})
-target_link_libraries(${PROJECT_NAME}_unit_tests ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::unit_test_framework)
+target_link_libraries(${PROJECT_NAME}_unit_tests ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::unit_test_framework Boost::process)
 
 add_test(NAME ${PROJECT_NAME}_unit_tests COMMAND ${PROJECT_NAME}_unit_tests)
 

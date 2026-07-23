@@ -93,6 +93,8 @@ struct StorageConfig
     std::string s3_bucket;     // empty = local-only
     std::string s3_endpoint;   // for non-AWS S3-compatible (e.g. MinIO)
     std::string s3_region = "us-east-1";
+    std::string s3_access_key; // empty = use default credentials chain
+    std::string s3_secret_key;
 
     // Cache / tmp
     std::string local_cache_dir; // where ensure_local() stores downloads
@@ -153,6 +155,11 @@ public:
 
     // --- Streaming I/O ---
     virtual std::unique_ptr<std::istream> open_read(const StoragePath &path) = 0;
+    // Open a stream that reads a specific byte range [start, end] (inclusive).
+    // This enables efficient metadata reads over S3 without downloading the
+    // entire object.
+    virtual std::unique_ptr<std::istream> open_read_with_range(
+        const StoragePath &path, size_t start, size_t end) = 0;
     virtual std::unique_ptr<std::ostream> open_write(const StoragePath &path) = 0;
 
     // --- Bulk operations ---
@@ -189,6 +196,8 @@ public:
     std::string ensure_local(const StoragePath &path) override;
 
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
+    std::unique_ptr<std::istream> open_read_with_range(
+        const StoragePath &path, size_t start, size_t end) override;
     std::unique_ptr<std::ostream> open_write(const StoragePath &path) override;
 
     void copy_from_local(const std::string &local_path, const StoragePath &dst) override;
@@ -209,7 +218,7 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// S3StorageBackend: uses AWS SDK + local cache (stub until Phase 2)
+// S3StorageBackend: uses AWS SDK + local cache
 // ---------------------------------------------------------------------------
 class S3StorageBackend : public StorageBackend
 {
@@ -226,6 +235,8 @@ public:
     std::string ensure_local(const StoragePath &path) override;
 
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
+    std::unique_ptr<std::istream> open_read_with_range(
+        const StoragePath &path, size_t start, size_t end) override;
     std::unique_ptr<std::ostream> open_write(const StoragePath &path) override;
 
     void copy_from_local(const std::string &local_path, const StoragePath &dst) override;
@@ -238,6 +249,15 @@ public:
     void copy(const StoragePath &src, StorageBackend &dst_backend,
               const StoragePath &dst) override;
 
+    // Upload a local file to S3, choosing the most efficient mechanism
+    // based on file size:
+    //   < MULTIPART_THRESHOLD (64 MiB) : single PutObject (lower latency)
+    //   >= MULTIPART_THRESHOLD          : TransferManager parallel multipart
+    void upload_file(const std::string &local_path, const StoragePath &path);
+
+    // Single-shot PutObject from a local file (small objects only).
+    void put_object(const std::string &local_path, const StoragePath &path);
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
@@ -248,5 +268,15 @@ private:
 // Global storage config singleton (initialized once at program start)
 // ---------------------------------------------------------------------------
 StorageConfig &global_storage_config();
+
+// Convenience accessor: returns the backend created from global_storage_config().
+// Must only be called after init_global_backend() (or never, in which case a
+// default LocalStorageBackend is lazily initialised on first call).
+StorageBackend &global_backend();
+
+// One-shot initialiser. Called once at program start (typically in
+// build_disk_index.cpp main()) when S3 is configured. It replaces the
+// default local-only backend with the configured one. Throws if called twice.
+void init_global_backend(const StorageConfig &cfg);
 
 } // namespace diskann
