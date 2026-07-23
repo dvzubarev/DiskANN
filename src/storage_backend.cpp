@@ -5,10 +5,13 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
 
@@ -107,7 +110,17 @@ ObjectInfo LocalStorageBackend::head_object(const StoragePath &path)
     info.size = static_cast<size_t>(fs::file_size(local, ec));
     if (ec)
         throw diskann::ANNException("LocalStorageBackend::head_object failed: " + ec.message(), -1);
-    // last_modified is not critical for local; leave empty
+
+    auto lwt = fs::last_write_time(local, ec);
+    if (!ec)
+    {
+        // C++20: file_clock -> system_clock
+        auto sys_time = std::chrono::file_clock::to_sys(lwt);
+        auto tt = std::chrono::system_clock::to_time_t(sys_time);
+        std::ostringstream oss;
+        oss << std::put_time(std::gmtime(&tt), "%a, %d %b %Y %H:%M:%S GMT");
+        info.last_modified = oss.str();
+    }
     return info;
 }
 

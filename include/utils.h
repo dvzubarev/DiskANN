@@ -60,74 +60,9 @@ typedef int FileHandle;
 #define PBSTR "||||||||||||||||||||||||||||||||||||||||||||||||||||||||||||"
 #define PBWIDTH 60
 
-inline bool file_exists_impl(const std::string &name, bool dirCheck = false)
+inline bool file_exists(const std::string &name)
 {
-    int val;
-#ifndef _WINDOWS
-    struct stat buffer;
-    val = stat(name.c_str(), &buffer);
-#else
-    // It is the 21st century but Windows API still thinks in 32-bit terms.
-    // Turns out calling stat() on a file > 4GB results in errno = 132
-    // (OVERFLOW). How silly is this!? So calling _stat64()
-    struct _stat64 buffer;
-    val = _stat64(name.c_str(), &buffer);
-#endif
-
-    if (val != 0)
-    {
-        switch (errno)
-        {
-        case EINVAL:
-            diskann::cout << "Invalid argument passed to stat()" << std::endl;
-            break;
-        case ENOENT:
-            // file is not existing, not an issue, so we won't cout anything.
-            break;
-        default:
-            diskann::cout << "Unexpected error in stat():" << errno << std::endl;
-            break;
-        }
-        return false;
-    }
-    else
-    {
-        // the file entry exists. If reqd, check if this is a directory.
-        return dirCheck ? buffer.st_mode & S_IFDIR : true;
-    }
-}
-
-inline bool file_exists(const std::string &name, bool dirCheck = false)
-{
-    // Check backend first for S3 paths
-    auto &backend = diskann::global_backend();
-    if (backend.is_s3() && !dirCheck) {
-        try {
-            return backend.exists(diskann::StoragePath(name));
-        } catch (...) {
-            return false;
-        }
-    }
-    
-#ifdef EXEC_ENV_OLS
-    bool exists = file_exists_impl(name, dirCheck);
-    if (exists)
-    {
-        return true;
-    }
-    if (!dirCheck)
-    {
-        // try with .enc extension
-        std::string enc_name = name + ENCRYPTED_EXTENSION;
-        return file_exists_impl(enc_name, dirCheck);
-    }
-    else
-    {
-        return exists;
-    }
-#else
     return diskann::global_backend().exists(diskann::StoragePath(name));
-#endif
 }
 
 inline void open_file_to_write(std::ofstream &writer, const std::string &filename)
@@ -154,39 +89,25 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
 
 inline size_t get_file_size(const std::string &fname)
 {
-    std::ifstream reader(fname, std::ios::binary | std::ios::ate);
-    if (!reader.fail() && reader.is_open())
-    {
-        size_t end_pos = reader.tellg();
-        reader.close();
-        return end_pos;
-    }
-    else
+    auto &backend = diskann::global_backend();
+    diskann::StoragePath sp(fname);
+    if (!backend.exists(sp))
     {
         diskann::cerr << "Could not open file: " << fname << std::endl;
         return 0;
     }
+    return backend.head_object(sp).size;
 }
 
 inline int delete_file(const std::string &fileName)
 {
-    if (file_exists(fileName))
+    auto &backend = diskann::global_backend();
+    diskann::StoragePath sp(fileName);
+    if (backend.exists(sp))
     {
-        auto rc = ::remove(fileName.c_str());
-        if (rc != 0)
-        {
-            diskann::cerr << "Could not delete file: " << fileName
-                          << " even though it exists. This might indicate a permissions "
-                             "issue. "
-                             "If you see this message, please contact the diskann team."
-                          << std::endl;
-        }
-        return rc;
+        backend.remove(sp);
     }
-    else
-    {
-        return 0;
-    }
+    return 0;
 }
 
 // generates formatted_label and _labels_map file.
@@ -344,48 +265,11 @@ inline void GenRandom(std::mt19937 &rng, unsigned *addr, unsigned size, unsigned
 }
 
 // get_bin_metadata functions START
-inline void get_bin_metadata_impl(std::basic_istream<char> &reader, size_t &nrows, size_t &ncols, size_t offset = 0)
-{
-    int nrows_32, ncols_32;
-    reader.seekg(offset, reader.beg);
-    reader.read((char *)&nrows_32, sizeof(int));
-    reader.read((char *)&ncols_32, sizeof(int));
-    nrows = nrows_32;
-    ncols = ncols_32;
-}
-
-#ifdef EXEC_ENV_OLS
-inline void get_bin_metadata(MemoryMappedFiles &files, const std::string &bin_file, size_t &nrows, size_t &ncols,
-                             size_t offset = 0)
-{
-    diskann::cout << "Getting metadata for file: " << bin_file << std::endl;
-    auto fc = files.getContent(bin_file);
-    // auto                     cb = ContentBuf((char*) fc._content, fc._size);
-    // std::basic_istream<char> reader(&cb);
-    // get_bin_metadata_impl(reader, nrows, ncols, offset);
-
-    int nrows_32, ncols_32;
-    int32_t *metadata_ptr = (int32_t *)((char *)fc._content + offset);
-    nrows_32 = *metadata_ptr;
-    ncols_32 = *(metadata_ptr + 1);
-    nrows = nrows_32;
-    ncols = ncols_32;
-}
-#endif
-
 inline void get_bin_metadata(const std::string &bin_file, size_t &nrows, size_t &ncols, size_t offset = 0)
 {
     auto &backend = diskann::global_backend();
-    if (!backend.is_s3()) {
-        std::ifstream reader(bin_file.c_str(), std::ios::binary);
-        get_bin_metadata_impl(reader, nrows, ncols, offset);
-        return;
-    }
-    // S3: byte-range GET for just the 8-byte header
-    size_t end_byte = offset + 7;
-    auto stream = backend.open_read_with_range(diskann::StoragePath(bin_file), offset, end_byte);
-    if (!stream->good())
-        throw diskann::ANNException("get_bin_metadata: cannot open " + bin_file, -1);
+    diskann::StoragePath sp(bin_file);
+    auto stream = backend.open_read_with_range(sp, offset, offset + 7);
     uint32_t npts32, ndims32;
     stream->read(reinterpret_cast<char*>(&npts32), 4);
     stream->read(reinterpret_cast<char*>(&ndims32), 4);
@@ -431,29 +315,6 @@ template <typename T> inline std::string getValues(T *data, size_t num)
     return stream.str();
 }
 
-// load_bin functions START
-template <typename T>
-inline void load_bin_impl(std::basic_istream<char> &reader, T *&data, size_t &npts, size_t &dim, size_t file_offset = 0, size_t limit = 0)
-{
-    int npts_i32, dim_i32;
-
-    reader.seekg(file_offset, reader.beg);
-    reader.read((char *)&npts_i32, sizeof(int));
-    reader.read((char *)&dim_i32, sizeof(int));
-    npts = (unsigned)npts_i32;
-    dim = (unsigned)dim_i32;
-
-    if(limit && npts > limit){
-        std::cout << "Metadata: #real_pts = " << npts << " limit to first "<< limit <<", #dims = "<<dim<< std::endl;
-        npts = limit;
-    }else{
-        std::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << "..." << std::endl;
-    }
-
-    data = new T[npts * dim];
-    reader.read((char *)data, npts * dim * sizeof(T));
-}
-
 #ifdef EXEC_ENV_OLS
 template <typename T>
 inline void load_bin(MemoryMappedFiles &files, const std::string &bin_file, T *&data, size_t &npts, size_t &dim,
@@ -495,76 +356,36 @@ template <typename T>
 inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t &dim, size_t offset = 0, size_t limit = 0)
 {
     auto &backend = diskann::global_backend();
-    
-    if (!backend.is_s3()) {
-        diskann::cout << "Reading bin file " << bin_file.c_str() << " ..." << std::endl;
-        std::ifstream reader;
-        reader.exceptions(std::ifstream::failbit | std::ifstream::badbit);
-        try {
-            diskann::cout << "Opening bin file " << bin_file.c_str() << "... " << std::endl;
-            reader.open(bin_file, std::ios::binary | std::ios::ate);
-            reader.seekg(0);
-            load_bin_impl<T>(reader, data, npts, dim, offset, limit);
-        } catch (std::system_error &e) {
-            throw FileException(bin_file, e, __FUNCSIG__, __FILE__, __LINE__);
-        }
-        diskann::cout << "done." << std::endl;
-        return;
-    }
-    
-    // S3: use byte-range downloads for efficiency when offset > 0 or limit > 0
-    if (offset > 0 || limit > 0) {
-        // offset is a byte offset to the section header (same as local backend)
-        // Read the header at the given byte offset
-        auto header_stream = backend.open_read_with_range(
-            diskann::StoragePath(bin_file), offset, offset + 7);
-        
-        uint32_t npts32, dim32;
-        header_stream->read((char*)&npts32, sizeof(uint32_t));
-        header_stream->read((char*)&dim32, sizeof(uint32_t));
-        
-        npts = npts32;
-        dim = dim32;
-        
-        if (limit > 0 && npts > limit) {
-            diskann::cout << "Metadata: #real_pts = " << npts << " limit to first " << limit << ", #dims = " << dim << std::endl;
-            npts = limit;
-        } else {
-            diskann::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << std::endl;
-        }
-        
-        // Download data portion: starts right after the 8-byte header
-        size_t data_start = offset + 8;
-        size_t data_size = npts * dim * sizeof(T);
-        auto data_stream = backend.open_read_with_range(
-            diskann::StoragePath(bin_file), data_start, data_start + data_size - 1);
-        
-        data = new T[npts * dim];
-        data_stream->read((char*)data, npts * dim * sizeof(T));
-        
-        diskann::cout << "done." << std::endl;
-        return;
-    }
-    
-    // S3 offset=0, limit=0: download header via range, then data
-    auto header_stream = backend.open_read_with_range(
-        diskann::StoragePath(bin_file), 0, 7);
-    
+    diskann::StoragePath sp(bin_file);
+
+    diskann::cout << "Reading bin file " << bin_file.c_str() << " ..." << std::endl;
+
+    // Step 1: Read header (npts + dim) at the given byte offset
+    auto header_stream = backend.open_read_with_range(sp, offset, offset + 7);
     uint32_t npts32, dim32;
-    header_stream->read((char*)&npts32, sizeof(uint32_t));
-    header_stream->read((char*)&dim32, sizeof(uint32_t));
-    
+    header_stream->read(reinterpret_cast<char*>(&npts32), sizeof(uint32_t));
+    header_stream->read(reinterpret_cast<char*>(&dim32), sizeof(uint32_t));
     npts = npts32;
     dim = dim32;
-    diskann::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << std::endl;
-    
-    size_t data_size = npts * dim * sizeof(T);
-    auto data_stream = backend.open_read_with_range(
-        diskann::StoragePath(bin_file), 8, 8 + data_size - 1);
-    
+
+    // Step 2: Apply limit
+    if (limit > 0 && npts > limit) {
+        diskann::cout << "Metadata: #real_pts = " << npts << " limit to first " << limit
+                      << ", #dims = " << dim << std::endl;
+        npts = limit;
+    } else {
+        diskann::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << "..." << std::endl;
+    }
+
+    // Step 3: Read data (starts right after the 8-byte header)
     data = new T[npts * dim];
-    data_stream->read((char*)data, data_size);
-    
+    size_t data_start = offset + 2 * sizeof(uint32_t);
+    size_t data_bytes = npts * dim * sizeof(T);
+    if (data_bytes > 0) {
+        auto data_stream = backend.open_read_with_range(sp, data_start, data_start + data_bytes - 1);
+        data_stream->read(reinterpret_cast<char*>(data), data_bytes);
+    }
+
     diskann::cout << "done." << std::endl;
 }
 
@@ -754,18 +575,10 @@ inline void load_bin(MemoryMappedFiles &files, const std::string &bin_file, std:
 }
 #endif
 
-inline void copy_file(std::string in_file, std::string out_file)
+inline void copy_file(const std::string &in_file, const std::string &out_file)
 {
-    std::ifstream source(in_file, std::ios::binary);
-    std::ofstream dest(out_file, std::ios::binary);
-
-    std::istreambuf_iterator<char> begin_source(source);
-    std::istreambuf_iterator<char> end_source;
-    std::ostreambuf_iterator<char> begin_dest(dest);
-    std::copy(begin_source, end_source, begin_dest);
-
-    source.close();
-    dest.close();
+    auto &backend = diskann::global_backend();
+    backend.copy(diskann::StoragePath(in_file), backend, diskann::StoragePath(out_file));
 }
 
 DISKANN_DLLEXPORT double calculate_recall(unsigned num_queries, unsigned *gold_std, float *gs_dist, unsigned dim_gs,
@@ -810,46 +623,39 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
         throw diskann::ANNException(error_message, -1);
     }
 }
+inline std::unique_ptr<std::ostream>open_writer(const std::string &filename)
+{
+    auto &backend = diskann::global_backend();
+    return backend.open_write(diskann::StoragePath(filename));
+}
 
+template <typename T>
+inline size_t bin_file_size_estimate(size_t npts, size_t ndims)
+{
+    size_t data_bytes = npts * ndims * sizeof(T);
+    return 2 * sizeof(uint32_t) + data_bytes;
+}
 template <typename T>
 inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims, size_t offset = 0)
 {
-    auto &backend = diskann::global_backend();
-
-    if (backend.is_s3()) {
-        //TODO S3 cant handle offset properly. Remove offset from signature. when we fix all call sites.
-        //THIS implementation is wrong!!
-        if(offset != 0){
-            throw diskann::ANNException("save_bin: Offset > 0 is unsupported for s3 backend", -1);
-        }
-        // S3 path: always write to buffer and upload (S3 can't seek)
-        size_t data_bytes = npts * ndims * sizeof(T);
-        size_t total = 2 * sizeof(uint32_t) + data_bytes;
-        std::vector<char> buf(total);
-        int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-        memcpy(buf.data(), &npts_i32, sizeof(int));
-        memcpy(buf.data() + sizeof(int), &ndims_i32, sizeof(int));
-        memcpy(buf.data() + 2 * sizeof(int), data, data_bytes);
-        backend.put_buffer(diskann::StoragePath(filename), buf.data(), total);
-        return total;
+    if (offset != 0) {
+        throw diskann::ANNException("save_bin: offset > 0 is not supported", -1);
     }
 
-    // Local path
-    std::ofstream writer;
-    open_file_to_write(writer, filename);
+    auto &backend = diskann::global_backend();
+    auto writer = backend.open_write(diskann::StoragePath(filename));
+
+    size_t bytes_written = bin_file_size_estimate<T>(npts, ndims);
 
     diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
-    writer.seekp(offset, writer.beg);
     int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-    size_t bytes_written = npts * ndims * sizeof(T) + 2 * sizeof(uint32_t);
-    writer.write((char *)&npts_i32, sizeof(int));
-    writer.write((char *)&ndims_i32, sizeof(int));
+    writer->write((char *)&npts_i32, sizeof(int));
+    writer->write((char *)&ndims_i32, sizeof(int));
+    writer->write((char *)data, npts * ndims * sizeof(T));
+    writer.reset(); // flush + close
+
     diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
                   << std::endl;
-
-    writer.write((char *)data, npts * ndims * sizeof(T));
-    writer.close();
-    diskann::cout << "Finished writing bin." << std::endl;
     return bytes_written;
 }
 
@@ -1058,39 +864,22 @@ template <typename T> void save_Tvecs(const char *filename, T *data, size_t npts
 }
 template <typename T>
 inline size_t save_data_in_base_dimensions(const std::string &filename, T *data, size_t npts, size_t ndims,
-                                           size_t aligned_dim, size_t offset = 0)
+                                           size_t aligned_dim)
 {
     auto &backend = diskann::global_backend();
-    
-    if (backend.is_s3()) {
-        // S3 path: write to buffer and upload
-        size_t data_bytes = npts * ndims * sizeof(T);
-        size_t total = 2 * sizeof(uint32_t) + data_bytes;
-        std::vector<char> buf(total);
-        int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-        memcpy(buf.data(), &npts_i32, sizeof(int));
-        memcpy(buf.data() + sizeof(int), &ndims_i32, sizeof(int));
-        for (size_t i = 0; i < npts; i++)
-        {
-            memcpy(buf.data() + 2 * sizeof(int) + i * ndims * sizeof(T),
-                   data + i * aligned_dim, ndims * sizeof(T));
-        }
-        backend.put_buffer(diskann::StoragePath(filename), buf.data(), total);
-        return total;
-    }
-    
-    std::ofstream writer;
-    open_file_to_write(writer, filename);
+    auto writer = backend.open_write(diskann::StoragePath(filename));
+
+    size_t data_bytes = npts * ndims * sizeof(T);
+    size_t bytes_written = 2 * sizeof(uint32_t) + data_bytes;
+
     int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-    size_t bytes_written = 2 * sizeof(uint32_t) + npts * ndims * sizeof(T);
-    writer.seekp(offset, writer.beg);
-    writer.write((char *)&npts_i32, sizeof(int));
-    writer.write((char *)&ndims_i32, sizeof(int));
+    writer->write((char *)&npts_i32, sizeof(int));
+    writer->write((char *)&ndims_i32, sizeof(int));
     for (size_t i = 0; i < npts; i++)
     {
-        writer.write((char *)(data + i * aligned_dim), ndims * sizeof(T));
+        writer->write((char *)(data + i * aligned_dim), ndims * sizeof(T));
     }
-    writer.close();
+    writer.reset(); // flush + close
     return bytes_written;
 }
 

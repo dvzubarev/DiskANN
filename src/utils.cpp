@@ -73,7 +73,7 @@ bool AvxSupportedCPU = false;
 namespace diskann
 {
 
-void block_convert(std::ofstream &writr, std::ifstream &readr, float *read_buf, size_t npts, size_t ndims)
+void block_convert(std::ostream &writr, std::istream &readr, float *read_buf, size_t npts, size_t ndims)
 {
     readr.read((char *)read_buf, npts * ndims * sizeof(float));
     uint32_t ndims_u32 = (uint32_t)ndims;
@@ -96,19 +96,20 @@ void block_convert(std::ofstream &writr, std::ifstream &readr, float *read_buf, 
 
 void normalize_data_file(const std::string &inFileName, const std::string &outFileName, size_t points_limit)
 {
-    std::ifstream readr(inFileName, std::ios::binary);
-    std::ofstream writr(outFileName, std::ios::binary);
+    auto &backend = diskann::global_backend();
+    auto readr = backend.open_read(StoragePath{inFileName});
+    auto writr = backend.open_write(StoragePath{outFileName});
 
     int npts_s32, ndims_s32;
-    readr.read((char *)&npts_s32, sizeof(int32_t));
-    readr.read((char *)&ndims_s32, sizeof(int32_t));
+    readr->read((char *)&npts_s32, sizeof(int32_t));
+    readr->read((char *)&ndims_s32, sizeof(int32_t));
 
     if (points_limit && npts_s32 > points_limit) {
         npts_s32 = points_limit;
     }
 
-    writr.write((char *)&npts_s32, sizeof(int32_t));
-    writr.write((char *)&ndims_s32, sizeof(int32_t));
+    writr->write((char *)&npts_s32, sizeof(int32_t));
+    writr->write((char *)&ndims_s32, sizeof(int32_t));
 
     size_t npts = (size_t)npts_s32;
     size_t ndims = (size_t)ndims_s32;
@@ -123,7 +124,7 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
     for (size_t i = 0; i < nblks; i++)
     {
         size_t cblk_size = std::min(npts - i * blk_size, blk_size);
-        block_convert(writr, readr, read_buf, cblk_size, ndims);
+        block_convert(*writr, *readr, read_buf, cblk_size, ndims);
     }
     delete[] read_buf;
 

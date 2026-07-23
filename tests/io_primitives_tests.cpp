@@ -289,39 +289,21 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_with_offset, backend_dataset, b
     diskann::save_bin<float>(path, data0.data(), npts0, dim0);
 
     // Section 0 occupies: 8 + npts0*dim0*sizeof(float)
-    size_t section1_byte = 8 + npts0 * dim0 * sizeof(float);
-
-    if (kind == BackendKind::S3) {
-        // Re-read section 0, append section 1, upload as one object
-        size_t total = section1_byte + 8 + npts1 * dim1 * sizeof(float);
-        std::vector<char> buf(total);
-
-        auto stream0 = diskann::global_backend().open_read(
-            diskann::StoragePath(path));
-        stream0->read(buf.data(), section1_byte);
-
-        int n1 = (int)npts1, d1 = (int)dim1;
-        memcpy(buf.data() + section1_byte, &n1, 4);
-        memcpy(buf.data() + section1_byte + 4, &d1, 4);
-        memcpy(buf.data() + section1_byte + 8, data1.data(),
-               npts1 * dim1 * sizeof(float));
-
-        diskann::global_backend().put_buffer(
-            diskann::StoragePath(path), buf.data(), total);
-    } else {
-        std::ofstream writer(path,
-                             std::ios::binary | std::ios::in | std::ios::out);
-        writer.seekp(section1_byte, writer.beg);
-        int n1 = (int)npts1, d1 = (int)dim1;
-        writer.write((char*)&n1, 4);
-        writer.write((char*)&d1, 4);
-        writer.write((char*)data1.data(), npts1 * dim1 * sizeof(float));
-        writer.close();
+    {
+        auto writer = diskann::global_backend().open_write(diskann::StoragePath(path));
+        writer->write((char*)&npts0, 4);
+        writer->write((char*)&dim0, 4);
+        writer->write((char*)data0.data(), npts0 * dim0 * sizeof(float));
+        writer->write((char*)&npts1, 4);
+        writer->write((char*)&dim1, 4);
+        writer->write((char*)data1.data(), npts1 * dim1 * sizeof(float));
     }
+    
 
     float* loaded = nullptr;
     size_t ln, ld;
 
+    size_t section1_byte = 8 + npts0 * dim0 * sizeof(float);
     // Load section 1 at its byte offset
     diskann::load_bin<float>(path, loaded, ln, ld, section1_byte, 0);
     BOOST_TEST(ln == npts1);
@@ -427,6 +409,96 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_vecs_from_data_file, backend_da
     auto vecs = diskann::load_vecs_from_data_file(fbin);
     for (size_t i = 0; i < npts * dim; ++i)
         BOOST_TEST(vecs[i] == data[i]);
+}
+
+// ---------------------------------------------------------------------------
+// 10. copy_file
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_file, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string src_path = test_path("copy_src.bin");
+    std::string dst_path = (kind == BackendKind::S3)
+        ? "io_tests/copy_dst.bin"
+        : std::filesystem::path(src_path).parent_path().string() + "/copy_dst.bin";
+
+    const size_t npts = 50, dim = 8;
+    std::vector<float> data(npts * dim);
+    fill_random(data.data(), data.size(), 10.0f);
+
+    diskann::save_bin<float>(src_path, data.data(), npts, dim);
+
+    // Copy the file
+    diskann::copy_file(src_path, dst_path);
+
+    // Verify destination exists and content matches
+    BOOST_TEST(file_exists(dst_path));
+
+    float* loaded = nullptr;
+    size_t ln, ld;
+    diskann::load_bin<float>(dst_path, loaded, ln, ld);
+    BOOST_TEST(ln == npts);
+    BOOST_TEST(ld == dim);
+    for (size_t i = 0; i < npts * dim; ++i)
+        BOOST_TEST(loaded[i] == data[i]);
+    delete[] loaded;
+
+    // Clean up destination
+    if (kind == BackendKind::S3) {
+        diskann::global_backend().remove(diskann::StoragePath(dst_path));
+    } else {
+        std::remove(dst_path.c_str());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 11. delete_file
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_delete_file, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("to_delete.bin");
+
+    const size_t npts = 10, dim = 4;
+    std::vector<float> data(npts * dim);
+    fill_random(data.data(), data.size(), 5.0f);
+    diskann::save_bin<float>(path, data.data(), npts, dim);
+
+    BOOST_TEST(file_exists(path));
+
+    // Delete and verify gone
+    delete_file(path);
+    BOOST_TEST(!file_exists(path));
+
+    // Deleting again should be a no-op (no crash)
+    delete_file(path);
+}
+
+// ---------------------------------------------------------------------------
+// 12. get_file_size
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_get_file_size, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("sized.bin");
+
+    // Non-existent file returns 0
+    BOOST_TEST(get_file_size(path) == 0u);
+
+    const size_t npts = 25, dim = 8;
+    std::vector<float> data(npts * dim);
+    fill_random(data.data(), data.size(), 3.0f);
+    diskann::save_bin<float>(path, data.data(), npts, dim);
+
+    // Expected size: 8-byte header + payload
+    size_t expected = 2 * sizeof(uint32_t) + npts * dim * sizeof(float);
+    BOOST_TEST(get_file_size(path) == expected);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
