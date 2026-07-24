@@ -295,6 +295,7 @@ struct MinioFixture
         cfg.s3_region = "us-east-1";
         cfg.s3_access_key = "minioadmin";
         cfg.s3_secret_key = "minioadmin";
+        cfg.s3_part_size = 5ULL * 1024 * 1024; // 5 MiB – matches existing test expectations
         cfg.local_cache_dir = "/tmp/diskann_test_cache";
         cfg.local_tmp_dir = "/tmp";
 

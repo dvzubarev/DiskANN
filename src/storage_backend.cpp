@@ -495,7 +495,8 @@ private:
 // S3 multipart upload helpers – used by S3MultipartOutputStream below.
 // ---------------------------------------------------------------------------
 
-static constexpr size_t S3_PART_SIZE = 5ULL * 1024 * 1024; // 5 MiB – S3 minimum part size
+// S3 minimum part size – lower bound for s3_part_size in StorageConfig.
+static constexpr size_t S3_MIN_PART_SIZE = 5ULL * 1024 * 1024; // 5 MiB
 
 // RAII guard that aborts a multipart upload on destruction unless
 // explicitly dismissed (i.e., after a successful Complete).
@@ -623,7 +624,7 @@ static std::string create_multipart_upload(
 // multipart upload.  No temp files.  Only one part (5 MiB) in memory at a time.
 //
 // Design:
-//   - Internal buffer of S3_PART_SIZE (5 MiB)
+//   - Internal buffer of s3_part_size bytes (default 20 MiB)
 //   - When buffer fills → upload as a part (zero-copy via PreallocatedStreamBuf)
 //   - On sync/destruction → upload remaining data as final part
 //   - Lazy initiation: CreateMultipartUpload is called on first write
@@ -635,10 +636,12 @@ class S3MultipartStreamBuf : public std::streambuf
 {
 public:
     S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path)
-        : backend_(backend), path_(path), buffer_(S3_PART_SIZE)
+        : backend_(backend), path_(path),
+          part_size_(backend->config().s3_part_size),
+          buffer_(part_size_)
     {
         // Set up the put area.  setp(base, end) – put pointer starts at base.
-        setp(buffer_.data(), buffer_.data() + S3_PART_SIZE);
+        setp(buffer_.data(), buffer_.data() + part_size_);
     }
 
     ~S3MultipartStreamBuf()
@@ -672,7 +675,7 @@ protected:
         flush_part();
 
         // Reset put area and store ch.
-        setp(buffer_.data(), buffer_.data() + S3_PART_SIZE);
+        setp(buffer_.data(), buffer_.data() + part_size_);
         *pptr() = static_cast<char>(ch);
         pbump(1);
         return traits_type::to_int_type(ch);
@@ -743,28 +746,8 @@ private:
             size_t len = static_cast<size_t>(pptr() - pbase());
             if (len == 0)
                 return;
-            // Entire object fits in one part (< 5 MiB).  Use PutObject.
-            auto &impl = backend_->impl();
-            Aws::Utils::Stream::PreallocatedStreamBuf streambuf(
-                reinterpret_cast<unsigned char *>(
-                    const_cast<char *>(buffer_.data())),
-                static_cast<uint64_t>(len));
-            auto body =
-                Aws::MakeShared<Aws::IOStream>("put_buffer", &streambuf);
-
-            Aws::S3::Model::PutObjectRequest req;
-            req.SetBucket(impl.bucket);
-            req.SetKey(path_.logical_path());
-            req.SetBody(body);
-
-            auto outcome = impl.client->PutObject(req);
-            if (!outcome.IsSuccess())
-            {
-                throw diskann::ANNException(
-                    "S3MultipartStreamBuf: PutObject failed: " +
-                        outcome.GetError().GetMessage(),
-                    -1);
-            }
+            // Entire object fits in one part. Use put_buffer.
+            backend_->put_buffer(path_, buffer_.data(), len);
             return;
         }
 
@@ -791,6 +774,7 @@ private:
 
     S3StorageBackend *backend_;
     StoragePath path_;
+    size_t part_size_;
     std::vector<char> buffer_;
     int part_number_ = 0;
     Aws::Vector<Aws::S3::Model::CompletedPart> parts_;

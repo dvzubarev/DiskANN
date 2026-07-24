@@ -96,6 +96,9 @@ struct StorageConfig
     std::string s3_access_key; // empty = use default credentials chain
     std::string s3_secret_key;
 
+    // S3 tuning
+    size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB default part size for multipart uploads
+
     // Cache / tmp
     std::string local_cache_dir; // where ensure_local() stores downloads
     std::string local_tmp_dir;   // where intermediate files go
