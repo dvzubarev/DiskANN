@@ -501,4 +501,177 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_get_file_size, backend_dataset, bk)
     BOOST_TEST(get_file_size(path) == expected);
 }
 
+// ---------------------------------------------------------------------------
+// 13. load_aligned_bin
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_aligned_bin, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("aligned.bin");
+
+    // dim=7, aligned_dim=8 (rounded up to multiple of 8)
+    const size_t npts = 20, dim = 7, aligned_dim = 8;
+    std::vector<float> src(npts * aligned_dim, 0.0f);
+    for (size_t i = 0; i < npts; ++i)
+        fill_random(src.data() + i * aligned_dim, dim, 3.0f);
+
+    diskann::save_data_in_base_dimensions(path, src.data(), npts, dim, aligned_dim);
+    size_t stored_npts, stored_dim;
+    diskann::get_bin_metadata(path, stored_npts, stored_dim);
+    BOOST_TEST(stored_npts == npts);
+    BOOST_TEST(stored_dim == dim);
+
+
+    float* loaded = nullptr;
+    size_t ln, ld, lrd;
+    diskann::load_aligned_bin<float>(path, loaded, ln, ld, lrd);
+
+    BOOST_TEST(ln == npts);
+    BOOST_TEST(ld == dim);
+    BOOST_TEST(lrd == aligned_dim);
+
+    // Verify all data (including zero-padding per row)
+    for (size_t i = 0; i < npts * aligned_dim; ++i)
+        BOOST_TEST(loaded[i] == src[i]);
+
+    diskann::aligned_free(loaded);
+}
+
+// ---------------------------------------------------------------------------
+// 14. load_aligned_bin with dim == aligned_dim (no padding needed)
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_aligned_bin_no_pad, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("aligned_nopad.bin");
+
+    const size_t npts = 15, dim = 8; // dim is multiple of 8
+    std::vector<float> src(npts * dim);
+    fill_random(src.data(), npts * dim, 5.0f);
+
+    diskann::save_bin<float>(path, src.data(), npts, dim);
+
+    float* loaded = nullptr;
+    size_t ln, ld, lrd;
+    diskann::load_aligned_bin<float>(path, loaded, ln, ld, lrd);
+
+    BOOST_TEST(ln == npts);
+    BOOST_TEST(ld == dim);
+    BOOST_TEST(lrd == dim); // aligned_dim == dim
+
+    for (size_t i = 0; i < npts * dim; ++i)
+        BOOST_TEST(loaded[i] == src[i]);
+
+    diskann::aligned_free(loaded);
+}
+
+// ---------------------------------------------------------------------------
+// 15. copy_aligned_data_from_file
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_aligned_data_from_file, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("copy_aligned.bin");
+
+    const size_t npts = 25, dim = 6, aligned_dim = 8;
+    std::vector<float> src(npts * aligned_dim, 0.0f);
+    for (size_t i = 0; i < npts; ++i)
+        fill_random(src.data() + i * aligned_dim, dim, 4.0f);
+
+    diskann::save_data_in_base_dimensions(path, src.data(), npts, dim, aligned_dim);
+
+    // Pre-allocate aligned memory
+    float* loaded = nullptr;
+    diskann::alloc_aligned(((void**)&loaded), npts * aligned_dim * sizeof(float), 8 * sizeof(float));
+    std::memset(loaded, 0, npts * aligned_dim * sizeof(float));
+
+    size_t ln, ld;
+    diskann::copy_aligned_data_from_file<float>(path.c_str(), loaded, ln, ld, aligned_dim);
+
+    BOOST_TEST(ln == npts);
+    BOOST_TEST(ld == dim);
+
+    for (size_t i = 0; i < npts * aligned_dim; ++i)
+        BOOST_TEST(loaded[i] == src[i]);
+
+    diskann::aligned_free(loaded);
+}
+
+// ---------------------------------------------------------------------------
+// 16. copy_aligned_data_from_file with offset (multi-section file)
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_aligned_data_from_file_offset, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("copy_aligned_off.bin");
+
+    // Section 0: npts=10, dim=4, aligned_dim=8
+    const size_t npts0 = 10, dim0 = 4, aligned_dim0 = 8;
+    std::vector<float> data0(npts0 * aligned_dim0, 0.0f);
+    for (size_t i = 0; i < npts0; ++i)
+        fill_random(data0.data() + i * aligned_dim0, dim0, 2.0f);
+
+    // Section 1: npts=15, dim=5, aligned_dim=8
+    const size_t npts1 = 15, dim1 = 5, aligned_dim1 = 8;
+    std::vector<float> data1(npts1 * aligned_dim1, 0.0f);
+    for (size_t i = 0; i < npts1; ++i)
+        fill_random(data1.data() + i * aligned_dim1, dim1, 6.0f);
+
+    // Write both sections back-to-back using backend
+    {
+        auto writer = diskann::global_backend().open_write(diskann::StoragePath(path));
+        int npts0_i32 = (int)npts0, dim0_i32 = (int)dim0;
+        writer->write((char*)&npts0_i32, sizeof(int));
+        writer->write((char*)&dim0_i32, sizeof(int));
+        for (size_t i = 0; i < npts0; i++)
+            writer->write((char*)(data0.data() + i * aligned_dim0), dim0 * sizeof(float));
+
+        int npts1_i32 = (int)npts1, dim1_i32 = (int)dim1;
+        writer->write((char*)&npts1_i32, sizeof(int));
+        writer->write((char*)&dim1_i32, sizeof(int));
+        for (size_t i = 0; i < npts1; i++)
+            writer->write((char*)(data1.data() + i * aligned_dim1), dim1 * sizeof(float));
+    }
+
+    // Compute byte offset to section 1
+    size_t section1_offset = 2 * sizeof(uint32_t) + npts0 * dim0 * sizeof(float);
+
+    // Pre-allocate aligned memory for section 1
+    float* loaded = nullptr;
+    diskann::alloc_aligned(((void**)&loaded), npts1 * aligned_dim1 * sizeof(float), 8 * sizeof(float));
+    std::memset(loaded, 0, npts1 * aligned_dim1 * sizeof(float));
+
+    size_t ln, ld;
+    diskann::copy_aligned_data_from_file<float>(path.c_str(), loaded, ln, ld, aligned_dim1, section1_offset);
+
+    BOOST_TEST(ln == npts1);
+    BOOST_TEST(ld == dim1);
+
+    for (size_t i = 0; i < npts1 * aligned_dim1; ++i)
+        BOOST_TEST(loaded[i] == data1[i]);
+
+    diskann::aligned_free(loaded);
+}
+
+// ---------------------------------------------------------------------------
+// 17. copy_aligned_data_from_file with null pointer should throw
+// ---------------------------------------------------------------------------
+BOOST_AUTO_TEST_CASE(test_copy_aligned_data_from_file_nullptr)
+{
+    float* data = nullptr;
+    size_t npts, dim;
+    BOOST_CHECK_THROW(
+        diskann::copy_aligned_data_from_file<float>("dummy.bin", data, npts, dim, 8),
+        diskann::ANNException
+    );
+}
+
 BOOST_AUTO_TEST_SUITE_END()

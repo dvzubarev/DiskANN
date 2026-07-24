@@ -737,22 +737,23 @@ inline void load_aligned_bin(MemoryMappedFiles &files, const std::string &bin_fi
 template <typename T>
 inline void load_aligned_bin(const std::string &bin_file, T *&data, size_t &npts, size_t &dim, size_t &rounded_dim)
 {
-    std::ifstream reader;
-    reader.exceptions(std::ifstream::failbit | std::ifstream::badbit);
+    auto &backend = diskann::global_backend();
+    diskann::StoragePath sp(bin_file);
 
-    try
-    {
-        diskann::cout << "Reading (with alignment) bin file " << bin_file << " ..." << std::flush;
-        reader.open(bin_file, std::ios::binary | std::ios::ate);
+    diskann::cout << "Reading (with alignment) bin file " << bin_file << " ..." << std::flush;
 
-        uint64_t fsize = reader.tellg();
-        reader.seekg(0);
-        load_aligned_bin_impl(reader, fsize, data, npts, dim, rounded_dim);
-    }
-    catch (std::system_error &e)
+    // Get file size for validation
+    size_t fsize = get_file_size(bin_file);
+    if (fsize == 0)
     {
-        throw FileException(bin_file, e, __FUNCSIG__, __FILE__, __LINE__);
+        diskann::cerr << "Could not open file: " << bin_file << std::endl;
+        std::system_error err(std::make_error_code(std::errc::no_such_file_or_directory));
+        throw FileException(bin_file, err, __FUNCSIG__, __FILE__, __LINE__);
     }
+
+    // Open stream for the entire file and delegate to impl
+    auto stream = backend.open_read_with_range(sp, 0, fsize - 1);
+    load_aligned_bin_impl(*stream, fsize, data, npts, dim, rounded_dim);
 }
 
 template <typename InType, typename OutType>
@@ -900,21 +901,29 @@ inline void copy_aligned_data_from_file(const char *bin_file, T *&data, size_t &
         throw diskann::ANNException("Null pointer passed to copy_aligned_data_from_file function", -1, __FUNCSIG__,
                                     __FILE__, __LINE__);
     }
-    std::ifstream reader;
-    reader.exceptions(std::ios::badbit | std::ios::failbit);
-    reader.open(bin_file, std::ios::binary);
-    reader.seekg(offset, reader.beg);
 
+    auto &backend = diskann::global_backend();
+    diskann::StoragePath sp(bin_file);
+
+    // Read header (npts + dim) at the given byte offset
+    auto header_stream = backend.open_read_with_range(sp, offset, offset + 7);
     int npts_i32, dim_i32;
-    reader.read((char *)&npts_i32, sizeof(int));
-    reader.read((char *)&dim_i32, sizeof(int));
+    header_stream->read(reinterpret_cast<char*>(&npts_i32), sizeof(int));
+    header_stream->read(reinterpret_cast<char*>(&dim_i32), sizeof(int));
     npts = (unsigned)npts_i32;
     dim = (unsigned)dim_i32;
 
-    for (size_t i = 0; i < npts; i++)
+    // Read data row-by-row into aligned buffer
+    size_t data_start = offset + 2 * sizeof(uint32_t);
+    size_t data_bytes = npts * dim * sizeof(T);
+    if (data_bytes > 0)
     {
-        reader.read((char *)(data + i * rounded_dim), dim * sizeof(T));
-        memset(data + i * rounded_dim + dim, 0, (rounded_dim - dim) * sizeof(T));
+        auto data_stream = backend.open_read_with_range(sp, data_start, data_start + data_bytes - 1);
+        for (size_t i = 0; i < npts; i++)
+        {
+            data_stream->read(reinterpret_cast<char*>(data + i * rounded_dim), dim * sizeof(T));
+            memset(data + i * rounded_dim + dim, 0, (rounded_dim - dim) * sizeof(T));
+        }
     }
 }
 
