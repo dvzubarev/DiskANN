@@ -116,7 +116,7 @@ class StoragePath
 {
 public:
     StoragePath() = default;
-    explicit StoragePath(const std::string &logical)
+    StoragePath(const std::string &logical)
         : logical_path_(logical) {}
 
     // Static helpers

@@ -17,12 +17,6 @@
 namespace diskann{
 
 // --------------------------------------------------------------------------
-// Forward declarations
-// --------------------------------------------------------------------------
-void center_vecs(size_t num_train, uint32_t dim, float* train_data, std::vector<float>& centroid);
-void set_index_opts(faiss::IndexFlatCodes* index);
-
-// --------------------------------------------------------------------------
 // BackendIOWriter: faiss IOWriter that writes through a StorageBackend.
 // This avoids creating temp files or temp buffers when writing faiss
 // indexes to S3 or other backends.
@@ -31,8 +25,8 @@ class BackendIOWriter : public faiss::IOWriter {
     std::unique_ptr<std::ostream> stream_;
 
 public:
-    explicit BackendIOWriter(std::unique_ptr<std::ostream> stream)
-        : stream_(std::move(stream)) {
+    explicit BackendIOWriter(const std::string& outpath)
+        : stream_(diskann::global_backend().open_write(outpath)) {
         this->name = "BackendIOWriter";
     }
 
@@ -43,44 +37,25 @@ public:
         if (s.fail()) return 0;
         return nitems;
     }
-
-    int filedescriptor() override { return -1; }
-
-    // Give access to the stream so callers can flush/close before
-    // the IOWriter destructor runs.
-    std::ostream& stream() { return *stream_; }
-    void close_stream() { stream_.reset(); }
 };
 
-// Core training logic shared by both train_mcq overloads.
-// Returns (trained index, centroid, compressed_vec_bytes).
-static std::tuple<std::unique_ptr<faiss::IndexFlatCodes>, std::vector<float>, size_t>
-train_mcq_impl(float* train_data, size_t num_train, uint32_t dim,
-               const std::string& faiss_factory_str, bool make_zero_mean) {
-    std::vector<float> centroid(dim);
-    std::fill(std::begin(centroid), std::end(centroid), 0);
+class BackendIOReader : public faiss::IOReader {
+    std::unique_ptr<std::istream> stream_;
 
-    if (make_zero_mean) {
-        center_vecs(num_train, dim, train_data, centroid);
+public:
+    explicit BackendIOReader(const std::string& inpath)
+        : stream_(diskann::global_backend().open_read(inpath)) {
+        this->name = "BackendIOReader";
     }
-
-    auto index = faiss::index_factory(dim, faiss_factory_str.c_str(), faiss::MetricType::METRIC_L2);
-    std::unique_ptr<faiss::IndexFlatCodes> storage;
-    if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index)) {
-        storage.reset(flat_codes_index);
-    } else {
-        delete index;
-        throw diskann::ANNException("Faiss index should be subclass of IndexFlatCodes", -1);
+    // Returns number of items read or 0 in case of EOF.
+    size_t operator()(void* ptr, size_t size, size_t nitems) override {
+        if(stream_->fail()) return 0;
+        stream_->read(static_cast<char*>(ptr), size * nitems);
+        return stream_->gcount()/size;
     }
-    set_index_opts(storage.get());
+};
 
-    Timer timer;
-    storage->train(num_train, train_data);
-    diskann::cout << timer.elapsed_seconds_for_step("training_faiss_index") << std::endl;
 
-    size_t compressed_vec_bytes = storage->code_size;
-    return {std::move(storage), std::move(centroid), compressed_vec_bytes};
-}
 
 void center_vecs(size_t num_train, uint32_t dim, float* train_data, std::vector<float>& centroid){
 
@@ -134,18 +109,40 @@ int train_mcq(float* train_data,
               std::string mcq_path,
               bool make_zero_mean)
 {
-    auto [storage, centroid, compressed_vec_bytes] =
-        train_mcq_impl(train_data, num_train, dim, faiss_factory_str, make_zero_mean);
+    std::vector<float> centroid(dim);
+    std::fill(std::begin(centroid), std::end(centroid), 0);
 
-    faiss::write_index(storage.get(), mcq_path.c_str());
+    if (make_zero_mean) {
+        center_vecs(num_train, dim, train_data, centroid);
+    }
 
+    auto index = faiss::index_factory(dim, faiss_factory_str.c_str(), faiss::MetricType::METRIC_L2);
+    std::unique_ptr<faiss::IndexFlatCodes> storage;
+    if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index)) {
+        storage.reset(flat_codes_index);
+    } else {
+        delete index;
+        throw diskann::ANNException("Faiss index should be subclass of IndexFlatCodes", -1);
+    }
+    set_index_opts(storage.get());
+
+    Timer timer;
+    storage->train(num_train, train_data);
+    diskann::cout << timer.elapsed_seconds_for_step("training_faiss_index") << std::endl;
+
+    size_t compressed_vec_bytes = storage->code_size;
+
+    {
+        BackendIOWriter io_writer(mcq_path); 
+        faiss::write_index(storage.get(), &io_writer);
+    }
+    
     // save meta file with all required information
     auto mcq_meta_path = mcq_path + ".meta";
-    std::ofstream writer;
-    open_file_to_write(writer, mcq_meta_path);
-    writer.write((char *)&compressed_vec_bytes, sizeof(uint32_t));
-    writer.write((char *)&dim, sizeof(uint32_t));
-    diskann::save_bin<float>(mcq_meta_path.c_str(), centroid.data(), 1z, (size_t)dim, 8);
+    auto writer = open_writer(mcq_meta_path);
+    writer->write((char *)&compressed_vec_bytes, sizeof(uint32_t));
+    writer->write((char *)&dim, sizeof(uint32_t));
+    writer->write((char *)centroid.data(), dim * sizeof(float));
     diskann::cout << "Saved mcq data to " << mcq_path << std::endl;
 
     return 0;
@@ -189,7 +186,8 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
     }
 
     std::unique_ptr<faiss::Index> index;
-    index.reset(faiss::read_index(mcq_path.c_str()));
+    BackendIOReader reader(mcq_path);
+    index.reset(faiss::read_index(&reader));
     index->verbose = true;
 
     diskann::cout << "Loaded mcq meta information" << std::endl;
@@ -226,7 +224,8 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
         diskann::cout << ".done." << std::endl;
     }
     diskann::cout << timer.elapsed_seconds_for_step("encoding_vectors") << std::endl;
-    faiss::write_index(index.get(), mcq_compressed_vectors_path.c_str());
+    BackendIOWriter io_writer(mcq_compressed_vectors_path); 
+    faiss::write_index(index.get(), &io_writer);
     return 0;
 
 }
