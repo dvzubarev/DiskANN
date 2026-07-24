@@ -629,6 +629,12 @@ inline std::unique_ptr<std::ostream>open_writer(const std::string &filename)
     return backend.open_write(diskann::StoragePath(filename));
 }
 
+inline std::unique_ptr<std::istream>open_reader(const std::string &filename)
+{
+    auto &backend = diskann::global_backend();
+    return backend.open_read(diskann::StoragePath(filename));
+}
+
 template <typename T>
 inline size_t bin_file_size_estimate(size_t npts, size_t ndims)
 {

@@ -147,16 +147,12 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
     size_t expected_file_size;
     size_t file_frozen_pts;
     uint32_t start;
-    size_t file_offset = 0; // will need this for single file format support
 
-    std::ifstream in;
-    in.exceptions(std::ios::badbit | std::ios::failbit);
-    in.open(filename, std::ios::binary);
-    in.seekg(file_offset, in.beg);
-    in.read((char *)&expected_file_size, sizeof(size_t));
-    in.read((char *)&_max_observed_degree, sizeof(uint32_t));
-    in.read((char *)&start, sizeof(uint32_t));
-    in.read((char *)&file_frozen_pts, sizeof(size_t));
+    auto preader = diskann::open_reader(filename);
+    preader->read((char *)&expected_file_size, sizeof(size_t));
+    preader->read((char *)&_max_observed_degree, sizeof(uint32_t));
+    preader->read((char *)&start, sizeof(uint32_t));
+    preader->read((char *)&file_frozen_pts, sizeof(size_t));
     size_t vamana_metadata_size = sizeof(size_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(size_t);
 
     diskann::cout << "From graph header, expected_file_size: " << expected_file_size
@@ -179,7 +175,7 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
     while (bytes_read != expected_file_size)
     {
         uint32_t k;
-        in.read((char *)&k, sizeof(uint32_t));
+        preader->read((char *)&k, sizeof(uint32_t));
 
         if (k == 0)
         {
@@ -190,7 +186,7 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
         ++nodes_read;
         std::vector<uint32_t> tmp(k);
         tmp.reserve(k);
-        in.read((char *)tmp.data(), k * sizeof(uint32_t));
+        preader->read((char *)tmp.data(), k * sizeof(uint32_t));
         _graph[nodes_read - 1].swap(tmp);
         bytes_read += sizeof(uint32_t) * ((size_t)k + 1);
         if (nodes_read % 10000000 == 0)
@@ -209,32 +205,30 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
 int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size_t num_points,
                                 const size_t num_frozen_points, const uint32_t start)
 {
-    std::ofstream out;
-    open_file_to_write(out, index_path_prefix);
+    auto pwriter = open_writer(index_path_prefix);
 
-    size_t file_offset = 0;
-    out.seekp(file_offset, out.beg);
+
     size_t index_size = 24;
     uint32_t max_degree = 0;
-    out.write((char *)&index_size, sizeof(uint64_t));
-    out.write((char *)&_max_observed_degree, sizeof(uint32_t));
+    for (uint32_t i = 0; i < num_points; i++){
+        uint32_t GK = (uint32_t)_graph[i].size();
+        max_degree = _graph[i].size() > max_degree ? (uint32_t)_graph[i].size() : max_degree;
+        index_size += (size_t)(sizeof(uint32_t) * (GK + 1));
+    }
+
+    pwriter->write((char *)&index_size, sizeof(uint64_t));
+    pwriter->write((char *)&_max_observed_degree, sizeof(uint32_t));
     uint32_t ep_u32 = start;
-    out.write((char *)&ep_u32, sizeof(uint32_t));
-    out.write((char *)&num_frozen_points, sizeof(size_t));
+    pwriter->write((char *)&ep_u32, sizeof(uint32_t));
+    pwriter->write((char *)&num_frozen_points, sizeof(size_t));
 
     // Note: num_points = _nd + _num_frozen_points
     for (uint32_t i = 0; i < num_points; i++)
     {
         uint32_t GK = (uint32_t)_graph[i].size();
-        out.write((char *)&GK, sizeof(uint32_t));
-        out.write((char *)_graph[i].data(), GK * sizeof(uint32_t));
-        max_degree = _graph[i].size() > max_degree ? (uint32_t)_graph[i].size() : max_degree;
-        index_size += (size_t)(sizeof(uint32_t) * (GK + 1));
+        pwriter->write((char *)&GK, sizeof(uint32_t));
+        pwriter->write((char *)_graph[i].data(), GK * sizeof(uint32_t));
     }
-    out.seekp(file_offset, out.beg);
-    out.write((char *)&index_size, sizeof(uint64_t));
-    out.write((char *)&max_degree, sizeof(uint32_t));
-    out.close();
     return (int)index_size;
 }
 
