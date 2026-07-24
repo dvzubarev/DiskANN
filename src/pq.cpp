@@ -403,6 +403,51 @@ int generate_pq_pivots_simplified(const float *train_data, size_t num_train, siz
     return 0;
 }
 
+// Helper function to write PQ pivot data to file using pwriter.
+// Writes sequentially: metadata (cumul_bytes), padding, pivot data, centroid, chunk_offsets.
+static void write_pq_pivot_file(const std::string& pq_pivots_path,
+                                const float *full_pivot_data, size_t num_centers, size_t dim,
+                                const float *centroid, const std::vector<uint32_t> &chunk_offsets,
+                                const std::string &output_path)
+{
+    auto pwriter = diskann::open_writer(pq_pivots_path);
+    std::vector<size_t> cumul_bytes(4, 0);
+    cumul_bytes[0] = METADATA_SIZE;
+    cumul_bytes[1] = cumul_bytes[0] + diskann::bin_file_size_estimate<float>(num_centers, dim);
+    cumul_bytes[2] = cumul_bytes[1] + diskann::bin_file_size_estimate<float>(dim, 1);
+    cumul_bytes[3] = cumul_bytes[2] + diskann::bin_file_size_estimate<uint32_t>(chunk_offsets.size(), 1);
+
+    // Write metadata (cumul_bytes)
+    pwriter->write((char *)cumul_bytes.data(), cumul_bytes.size() * sizeof(size_t));
+
+    // Pad to METADATA_SIZE
+    std::vector<char> padding(METADATA_SIZE - cumul_bytes.size() * sizeof(size_t), 0);
+    pwriter->write(padding.data(), padding.size());
+
+    // Write pivot data with header
+    int32_t npts_i32 = (int32_t)num_centers, ndims_i32 = (int32_t)dim;
+    pwriter->write((char *)&npts_i32, sizeof(int32_t));
+    pwriter->write((char *)&ndims_i32, sizeof(int32_t));
+    pwriter->write((char *)full_pivot_data, num_centers * dim * sizeof(float));
+
+    // Write centroid with header
+    int32_t dim_i32 = (int32_t)dim, one_i32 = 1;
+    pwriter->write((char *)&dim_i32, sizeof(int32_t));
+    pwriter->write((char *)&one_i32, sizeof(int32_t));
+    pwriter->write((char *)centroid, dim * sizeof(float));
+
+    // Write chunk offsets with header
+    int32_t offsets_size_i32 = (int32_t)chunk_offsets.size();
+    pwriter->write((char *)&offsets_size_i32, sizeof(int32_t));
+    pwriter->write((char *)&one_i32, sizeof(int32_t));
+    pwriter->write((char *)chunk_offsets.data(), chunk_offsets.size() * sizeof(uint32_t));
+
+    pwriter->flush();
+
+    diskann::cout << "Saved pq pivot data to " << output_path << " of size " << cumul_bytes.back() << "B."
+    << std::endl;
+}
+
 // given training data in train_data of dimensions num_train * dim, generate
 // PQ pivots using k-means algorithm to partition the co-ordinates into
 // num_pq_chunks (if it divides dimension, else rounded) chunks, and runs
@@ -544,18 +589,8 @@ int generate_pq_pivots(const float *const passed_train_data, size_t num_train, u
         }
     }
 
-    std::vector<size_t> cumul_bytes(4, 0);
-    cumul_bytes[0] = METADATA_SIZE;
-    cumul_bytes[1] = cumul_bytes[0] + diskann::save_bin<float>(pq_pivots_path.c_str(), full_pivot_data.get(),
-                                                               (size_t)num_centers, dim, cumul_bytes[0]);
-    cumul_bytes[2] = cumul_bytes[1] +
-                     diskann::save_bin<float>(pq_pivots_path.c_str(), centroid.get(), (size_t)dim, 1, cumul_bytes[1]);
-    cumul_bytes[3] = cumul_bytes[2] + diskann::save_bin<uint32_t>(pq_pivots_path.c_str(), chunk_offsets.data(),
-                                                                  chunk_offsets.size(), 1, cumul_bytes[2]);
-    diskann::save_bin<size_t>(pq_pivots_path.c_str(), cumul_bytes.data(), cumul_bytes.size(), 1, 0);
-
-    diskann::cout << "Saved pq pivot data to " << pq_pivots_path << " of size " << cumul_bytes[cumul_bytes.size() - 1]
-                  << "B." << std::endl;
+    write_pq_pivot_file(pq_pivots_path, full_pivot_data.get(), num_centers, dim, centroid.get(), chunk_offsets,
+                        pq_pivots_path);
 
     return 0;
 }
@@ -752,18 +787,8 @@ int generate_opq_pivots(const float *passed_train_data, size_t num_train, uint32
                     Umat.get(), (MKL_INT)dim, Vmat_T.get(), (MKL_INT)dim, 0.0f, rotmat_tr.get(), (MKL_INT)dim);
     }
 
-    std::vector<size_t> cumul_bytes(4, 0);
-    cumul_bytes[0] = METADATA_SIZE;
-    cumul_bytes[1] = cumul_bytes[0] + diskann::save_bin<float>(opq_pivots_path.c_str(), full_pivot_data.get(),
-                                                               (size_t)num_centers, dim, cumul_bytes[0]);
-    cumul_bytes[2] = cumul_bytes[1] +
-                     diskann::save_bin<float>(opq_pivots_path.c_str(), centroid.get(), (size_t)dim, 1, cumul_bytes[1]);
-    cumul_bytes[3] = cumul_bytes[2] + diskann::save_bin<uint32_t>(opq_pivots_path.c_str(), chunk_offsets.data(),
-                                                                  chunk_offsets.size(), 1, cumul_bytes[2]);
-    diskann::save_bin<size_t>(opq_pivots_path.c_str(), cumul_bytes.data(), cumul_bytes.size(), 1, 0);
-
-    diskann::cout << "Saved opq pivot data to " << opq_pivots_path << " of size " << cumul_bytes[cumul_bytes.size() - 1]
-                  << "B." << std::endl;
+    write_pq_pivot_file(opq_pivots_path, full_pivot_data.get(), num_centers, dim, centroid.get(),
+                        chunk_offsets, opq_pivots_path);
 
     std::string rotmat_path = opq_pivots_path + "_rotation_matrix.bin";
     diskann::save_bin<float>(rotmat_path.c_str(), rotmat_tr.get(), dim, dim);
@@ -926,12 +951,13 @@ int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_cent
         diskann::cout << "Loaded PQ pivot information" << std::endl;
     }
 
-    std::ofstream compressed_file_writer(pq_compressed_vectors_path, std::ios::binary);
+    auto pwriter = diskann::open_writer(pq_compressed_vectors_path);
     uint32_t num_pq_chunks_u32 = num_pq_chunks;
     uint32_t num32 = num_points;
 
-    compressed_file_writer.write((char *)&num32, sizeof(uint32_t));
-    compressed_file_writer.write((char *)&num_pq_chunks_u32, sizeof(uint32_t));
+
+    pwriter->write((char *)&num32, sizeof(uint32_t));
+    pwriter->write((char *)&num_pq_chunks_u32, sizeof(uint32_t));
 
     size_t block_size = num_points <= BLOCK_SIZE ? num_points : BLOCK_SIZE;
 
@@ -1032,15 +1058,15 @@ int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_cent
 
         if (num_centers > 256)
         {
-            compressed_file_writer.write((char *)(block_compressed_base.get()),
-                                         cur_blk_size * num_pq_chunks * sizeof(uint32_t));
+            pwriter->write((char *)(block_compressed_base.get()),
+                           cur_blk_size * num_pq_chunks * sizeof(uint32_t));
         }
         else
         {
             std::unique_ptr<uint8_t[]> pVec = std::make_unique<uint8_t[]>(cur_blk_size * num_pq_chunks);
             diskann::convert_types<uint32_t, uint8_t>(block_compressed_base.get(), pVec.get(), cur_blk_size,
                                                       num_pq_chunks);
-            compressed_file_writer.write((char *)(pVec.get()), cur_blk_size * num_pq_chunks * sizeof(uint8_t));
+            pwriter->write((char *)(pVec.get()), cur_blk_size * num_pq_chunks * sizeof(uint8_t));
         }
 #ifdef SAVE_INFLATED_PQ
         inflated_file_writer.write((char *)(block_inflated_base.get()), cur_blk_size * dim * sizeof(float));
@@ -1052,7 +1078,7 @@ int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_cent
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
     MallocExtension::instance()->ReleaseFreeMemory();
 #endif
-    compressed_file_writer.close();
+    pwriter.reset();
 #ifdef SAVE_INFLATED_PQ
     inflated_file_writer.close();
 #endif
@@ -1068,8 +1094,7 @@ void generate_disk_quantized_data(const fbin_file_t& data_file, const std::strin
     size_t train_size, train_dim;
     float *train_data;
 
-    // Step 1.10: Use resolved_path() so S3 files go through ensure_local()
-    gen_random_slice<T>(data_file.resolved_path(), data_file.p_val(), train_data, train_size, train_dim);
+    gen_random_slice<T>(data_file, data_file.p_val(), train_data, train_size, train_dim);
     diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
     if (disk_pq_dims > train_dim)
@@ -1098,8 +1123,7 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
     float *train_data;
     if (work_mode & WM_TRAIN_CODEC and  !file_exists(pq_pivots_path))
     {
-        // Step 1.10: Use resolved_path() so S3 files go through ensure_local()
-        gen_random_slice<T>(data_file.resolved_path(), data_file.p_val(), train_data, train_size, train_dim);
+        gen_random_slice<T>(data_file, data_file.p_val(), train_data, train_size, train_dim);
         diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = true;
