@@ -144,6 +144,7 @@ class StorageBackend
 public:
     virtual ~StorageBackend() = default;
 
+    // check
     virtual bool is_s3() const = 0;
     virtual const StorageConfig &config() const = 0;
 
@@ -155,6 +156,21 @@ public:
     // For local backends, returns the resolved local path.
     // For S3, downloads to cache and returns the local cache path.
     virtual std::string ensure_local(const StoragePath &path) = 0;
+
+    // Ensure at least the first `num_bytes` bytes of a remote object are
+    // cached locally.  Cache filenames encode the byte count, so different
+    // prefix lengths coexist without collision (e.g. `<mangled>_328`, `<mangled>_808`).
+    //
+    // Before downloading, existing suffixes for the same base are scanned — if
+    // a cached file with >= `num_bytes` bytes and matching remote metadata
+    // exists, it is reused without any download.  The returned file path MAY
+    // therefore be larger than `num_bytes`; callers must not assume exact size.
+    //
+    // When `force_exact_size` is true, the scan is skipped and exactly
+    // `num_bytes` are fetched, guaranteeing an exact-size cache entry.
+    virtual std::string ensure_local_prefix(
+        const StoragePath &path, size_t num_bytes,
+        bool force_exact_size = false) = 0;
 
     // --- Streaming I/O ---
     virtual std::unique_ptr<std::istream> open_read(const StoragePath &path) = 0;
@@ -197,6 +213,9 @@ public:
     ObjectInfo head_object(const StoragePath &path) override;
 
     std::string ensure_local(const StoragePath &path) override;
+    std::string ensure_local_prefix(
+        const StoragePath &path, size_t num_bytes,
+        bool force_exact_size = false) override;
 
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
     std::unique_ptr<std::istream> open_read_with_range(
@@ -236,6 +255,9 @@ public:
     ObjectInfo head_object(const StoragePath &path) override;
 
     std::string ensure_local(const StoragePath &path) override;
+    std::string ensure_local_prefix(
+        const StoragePath &path, size_t num_bytes,
+        bool force_exact_size = false) override;
 
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
     std::unique_ptr<std::istream> open_read_with_range(
@@ -267,6 +289,14 @@ public:
 private:
     // Single-shot PutObject from a local file
     void put_object(const std::string &local_path, const StoragePath &path);
+
+    // Scan existing prefix-cache entries for this remote object.  Looks for
+    // files named `<base>_<N>` with N >= num_bytes whose cache metadata
+    // matches the remote HEAD.  Returns the path of the best match (largest
+    // N <= some cap, or smallest N >= num_bytes), or empty if no hit.
+    std::string scan_prefix_cache(const std::string &base,
+                                  const StoragePath &path,
+                                  size_t num_bytes);
 
     std::unique_ptr<Impl> impl_;
     StorageConfig config_;

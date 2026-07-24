@@ -34,7 +34,7 @@ if (NOT Boost_FOUND)
 endif()
 
 
-set(DISKANN_UNIT_TEST_SOURCES main.cpp index_write_parameters_builder_tests.cpp io_primitives_tests.cpp)
+set(DISKANN_UNIT_TEST_SOURCES main.cpp index_write_parameters_builder_tests.cpp io_primitives_tests.cpp fbin_file_tests.cpp)
 
 # S3/MinIO tests.  Only built when curl is available (needed to verify MinIO
 # readiness) and when the test source file is present.

@@ -1,8 +1,58 @@
 #include "fbin_file.h"
 
 #include <sys/mman.h>
+#include <fstream>
 
 namespace diskann{
+
+// ---------------------------------------------------------------------------
+// Helper: ensure a local copy of the first req_npts vectors of an fbin file.
+// Uses the backend's generic prefix-caching infrastructure.
+//
+// The returned file path MAY have more data than requested (if a larger
+// prefix was already cached), but contains at least the first req_npts
+// vectors.  The file's 8-byte header still shows the original total npts;
+// callers already know the correct count from the fbin_file_t struct,
+// so header patching is unnecessary.
+//
+// This keeps all fbin-format knowledge inside fbin_file.cpp instead of
+// leaking it into the storage backend.
+// ---------------------------------------------------------------------------
+std::string ensure_local_fbin(const std::string &path, size_t req_npts)
+{
+    auto &backend = global_backend();
+    StoragePath sp(path);
+
+    // Read the remote header (npts + dim).
+    auto header_stream = backend.open_read_with_range(sp, 0, 7);
+    uint32_t npts32, dim32;
+    header_stream->read(reinterpret_cast<char*>(&npts32), 4);
+    header_stream->read(reinterpret_cast<char*>(&dim32), 4);
+
+    if (npts32 == 0 || dim32 == 0)
+        throw ANNException("ensure_local_fbin: invalid header (npts=0 or dim=0)", -1);
+
+    // Get the total remote size to infer bytes per element.
+    auto obj_info = backend.head_object(sp);
+    size_t total_size = obj_info.size;
+
+    if (total_size <= 8)
+        throw ANNException("ensure_local_fbin: remote file too small for a valid bin", -1);
+
+    size_t data_bytes_total = total_size - 8;
+    size_t elem_size = data_bytes_total / npts32 / dim32;
+    if (elem_size == 0 || (data_bytes_total % (npts32 * dim32) != 0))
+        throw ANNException("ensure_local_fbin: cannot infer element size", -1);
+
+    // Clamp requested npts to the actual number of points.
+    req_npts = std::min(req_npts, static_cast<size_t>(npts32));
+    size_t num_bytes = 8 + req_npts * dim32 * elem_size;
+
+    // Cache through the format-agnostic backend API.
+    // The returned path may have >= num_bytes (reused from a larger cache).
+    return backend.ensure_local_prefix(sp, num_bytes);
+}
+
 
 fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, const size_t hard_limit, bool own_file)
 :path(path), points_limit_(points_limit), own_file_(own_file)
@@ -96,7 +146,11 @@ mmaped_fbin_file_t& mmaped_fbin_file_t::operator=(mmaped_fbin_file_t&& f){
 
 void mmaped_fbin_file_t::init_buf(){
     std::string local_path = path;
-    local_path = global_backend().ensure_local(StoragePath(path));
+    if (num_points < num_points_total_) {
+        local_path = ensure_local_fbin(path, num_points);
+    } else {
+        local_path = global_backend().ensure_local(StoragePath(path));
+    }
 
     int fd = open(local_path.c_str(), O_RDONLY);
     if (fd <= 0)
@@ -123,7 +177,11 @@ void mmaped_fbin_file_t::init_buf(){
 std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file, size_t read_blk_size)
 {
     std::string local_path = data_file.path;
-    local_path = global_backend().ensure_local(StoragePath(data_file.path));
+    if (data_file.num_points < data_file.num_points_total_) {
+        local_path = ensure_local_fbin(data_file.path, data_file.num_points);
+    } else {
+        local_path = global_backend().ensure_local(StoragePath(data_file.path));
+    }
 
     auto preader = std::make_unique<cached_ifstream>(local_path, read_blk_size);
 

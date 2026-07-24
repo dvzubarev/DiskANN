@@ -39,24 +39,28 @@
 
 namespace data = boost::unit_test::data;
 
+namespace {
+
 // ===========================================================================
 // Backend kind enum and dataset
 // ===========================================================================
 
 enum class BackendKind { Local = 0, S3 = 1 };
 
-static const char* backend_name(BackendKind k)
+const char* backend_name(BackendKind k)
 {
     return k == BackendKind::Local ? "local" : "s3";
 }
 
 // Two-element dataset: local and S3
-static const BackendKind backend_dataset[] = {BackendKind::Local, BackendKind::S3};
+const BackendKind backend_dataset[] = {BackendKind::Local, BackendKind::S3};
 
 std::ostream& operator<<(std::ostream& os, BackendKind k)
 {
     return os << backend_name(k);
 }
+
+} // anonymous namespace
 
 // ===========================================================================
 // Fixture: sets up global_backend() before each test

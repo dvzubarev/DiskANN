@@ -75,6 +75,14 @@ inline fbin_file_t create_data_file(const std::string& path, const disk_builder_
     return fbin_file_t {path, points_limit, hard_limit};
 }
 
+
+// Ensure a local copy of at least the first req_npts vectors of an fbin file
+// is available in the local cache.  Uses the backend's generic prefix-caching
+// API.  The returned file path MAY contain more data than requested (if a
+// larger prefix was already cached), but contains at least req_npts vectors.
+// Returns the local file path.
+std::string ensure_local_fbin(const std::string &path, size_t req_npts);
+
 std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file,
                                                       size_t read_blk_size = 64 * 1024 * 1024);
 

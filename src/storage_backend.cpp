@@ -129,6 +129,15 @@ std::string LocalStorageBackend::ensure_local(const StoragePath &path)
     return resolve(path);
 }
 
+std::string LocalStorageBackend::ensure_local_prefix(
+    const StoragePath &path, size_t num_bytes,
+    bool force_exact_size)
+{
+    (void)num_bytes;
+    (void)force_exact_size;
+    return resolve(path);
+}
+
 std::unique_ptr<std::istream> LocalStorageBackend::open_read(const StoragePath &path)
 {
     std::string local = resolve(path);
@@ -392,7 +401,7 @@ ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
 }
 
 // ---------------------------------------------------------------------------
-// ensure_local  –  download to local cache directory with HEAD-based
+// ensure_local  –  full download to local cache directory with HEAD-based
 //                  staleness validation and cache-meta tracking.
 // ---------------------------------------------------------------------------
 std::string S3StorageBackend::ensure_local(const StoragePath &path)
@@ -430,7 +439,7 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
         // HEAD failed or cache is stale — fall through to re-download
     }
 
-    // --- Download the object ---
+    // --- Full download ---
     Aws::S3::Model::GetObjectRequest req;
     req.SetBucket(impl_->bucket);
     req.SetKey(path.logical_path());
@@ -460,10 +469,155 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
     ofs << body.rdbuf();
     ofs.close();
 
-    // Persist cache meta so future calls can validate freshness via HEAD
     write_cache_meta(local_path, remote_size, remote_mtime);
+    return local_path;
+}
+
+// ---------------------------------------------------------------------------
+// ensure_local_prefix  –  cache at least the first `num_bytes` of a remote
+//                         object.  Cache filenames use `num_bytes` as tag
+//                         (e.g. `<mangled>_328`).  Existing cache files with
+//                         a numeric suffix >= num_bytes are scanned and
+//                         reused if their remote meta matches (staleness
+//                         check against the full S3 object).  When
+//                         `force_exact_size` is true, the scan is skipped and
+//                         exactly `num_bytes` are fetched.
+// ---------------------------------------------------------------------------
+std::string S3StorageBackend::ensure_local_prefix(
+    const StoragePath &path, size_t num_bytes,
+    bool force_exact_size)
+{
+    std::string cache_dir = config_.local_cache_dir;
+    if (cache_dir.empty())
+        cache_dir = "/tmp/diskann_cache";
+
+    std::error_code ec;
+    fs::create_directories(cache_dir, ec);
+
+    std::string base = cache_dir + "/" + mangle(path.logical_path());
+
+    // --- Scan existing suffix-based cache entries (unless force_exact_size) ---
+    if (!force_exact_size)
+    {
+        std::string best = scan_prefix_cache(base, path, num_bytes);
+        if (!best.empty())
+            return best;
+    }
+
+    // --- Download exactly num_bytes ---
+    std::string local_path = base + "_" + std::to_string(num_bytes);
+    std::string meta_path = cache_meta_path(local_path);
+
+    // Check if this exact entry is cached and still fresh (avoids a redundant download on a second call).
+    if (fs::exists(local_path, ec) && fs::exists(meta_path, ec))
+    {
+        auto [cached_size, cached_mtime] = read_cache_meta(local_path);
+
+        Aws::S3::Model::HeadObjectRequest head_req;
+        head_req.SetBucket(impl_->bucket);
+        head_req.SetKey(path.logical_path());
+        auto head_outcome = impl_->client->HeadObject(head_req);
+
+        if (head_outcome.IsSuccess())
+        {
+            const auto &head_result = head_outcome.GetResult();
+            size_t remote_size = static_cast<size_t>(head_result.GetContentLength());
+            std::string remote_mtime = head_result.GetLastModified().ToGmtString(
+                "%a, %d %b %Y %H:%M:%S GMT");
+
+            if (remote_size == cached_size && remote_mtime == cached_mtime)
+                return local_path;
+        }
+    }
+
+    // --- Download ---
+    size_t range_end = (num_bytes > 0) ? (num_bytes - 1) : 0;
+    auto data_stream = open_read_with_range(path, 0, range_end);
+
+    std::ofstream ofs(local_path, std::ios::binary | std::ios::trunc);
+    if (!ofs.is_open())
+    {
+        throw diskann::ANNException(
+            "S3StorageBackend::ensure_local_prefix: cannot write " + local_path, -1);
+    }
+
+    std::vector<char> buf(64 * 1024);
+    size_t remaining = num_bytes;
+    while (remaining > 0)
+    {
+        size_t chunk = std::min(remaining, buf.size());
+        data_stream->read(buf.data(), static_cast<std::streamsize>(chunk));
+        ofs.write(buf.data(), static_cast<std::streamsize>(chunk));
+        remaining -= chunk;
+    }
+    ofs.close();
+
+    auto obj_info = head_object(path);
+    write_cache_meta(local_path, obj_info.size, obj_info.last_modified);
 
     return local_path;
+}
+
+// ---------------------------------------------------------------------------
+// scan_prefix_cache  –  look for an existing prefix-cache entry for this
+//                        remote object with at least num_bytes cached.  Files
+//                        named `<base>_<N>` where N is the byte count are
+//                        scanned; the smallest N >= num_bytes whose cache
+//                        metadata matches the remote HEAD is returned (no
+//                        download needed).  Returns empty if no match.
+// ---------------------------------------------------------------------------
+std::string S3StorageBackend::scan_prefix_cache(
+    const std::string &base,
+    const StoragePath &path,
+    size_t num_bytes)
+{
+    ObjectInfo remote;
+    try { remote = head_object(path); }
+    catch (...) { return {}; }
+
+    std::error_code ec;
+    std::string best;
+    size_t best_n = 0;
+
+    fs::path dir = fs::path(base).parent_path();
+    std::string prefix = fs::path(base).filename().string() + "_";
+
+    if (!fs::exists(dir, ec))
+        return {};
+
+    for (auto &entry : fs::directory_iterator(dir, ec))
+    {
+        if (!entry.is_regular_file(ec))
+            continue;
+
+        std::string name = entry.path().filename().string();
+
+        // Skip non-matching files (no prefix, no numeric suffix, or cache_meta files).
+        if (name.find(prefix) != 0 || name.find(".cache_meta") != std::string::npos)
+            continue;
+
+        std::string suffix = name.substr(prefix.size());
+        size_t file_bytes = 0;
+        try { file_bytes = std::stoul(suffix); }
+        catch (...) { continue; }
+
+        if (file_bytes < num_bytes)
+            continue;
+
+        // Check that this cache entry is still fresh.
+        auto [cached_remote_size, cached_mtime] = read_cache_meta(entry.path().string());
+        if (cached_remote_size != remote.size || cached_mtime != remote.last_modified)
+            continue;
+
+        // Prefer the smallest file that satisfies our requirement.
+        if (best.empty() || file_bytes < best_n)
+        {
+            best = entry.path().string();
+            best_n = file_bytes;
+        }
+    }
+
+    return best;
 }
 
 // ============================================================================
