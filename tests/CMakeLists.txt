@@ -34,7 +34,7 @@ if (NOT Boost_FOUND)
 endif()
 
 
-set(DISKANN_UNIT_TEST_SOURCES main.cpp index_write_parameters_builder_tests.cpp io_primitives_tests.cpp fbin_file_tests.cpp)
+set(DISKANN_UNIT_TEST_SOURCES main.cpp index_write_parameters_builder_tests.cpp io_primitives_tests.cpp fbin_file_tests.cpp disk_index_e2e_tests.cpp)
 
 # S3/MinIO tests.  Only built when curl is available (needed to verify MinIO
 # readiness) and when the test source file is present.
@@ -47,7 +47,7 @@ else()
 endif()
 
 add_executable(${PROJECT_NAME}_unit_tests ${DISKANN_SOURCES} ${DISKANN_UNIT_TEST_SOURCES})
-target_link_libraries(${PROJECT_NAME}_unit_tests ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::unit_test_framework Boost::process)
+target_link_libraries(${PROJECT_NAME}_unit_tests ${PROJECT_NAME} ${DISKANN_ASYNC_LIB} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::unit_test_framework Boost::process faiss faiss_gpu_objs)
 
 add_test(NAME ${PROJECT_NAME}_unit_tests COMMAND ${PROJECT_NAME}_unit_tests)
 

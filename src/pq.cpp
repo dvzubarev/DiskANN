@@ -417,11 +417,15 @@ static void write_pq_pivot_file(const std::string& pq_pivots_path,
     cumul_bytes[2] = cumul_bytes[1] + diskann::bin_file_size_estimate<float>(dim, 1);
     cumul_bytes[3] = cumul_bytes[2] + diskann::bin_file_size_estimate<uint32_t>(chunk_offsets.size(), 1);
 
-    // Write metadata (cumul_bytes)
+    // Write metadata (cumul_bytes) as a bin section so readers can load it
+    // back with load_bin<size_t>(..., 0) expecting nr=4, nc=1.
+    int32_t meta_npts_i32 = (int32_t)cumul_bytes.size(), meta_dim_i32 = 1;
+    pwriter->write((char *)&meta_npts_i32, sizeof(int32_t));
+    pwriter->write((char *)&meta_dim_i32, sizeof(int32_t));
     pwriter->write((char *)cumul_bytes.data(), cumul_bytes.size() * sizeof(size_t));
 
     // Pad to METADATA_SIZE
-    std::vector<char> padding(METADATA_SIZE - cumul_bytes.size() * sizeof(size_t), 0);
+    std::vector<char> padding(METADATA_SIZE - 2 * sizeof(int32_t) - cumul_bytes.size() * sizeof(size_t), 0);
     pwriter->write(padding.data(), padding.size());
 
     // Write pivot data with header

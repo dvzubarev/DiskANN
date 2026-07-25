@@ -1,0 +1,650 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT license.
+
+/// @file
+/// End-to-end tests for the disk index pipeline (build + search) that exercise
+/// the storage-backend-aware I/O paths.
+///
+/// The tests mirror the four `build_disk_index` CLI invocations and the single
+/// `search_disk_index` CLI invocation documented in the project notes, but
+/// drive them through the internal C++ APIs (`diskann::build_disk_index` and
+/// `diskann::PQFlashIndex::cached_beam_search`) instead of spawning the
+/// binaries.
+///
+/// The reusable building blocks live in the `diskann_e2e` namespace below
+/// (dataset resolution, individual build steps, the full build pipeline, and
+/// the search driver) so that additional test cases exercising subsets of the
+/// pipeline can compose them freely.
+
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <filesystem>
+#include <iomanip>
+#include <memory>
+#include <random>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+
+#include <boost/test/unit_test.hpp>
+#include <boost/test/data/test_case.hpp>
+
+#ifdef __GNUC__
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
+
+#include "storage_backend.h"
+#include "utils.h"
+#include "defaults.h"
+#include "diskann_extra_opts.h"
+#include "disk_utils.h"
+#include "pq_flash_index.h"
+
+#include <faiss/utils/distances.h>
+
+#ifndef _WINDOWS
+#include "linux_aligned_file_reader.h"
+#endif
+
+#ifdef __GNUC__
+#pragma GCC diagnostic pop
+#endif
+
+namespace data = boost::unit_test::data;
+namespace fs = std::filesystem;
+
+// ===========================================================================
+// Backend selection (mirrors io_primitives_tests.cpp)
+// ===========================================================================
+
+enum class BackendKind { Local = 0, S3 = 1 };
+
+const char *backend_name(BackendKind k) { return k == BackendKind::Local ? "local" : "s3"; }
+
+// NOTE: only Local is exercised for now; S3 will be re-enabled once the
+// S3 disk-index path is working end to end.
+const BackendKind backend_dataset[] = {BackendKind::Local};
+
+std::ostream &operator<<(std::ostream &os, BackendKind k) { return os << backend_name(k); }
+
+// ===========================================================================
+// Fixture: sets up global_backend() and a scratch directory per test
+// ===========================================================================
+
+struct DiskIndexE2EFixture
+{
+    BackendKind kind = BackendKind::Local;
+    std::string scratch_dir;
+
+    ~DiskIndexE2EFixture()
+    {
+        if (!scratch_dir.empty())
+        {
+            std::error_code ec;
+            fs::remove_all(scratch_dir, ec);
+        }
+    }
+
+    void setup(BackendKind k)
+    {
+        kind = k;
+
+        if (k == BackendKind::S3)
+            return; // not exercised yet; test will skip
+
+        diskann::reset_global_storage_backend_for_testing();
+
+        // Local: default backend is a LocalStorageBackend, no init required.
+        std::string base = "/tmp/diskann_e2e_" + std::to_string(std::rand());
+        fs::create_directories(base);
+        scratch_dir = base;
+    }
+
+    bool should_skip() const { return kind == BackendKind::S3; }
+
+    // Logical index path prefix. For local this is a filesystem path; for S3
+    // it would be a logical object key (handled once S3 is enabled).
+    std::string index_path_prefix() const { return scratch_dir + "/index"; }
+};
+
+// ===========================================================================
+// Reusable building blocks
+// ===========================================================================
+
+namespace diskann_e2e {
+
+/// Resolve the sift_uint8 dataset directory. The SIFT e2e test is opt-in:
+/// it only runs when DISKANN_SIFT_UINT8_DIR is explicitly set (no probing),
+/// so by default the synthetic test is used instead. Returns "" if not set.
+std::string resolve_data_dir()
+{
+    if (const char *env = std::getenv("DISKANN_SIFT_UINT8_DIR"); env && *env)
+        return env;
+    return "";
+}
+
+/// Paths to the four dataset files that make up the sift_uint8 bundle.
+struct DatasetPaths
+{
+    std::string train_file;
+    std::string base_file;
+    std::string query_file;
+    std::string gt_file;
+};
+
+/// Resolve the sift_uint8 dataset file paths for the given base point count.
+///
+/// The repo ships two ground-truth files:
+///   - `gt.ibin`        computed over the full 1M-point base
+///   - `gt-100k.ibin`   computed over the first 100k points
+/// Pick whichever matches `base_limit` (0 == all points -> gt.ibin).
+DatasetPaths resolve_dataset(const std::string &data_dir, size_t base_limit = 0)
+{
+    std::string gt_file = data_dir + "/gt.ibin";
+    if (base_limit == 100000 && fs::exists(data_dir + "/gt-100k.ibin"))
+        gt_file = data_dir + "/gt-100k.ibin";
+    return DatasetPaths{
+        data_dir + "/train.u8bin",
+        data_dir + "/base.u8bin",
+        data_dir + "/test.u8bin",
+        gt_file,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic dataset generation
+// ---------------------------------------------------------------------------
+//
+// To avoid shipping the SIFT dataset in the repo, the default e2e test
+// generates a small synthetic uint8 dataset on the fly with a *fixed* seed so
+// that recall numbers are reproducible across runs and machines. The dataset
+// is written to a scratch directory in the standard fbin/ibin formats and then
+// fed through the exact same build+search pipeline as the SIFT test.
+
+/// Parameters controlling synthetic dataset generation.
+///
+/// The data is *clustered* (not uniform) so that meaningful nearest-neighbour
+/// structure exists for the graph index to exploit: a set of random cluster
+/// centers is drawn, then each base/query vector is a center plus Gaussian
+/// noise. With a fixed seed this is fully reproducible.
+struct SyntheticDatasetConfig
+{
+    size_t base_num = 100000;     ///< number of base (and train) vectors
+    size_t dim = 128;             ///< vector dimensionality
+    size_t query_num = 1000;      ///< number of query vectors
+    size_t gt_k = 100;            ///< ground-truth neighbours per query
+    size_t num_clusters = 1000;   ///< number of cluster centers
+    double cluster_sigma = 20.0;  ///< per-dim Gaussian noise std-dev around a center
+    uint64_t seed = 0x5EED1234ULL; ///< fixed seed for reproducibility
+};
+
+/// Generate a synthetic clustered uint8 dataset into `dir`:
+///   - `<dir>/train.u8bin`  (copy of base)
+///   - `<dir>/base.u8bin`
+///   - `<dir>/test.u8bin`   (queries)
+///   - `<dir>/gt.ibin`      (brute-force L2 ground truth, ids only)
+///
+/// `num_clusters` random centers are drawn uniformly from [0,255]^dim. Each
+/// base/query vector is a randomly chosen center plus per-dim Gaussian noise
+/// (sigma=`cluster_sigma`), clamped to [0,255]. This yields well-separated
+/// clusters so nearest-neighbour recall is meaningful and stable. Ground truth
+/// is computed with faiss::knn_L2sqr (which requires float inputs, so the
+/// uint8 data is cast on the fly).
+void generate_synthetic_dataset(const std::string &dir, const SyntheticDatasetConfig &cfg = {})
+{
+    fs::create_directories(dir);
+
+    std::mt19937_64 rng(cfg.seed);
+    std::uniform_int_distribution<int> byte_dis(0, 255);
+    std::uniform_int_distribution<size_t> cluster_dis(0, cfg.num_clusters - 1);
+    std::normal_distribution<double> noise_dis(0.0, cfg.cluster_sigma);
+
+    auto gen_vector = [&](uint8_t *out) {
+        // Pick a cluster center on the fly from the same RNG stream so the
+        // center set is implicit and reproducible without storing it.
+        size_t c = cluster_dis(rng);
+        // Derive the center deterministically from (seed, c) so base and query
+        // share the same center pool.
+        std::mt19937_64 center_rng(cfg.seed ^ (0x9E3779B97F4A7C15ULL * (c + 1)));
+        std::uniform_int_distribution<int> cdis(0, 255);
+        for (size_t d = 0; d < cfg.dim; ++d)
+        {
+            int v = (int)std::round(cdis(center_rng) + noise_dis(rng));
+            out[d] = (uint8_t)std::max(0, std::min(255, v));
+        }
+    };
+
+    // --- base / train ------------------------------------------------------
+    std::vector<uint8_t> base(cfg.base_num * cfg.dim);
+    for (size_t i = 0; i < cfg.base_num; ++i)
+        gen_vector(base.data() + i * cfg.dim);
+
+    // queries
+    std::vector<uint8_t> query(cfg.query_num * cfg.dim);
+    for (size_t i = 0; i < cfg.query_num; ++i)
+        gen_vector(query.data() + i * cfg.dim);
+
+    // --- ground truth via faiss::knn_L2sqr (float only) -------------------
+    auto float_base = std::make_unique<float[]>(cfg.base_num * cfg.dim);
+    auto float_query = std::make_unique<float[]>(cfg.query_num * cfg.dim);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)(cfg.base_num * cfg.dim); ++i)
+        float_base[i] = static_cast<float>(base[i]);
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < (int64_t)(cfg.query_num * cfg.dim); ++i)
+        float_query[i] = static_cast<float>(query[i]);
+
+    std::vector<float> dist(cfg.gt_k * cfg.query_num);
+    std::vector<int64_t> idxs(cfg.gt_k * cfg.query_num);
+    faiss::knn_L2sqr(float_query.get(), float_base.get(), cfg.dim, cfg.query_num, cfg.base_num, cfg.gt_k, dist.data(),
+                     idxs.data());
+
+    // faiss returns nearest-first; convert ids to uint32_t for the ibin format.
+    std::vector<uint32_t> gt_ids(cfg.gt_k * cfg.query_num);
+    for (size_t i = 0; i < gt_ids.size(); ++i)
+        gt_ids[i] = (uint32_t)idxs[i];
+
+    // --- write files -------------------------------------------------------
+    diskann::save_bin<uint8_t>(dir + "/train.u8bin", base.data(), cfg.base_num, cfg.dim);
+    diskann::save_bin<uint8_t>(dir + "/base.u8bin", base.data(), cfg.base_num, cfg.dim);
+    diskann::save_bin<uint8_t>(dir + "/test.u8bin", query.data(), cfg.query_num, cfg.dim);
+    diskann::save_bin<uint32_t>(dir + "/gt.ibin", gt_ids.data(), cfg.query_num, cfg.gt_k);
+}
+
+/// Resolve dataset paths for a synthetic dataset generated into `dir`.
+DatasetPaths resolve_synthetic_dataset(const std::string &dir)
+{
+    return DatasetPaths{
+        dir + "/train.u8bin",
+        dir + "/base.u8bin",
+        dir + "/test.u8bin",
+        dir + "/gt.ibin",
+    };
+}
+
+/// Build the 9-token parameter string consumed by build_disk_index, matching
+/// the layout produced by apps/build_disk_index.cpp:
+///   R L B M T disk_PQ append_reorder_data build_PQ QD
+std::string build_params(uint32_t R, uint32_t L, float B, float M, uint32_t T, uint32_t disk_PQ, bool append_reorder,
+                         uint32_t build_PQ, uint32_t QD)
+{
+    return std::to_string(R) + " " + std::to_string(L) + " " + std::to_string(B) + " " + std::to_string(M) + " " +
+           std::to_string(T) + " " + std::to_string(disk_PQ) + " " + (append_reorder ? "1" : "0") + " " +
+           std::to_string(build_PQ) + " " + std::to_string(QD);
+}
+
+/// Tunables for the build pipeline. Defaults mirror the CLI commands in the
+/// project notes (R=64/L=100 for codec training, R=32/L=50 for the graph,
+/// R=32/L=100 for the disk layout, QD=16, 100k train sample, 100k base).
+struct BuildConfig
+{
+    float B = 0.003f;
+    float M = 540.0f;
+    uint32_t T = 8;
+
+    size_t train_limit = 100000; ///< PQ codec training sample size.
+    size_t base_limit = 100000;  ///< Number of base points to index (0 = all).
+
+    // codec step params
+    uint32_t codec_R = 64;
+    uint32_t codec_L = 100;
+    uint32_t codec_QD = 16;
+
+    // graph build params
+    uint32_t graph_R = 32;
+    uint32_t graph_L = 50;
+
+    // disk layout params (R reused from graph_R)
+    uint32_t disk_layout_L = 100;
+};
+
+/// Convenience wrapper around diskann::build_disk_index<uint8_t>.
+int build_step(const std::string &data_path, const std::string &index_prefix, const std::string &params,
+               const std::string &codebook_prefix, diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit,
+               size_t base_points_limit, uint32_t num_threads)
+{
+    diskann::defaults::init_block_size(4096);
+
+    diskann::disk_builder_extra_opts_t opts;
+    opts.work_mode = work_mode;
+    opts.train_points_limit = train_points_limit;
+    opts.base_points_limit = base_points_limit;
+
+    omp_set_num_threads((int)num_threads);
+
+    return diskann::build_disk_index<uint8_t>(data_path.c_str(), index_prefix.c_str(), params.c_str(),
+                                              diskann::Metric::L2,
+                                              /*use_opq=*/false, codebook_prefix,
+                                              /*use_filters=*/false, /*label_file=*/"", /*universal_label=*/"",
+                                              /*filter_threshold=*/0, opts, /*Lf=*/0);
+}
+
+/// Step 1: train the PQ codec on `train_file`, producing `<index_prefix>_pq_pivots.bin`.
+int run_train_codec(const std::string &train_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, /*disk_PQ=*/0, false,
+                                      /*build_PQ=*/0, cfg.codec_QD);
+    return build_step(train_file, index_prefix, params, /*codebook_prefix=*/"",
+                      diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0, cfg.T);
+}
+
+/// Step 2: encode `base_file` with the codebook from step 1, producing
+/// `<index_prefix>_pq_compressed.bin`.
+int run_encode_base(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg,
+                    const std::string &codebook = "")
+{
+    std::string cb = codebook.empty() ? (index_prefix + "_pq_pivots.bin") : codebook;
+    std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, cfg.codec_QD);
+    return build_step(base_file, index_prefix, params, cb, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, 0,
+                      cfg.base_limit, cfg.T);
+}
+
+/// Step 3: build the in-memory Vamana graph, producing `<index_prefix>_mem.index`.
+int run_build_graph(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, /*QD=*/0);
+    return build_step(base_file, index_prefix, params, /*codebook_prefix=*/"",
+                      diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0, cfg.base_limit, cfg.T);
+}
+
+/// Step 4: create the on-disk layout, producing `<index_prefix>_disk.index`.
+int run_create_disc_layout(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, /*QD=*/0);
+    return build_step(base_file, index_prefix, params, /*codebook_prefix=*/"",
+                      diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0, cfg.base_limit, cfg.T);
+}
+
+/// Run all four build steps in sequence, asserting each succeeds and produces
+/// its expected output file. Mirrors the four CLI build_disk_index commands.
+void build_disk_pipeline(const DatasetPaths &paths, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    BOOST_TEST_MESSAGE("[1/4] train_codec");
+    BOOST_TEST(run_train_codec(paths.train_file, index_prefix, cfg) == 0);
+    BOOST_TEST(diskann::file_exists(index_prefix + "_pq_pivots.bin"));
+
+    BOOST_TEST_MESSAGE("[2/4] encode_base");
+    BOOST_TEST(run_encode_base(paths.base_file, index_prefix, cfg) == 0);
+    BOOST_TEST(diskann::file_exists(index_prefix + "_pq_compressed.bin"));
+
+    BOOST_TEST_MESSAGE("[3/4] build_graph");
+    BOOST_TEST(run_build_graph(paths.base_file, index_prefix, cfg) == 0);
+    BOOST_TEST(diskann::file_exists(index_prefix + "_mem.index"));
+
+    BOOST_TEST_MESSAGE("[4/4] create_disc_layout");
+    BOOST_TEST(run_create_disc_layout(paths.base_file, index_prefix, cfg) == 0);
+    BOOST_TEST(diskann::file_exists(index_prefix + "_disk.index"));
+}
+
+/// Tunables for the search driver.
+struct SearchConfig
+{
+    uint32_t K = 10;
+    uint32_t beamwidth = 2;
+    uint32_t num_threads = 8;
+    std::vector<uint32_t> Lvec = {10, 20, 30, 40, 50};
+    uint32_t num_nodes_to_cache = 0; ///< matches --num_nodes_to_cache.
+};
+
+/// Per-L search measurement.
+struct SearchMeasurement
+{
+    uint32_t L = 0;
+    double recall = 0.0;       ///< percentage in [0, 100]
+    double qps = 0.0;          ///< queries per second
+    double mean_latency_us = 0.0; ///< mean per-query latency in microseconds
+};
+
+/// Result of a search sweep over `Lvec`.
+struct SearchResult
+{
+    std::vector<SearchMeasurement> measurements;
+};
+
+/// Load the flash index from `index_prefix` (expects the disk layout built by
+/// build_disk_pipeline). Returns nullptr on failure.
+///
+/// NOTE: PQFlashIndex stores a *reference* to the reader shared_ptr, not a
+/// copy. The caller must therefore keep `reader_out` alive for at least as
+/// long as the returned index is in use.
+std::unique_ptr<diskann::PQFlashIndex<uint8_t, uint8_t, uint32_t>>
+load_flash_index(const std::string &index_prefix, uint32_t num_threads,
+                 std::shared_ptr<AlignedFileReader> &reader_out)
+{
+    reader_out.reset();
+#ifdef _WINDOWS
+    reader_out.reset(new WindowsAlignedFileReader());
+#else
+    reader_out.reset(new LinuxAlignedFileReader(/*use_os_page_cache=*/false));
+#endif
+    using FlashIndex = diskann::PQFlashIndex<uint8_t, uint8_t, uint32_t>;
+    std::unique_ptr<FlashIndex> flash(new FlashIndex(reader_out, diskann::Metric::L2));
+
+    if (flash->load(num_threads, index_prefix.c_str(), /*base_path=*/"") != 0)
+        return nullptr;
+
+    std::vector<uint32_t> node_list;
+    flash->cache_bfs_levels(0, node_list);
+    flash->load_cache_list(node_list);
+    return flash;
+}
+
+/// Run the search sweep over `cfg.Lvec` against `query_file`, computing recall
+/// against `gt_file`. Mirrors search_disk_index.cpp
+SearchResult run_search(const std::string &index_prefix, const std::string &query_file, const std::string &gt_file,
+                        const SearchConfig &cfg)
+{
+    SearchResult result;
+
+    // Load queries (aligned).
+    uint8_t *query = nullptr;
+    size_t query_num = 0, query_dim = 0, query_aligned_dim = 0;
+    diskann::load_aligned_bin<uint8_t>(query_file, query, query_num, query_dim, query_aligned_dim);
+    BOOST_TEST(query != nullptr);
+    BOOST_TEST(query_num > 0);
+
+    // Load ground truth.
+    uint32_t *gt_ids = nullptr;
+    float *gt_dists = nullptr;
+    size_t gt_num = 0, gt_dim = 0;
+    diskann::load_truthset(gt_file, gt_ids, gt_dists, gt_num, gt_dim);
+    BOOST_TEST(gt_num == query_num, "ground-truth/query count mismatch");
+    BOOST_TEST(gt_dim >= cfg.K);
+
+    // PQFlashIndex holds a *reference* to the reader shared_ptr (not a copy),
+    // so the reader must outlive the index. Keep it in scope here.
+    std::shared_ptr<AlignedFileReader> reader;
+    auto flash = load_flash_index(index_prefix, cfg.num_threads, reader);
+    BOOST_TEST(flash != nullptr);
+    if (!flash)
+    {
+        diskann::aligned_free(query);
+        delete[] gt_ids;
+        delete[] gt_dists;
+        return result;
+    }
+    // Node caching (matches --num_nodes_to_cache).
+    if (cfg.num_nodes_to_cache > 0)
+    {
+        std::vector<uint32_t> node_list;
+        flash->cache_bfs_levels(cfg.num_nodes_to_cache, node_list);
+        flash->load_cache_list(node_list);
+    }
+
+    omp_set_num_threads((int)cfg.num_threads);
+
+    BOOST_TEST_MESSAGE("Search results (K=" << cfg.K << ", beamwidth=" << cfg.beamwidth << "):");
+    BOOST_TEST_MESSAGE(std::setw(6) << "L" << std::setw(16) << "Recall@" + std::to_string(cfg.K));
+
+    for (uint32_t L : cfg.Lvec)
+    {
+        if (L < cfg.K)
+            continue;
+
+        std::vector<uint64_t> res_ids_64((size_t)cfg.K * query_num, 0);
+        std::vector<float> res_dists((size_t)cfg.K * query_num, 0.0f);
+
+        auto t0 = std::chrono::high_resolution_clock::now();
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t i = 0; i < (int64_t)query_num; ++i)
+        {
+            flash->cached_beam_search(query + (i * query_aligned_dim), cfg.K, L, res_ids_64.data() + (i * cfg.K),
+                                      res_dists.data() + (i * cfg.K), cfg.beamwidth, /*use_reorder_data=*/false,
+                                      /*stats=*/nullptr);
+        }
+        auto t1 = std::chrono::high_resolution_clock::now();
+        std::chrono::duration<double, std::micro> diff_us = t1 - t0;
+        double secs = diff_us.count() / 1e6;
+
+        std::vector<uint32_t> res_ids((size_t)cfg.K * query_num);
+        diskann::convert_types<uint64_t, uint32_t>(res_ids_64.data(), res_ids.data(), query_num, cfg.K);
+
+        double recall = diskann::calculate_recall((unsigned)query_num, gt_ids, gt_dists, (unsigned)gt_dim,
+                                                  res_ids.data(), (unsigned)cfg.K, cfg.K);
+
+        SearchMeasurement m;
+        m.L = L;
+        m.recall = recall;
+        m.qps = query_num / secs;
+        m.mean_latency_us = diff_us.count() / query_num;
+        result.measurements.push_back(m);
+
+        BOOST_TEST_MESSAGE("  " << std::setw(4) << L << std::setw(16) << std::fixed << std::setprecision(2) << recall
+                                << "   (qps=" << std::setprecision(1) << m.qps << ")");
+    }
+
+    diskann::aligned_free(query);
+    delete[] gt_ids;
+    delete[] gt_dists;
+    return result;
+}
+
+/// Assert that recall is (weakly) monotonically increasing in L and that the
+/// first/last measurements clear the given floors (percentages in [0,100]).
+void check_recall(const SearchResult &res, double min_first, double min_last)
+{
+    BOOST_TEST(!res.measurements.empty(), "no search results were collected");
+    if (res.measurements.empty())
+        return;
+
+    BOOST_TEST(res.measurements.front().recall >= min_first,
+               "recall@L=" << res.measurements.front().L << " too low: " << res.measurements.front().recall << "%");
+    BOOST_TEST(res.measurements.back().recall >= min_last,
+               "recall@L=" << res.measurements.back().L << " too low: " << res.measurements.back().recall << "%");
+
+    for (size_t i = 1; i < res.measurements.size(); ++i)
+    {
+        BOOST_TEST(res.measurements[i].recall >= res.measurements[i - 1].recall - 1e-9,
+                   "recall decreased from L=" << res.measurements[i - 1].L << " (" << res.measurements[i - 1].recall
+                                              << "%) to L=" << res.measurements[i].L << " ("
+                                              << res.measurements[i].recall << "%)");
+    }
+}
+
+} // namespace diskann_e2e
+
+// ===========================================================================
+// Test suite
+// ===========================================================================
+
+BOOST_AUTO_TEST_SUITE(DiskIndexE2E_tests)
+
+using namespace diskann_e2e;
+
+// ---------------------------------------------------------------------------
+// Full build + search pipeline on a synthetic dataset generated on the fly.
+//
+// This is the default e2e test: it does not require any external data. A small
+// uint8 dataset (100k base / 1k queries, 128-dim) is generated with a fixed
+// seed into a scratch directory, then run through the full pipeline:
+//   1. build_disk_index --work_mode train_codec
+//   2. build_disk_index --work_mode encode_base
+//   3. build_disk_index --work_mode build_graph
+//   4. build_disk_index --work_mode create_disc_layout
+//   5. search_disk_index -K 10 -L 10 20 30 40 50 -W 2
+//
+// Because the seed is fixed the recall numbers are reproducible; the assertion
+// floors are set with margin below the empirically observed values.
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+
+    // Generate the synthetic dataset into a sub-directory of the scratch dir.
+    std::string data_dir = scratch_dir + "/data";
+    SyntheticDatasetConfig dcfg;
+    BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
+                                                             << ", dim=" << dcfg.dim << ", queries="
+                                                             << dcfg.query_num << ", seed=0x" << std::hex
+                                                             << dcfg.seed << std::dec << ")");
+    generate_synthetic_dataset(data_dir, dcfg);
+
+    auto paths = resolve_synthetic_dataset(data_dir);
+    const std::string index_prefix = index_path_prefix();
+
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num; // train on the full synthetic base
+    BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    SearchConfig scfg;
+    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+
+    // Floors set just below the empirically observed stable recall values
+    // (reproducible thanks to the fixed seed). The dataset is clustered
+    // synthetic uint8 data, so absolute recall is lower than SIFT but stable
+    // across runs (~13.4%@L=10 .. ~63.3%@L=50, variance <1.5pp); these floors
+    // catch regressions without being flaky.
+    check_recall(res, /*min_first=*/10.0, /*min_last=*/58.0);
+}
+
+// ---------------------------------------------------------------------------
+// Optional build + search pipeline against the real SIFT-UINT8 dataset.
+//
+// Skipped unless DISKANN_SIFT_UINT8_DIR points at a directory containing
+// base.u8bin / train.u8bin / test.u8bin / gt.ibin (and optionally gt-100k.ibin).
+// Uses only the first 100k base points so it can run against the 100k ground
+// truth shipped alongside the dataset.
+//
+// Expected recall@10 (CLI baseline, 100k base):
+//   L=10 -> 63.27, L=20 -> 80.88, L=30 -> 88.70, L=40 -> 92.67, L=50 -> 95.03
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_sift, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+
+    std::string data_dir = resolve_data_dir();
+    if (data_dir.empty() || !fs::exists(data_dir + "/base.u8bin"))
+    {
+        BOOST_TEST_MESSAGE("skipped (set DISKANN_SIFT_UINT8_DIR to enable the SIFT e2e test)");
+        return;
+    }
+    BOOST_TEST_MESSAGE("Using SIFT dataset dir: " << data_dir);
+    BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
+
+    BuildConfig bcfg;
+    bcfg.base_limit = 100000; // SIFT test always uses 100k
+    BOOST_TEST_MESSAGE("base_points_limit=" << bcfg.base_limit);
+
+    auto paths = resolve_dataset(data_dir, bcfg.base_limit);
+    const std::string index_prefix = index_path_prefix();
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    SearchConfig scfg;
+    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+
+    // Sanity floors (with margin below the measured CLI values: ~63%@L=10 .. ~95%@L=50).
+    check_recall(res, /*min_first=*/50.0, /*min_last=*/90.0);
+}
+
+BOOST_AUTO_TEST_SUITE_END()

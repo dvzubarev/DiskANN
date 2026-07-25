@@ -62,6 +62,8 @@ typedef int FileHandle;
 
 inline bool file_exists(const std::string &name)
 {
+    if (name.empty())
+        return false;
     return diskann::global_storage_backend().exists(diskann::StoragePath(name));
 }
 
@@ -89,6 +91,8 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
 
 inline size_t get_file_size(const std::string &fname)
 {
+    if (fname.empty())
+        return 0;
     auto &backend = diskann::global_storage_backend();
     diskann::StoragePath sp(fname);
     if (!backend.exists(sp))
@@ -101,6 +105,8 @@ inline size_t get_file_size(const std::string &fname)
 
 inline int delete_file(const std::string &fileName)
 {
+    if (fileName.empty())
+        return 0;
     auto &backend = diskann::global_storage_backend();
     diskann::StoragePath sp(fileName);
     if (backend.exists(sp))
