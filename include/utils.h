@@ -642,12 +642,8 @@ inline size_t bin_file_size_estimate(size_t npts, size_t ndims)
     return 2 * sizeof(uint32_t) + data_bytes;
 }
 template <typename T>
-inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims, size_t offset = 0)
+inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims)
 {
-    if (offset != 0) {
-        throw diskann::ANNException("save_bin: offset > 0 is not supported", -1);
-    }
-
     auto &backend = diskann::global_storage_backend();
     auto writer = backend.open_write(diskann::StoragePath(filename));
 

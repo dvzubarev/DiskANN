@@ -42,7 +42,7 @@ template <typename data_t> location_t PQDataStore<data_t>::load(const std::strin
 }
 template <typename data_t> size_t PQDataStore<data_t>::save(const std::string &filename, const location_t num_points)
 {
-    return diskann::save_bin(filename, _quantized_data, this->capacity(), _num_chunks, 0);
+    return diskann::save_bin(filename, _quantized_data, this->capacity(), _num_chunks);
 }
 
 template <typename data_t> size_t PQDataStore<data_t>::get_aligned_dim() const
