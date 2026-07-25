@@ -26,7 +26,7 @@ class BackendIOWriter : public faiss::IOWriter {
 
 public:
     explicit BackendIOWriter(const std::string& outpath)
-        : stream_(diskann::global_backend().open_write(outpath)) {
+        : stream_(diskann::global_storage_backend().open_write(outpath)) {
         this->name = "BackendIOWriter";
     }
 
@@ -44,7 +44,7 @@ class BackendIOReader : public faiss::IOReader {
 
 public:
     explicit BackendIOReader(const std::string& inpath)
-        : stream_(diskann::global_backend().open_read(inpath)) {
+        : stream_(diskann::global_storage_backend().open_read(inpath)) {
         this->name = "BackendIOReader";
     }
     // Returns number of items read or 0 in case of EOF.

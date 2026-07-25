@@ -80,7 +80,7 @@ struct FbinTestFixture
             return;
 
         if (kind == BackendKind::S3) {
-            auto& backend = diskann::global_backend();
+            auto& backend = diskann::global_storage_backend();
             if (backend.is_s3()) {
                 try { backend.remove(diskann::StoragePath(current_path)); } catch (...) {}
             }
@@ -98,7 +98,7 @@ struct FbinTestFixture
         if (k == BackendKind::S3 && !g_minio_ready)
             return; // will be skipped by the test
 
-        diskann::reset_global_backend_for_testing();
+        diskann::reset_global_storage_backend_for_testing();
 
         if (k == BackendKind::S3) {
             diskann::StorageConfig cfg;
@@ -109,7 +109,7 @@ struct FbinTestFixture
             cfg.s3_secret_key = "minioadmin";
             cfg.local_cache_dir = "/tmp/diskann_fbin_test_cache";
             cfg.local_tmp_dir = "/tmp";
-            diskann::init_global_backend(cfg);
+            diskann::init_global_storage_backend(cfg);
         }
     }
 
@@ -305,7 +305,7 @@ BOOST_DATA_TEST_CASE_F(FbinTestFixture, test_ensure_local_with_npts, backend_dat
     BOOST_TEST(static_cast<size_t>(rows) == total_npts);
 
     // File size reflects the actual downloaded prefix.
-    auto& backend = diskann::global_backend();
+    auto& backend = diskann::global_storage_backend();
     if (backend.is_s3())
     {
         // Only 10 points' worth of data was downloaded.

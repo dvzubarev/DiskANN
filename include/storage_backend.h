@@ -311,15 +311,15 @@ StorageConfig &global_storage_config();
 // Convenience accessor: returns the backend created from global_storage_config().
 // Must only be called after init_global_backend() (or never, in which case a
 // default LocalStorageBackend is lazily initialised on first call).
-StorageBackend &global_backend();
+StorageBackend &global_storage_backend();
 
 // One-shot initialiser. Called once at program start (typically in
 // build_disk_index.cpp main()) when S3 is configured. It replaces the
 // default local-only backend with the configured one. Throws if called twice.
-void init_global_backend(const StorageConfig &cfg);
+void init_global_storage_backend(const StorageConfig &cfg);
 
 // Reset global_backend() to the default local-only backend.
 // Intended for unit tests that need to switch backends between test cases.
-void reset_global_backend_for_testing();
+void reset_global_storage_backend_for_testing();
 
 } // namespace diskann

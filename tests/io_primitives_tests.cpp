@@ -77,7 +77,7 @@ struct BackendFixture
             return;
 
         if (kind == BackendKind::S3) {
-            auto& backend = diskann::global_backend();
+            auto& backend = diskann::global_storage_backend();
             if (backend.is_s3()) {
                 try { backend.remove(diskann::StoragePath(current_path)); } catch (...) {}
             }
@@ -95,7 +95,7 @@ struct BackendFixture
         if (k == BackendKind::S3 && !g_minio_ready)
             return; // will be skipped by the test
 
-        diskann::reset_global_backend_for_testing();
+        diskann::reset_global_storage_backend_for_testing();
 
         if (k == BackendKind::S3) {
             diskann::StorageConfig cfg;
@@ -106,7 +106,7 @@ struct BackendFixture
             cfg.s3_secret_key = "minioadmin";
             cfg.local_cache_dir = "/tmp/diskann_io_test_cache";
             cfg.local_tmp_dir = "/tmp";
-            diskann::init_global_backend(cfg);
+            diskann::init_global_storage_backend(cfg);
         }
     }
 
@@ -167,7 +167,7 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_file_exists, backend_dataset, bk)
     BOOST_TEST(!file_exists(path));
 
     if (kind == BackendKind::S3) {
-        diskann::global_backend().put_buffer(
+        diskann::global_storage_backend().put_buffer(
             diskann::StoragePath(path), "hello", 5);
     } else {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
@@ -294,7 +294,7 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_with_offset, backend_dataset, b
 
     // Section 0 occupies: 8 + npts0*dim0*sizeof(float)
     {
-        auto writer = diskann::global_backend().open_write(diskann::StoragePath(path));
+        auto writer = diskann::global_storage_backend().open_write(diskann::StoragePath(path));
         writer->write((char*)&npts0, 4);
         writer->write((char*)&dim0, 4);
         writer->write((char*)data0.data(), npts0 * dim0 * sizeof(float));
@@ -451,7 +451,7 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_file, backend_dataset, bk)
 
     // Clean up destination
     if (kind == BackendKind::S3) {
-        diskann::global_backend().remove(diskann::StoragePath(dst_path));
+        diskann::global_storage_backend().remove(diskann::StoragePath(dst_path));
     } else {
         std::remove(dst_path.c_str());
     }
@@ -631,7 +631,7 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_aligned_data_from_file_offset, 
 
     // Write both sections back-to-back using backend
     {
-        auto writer = diskann::global_backend().open_write(diskann::StoragePath(path));
+        auto writer = diskann::global_storage_backend().open_write(diskann::StoragePath(path));
         int npts0_i32 = (int)npts0, dim0_i32 = (int)dim0;
         writer->write((char*)&npts0_i32, sizeof(int));
         writer->write((char*)&dim0_i32, sizeof(int));

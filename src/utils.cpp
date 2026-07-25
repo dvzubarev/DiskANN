@@ -96,7 +96,7 @@ void block_convert(std::ostream &writr, std::istream &readr, float *read_buf, si
 
 void normalize_data_file(const std::string &inFileName, const std::string &outFileName, size_t points_limit)
 {
-    auto &backend = diskann::global_backend();
+    auto &backend = diskann::global_storage_backend();
     auto readr = backend.open_read(StoragePath{inFileName});
     auto writr = backend.open_write(StoragePath{outFileName});
 

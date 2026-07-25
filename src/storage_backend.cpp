@@ -1378,12 +1378,12 @@ StorageConfig &global_storage_config()
     return instance;
 }
 
-StorageBackend &global_backend()
+StorageBackend &global_storage_backend()
 {
     return *backend_ptr();
 }
 
-void init_global_backend(const StorageConfig &cfg)
+void init_global_storage_backend(const StorageConfig &cfg)
 {
     if (backend_initialized_flag())
     {
@@ -1397,7 +1397,7 @@ void init_global_backend(const StorageConfig &cfg)
     backend_ptr() = configured_backend.get();
 }
 
-void reset_global_backend_for_testing()
+void reset_global_storage_backend_for_testing()
 {
     backend_initialized_flag() = false;
     backend_ptr() = &default_local_backend();
