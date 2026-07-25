@@ -145,12 +145,7 @@ mmaped_fbin_file_t& mmaped_fbin_file_t::operator=(mmaped_fbin_file_t&& f){
 
 
 void mmaped_fbin_file_t::init_buf(){
-    std::string local_path = path;
-    if (num_points < num_points_total_) {
-        local_path = ensure_local_fbin(path, num_points);
-    } else {
-        local_path = global_backend().ensure_local(StoragePath(path));
-    }
+    auto local_path = ensure_local_fbin(path, num_points);
 
     int fd = open(local_path.c_str(), O_RDONLY);
     if (fd <= 0)
@@ -177,11 +172,7 @@ void mmaped_fbin_file_t::init_buf(){
 std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_file, size_t read_blk_size)
 {
     std::string local_path = data_file.path;
-    if (data_file.num_points < data_file.num_points_total_) {
-        local_path = ensure_local_fbin(data_file.path, data_file.num_points);
-    } else {
-        local_path = global_backend().ensure_local(StoragePath(data_file.path));
-    }
+    local_path = ensure_local_fbin(data_file.path, data_file.num_points);
 
     auto preader = std::make_unique<cached_ifstream>(local_path, read_blk_size);
 
