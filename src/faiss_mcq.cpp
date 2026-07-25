@@ -137,10 +137,19 @@ int train_mcq(float* train_data,
         faiss::write_index(storage.get(), &io_writer);
     }
     
-    // save meta file with all required information
+    // save meta file with all required information. The layout is consumed by
+    // the readers in encode_vecs_with_mcq() and PQFlashIndex::load_*() via
+    //   get_bin_metadata(meta_path, compressed_vec_size, dim)   // first 8 bytes
+    //   load_bin<float>(meta_path, centroid, npts, dim, /*offset=*/8) // expects a
+    //                                                            // bin section at 8
+    // so the centroid must be written as a proper bin section (header
+    // npts=1, dim=dim followed by `dim` floats), NOT as raw floats.
     auto mcq_meta_path = mcq_path + ".meta";
     auto writer = open_writer(mcq_meta_path);
     writer->write((char *)&compressed_vec_bytes, sizeof(uint32_t));
+    writer->write((char *)&dim, sizeof(uint32_t));
+    uint32_t centroid_npts = 1;
+    writer->write((char *)&centroid_npts, sizeof(uint32_t));
     writer->write((char *)&dim, sizeof(uint32_t));
     writer->write((char *)centroid.data(), dim * sizeof(float));
     diskann::cout << "Saved mcq data to " << mcq_path << std::endl;

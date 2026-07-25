@@ -21,10 +21,12 @@
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/gpu/GpuDistance.h>
 #include <faiss/gpu/StandardGpuResources.h>
+#include <faiss/utils/distances.h>
 
 #include <mkl.h>
 
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <queue>
 #include <thread>
@@ -205,15 +207,26 @@ class BatchedSearch
             {
                 throw diskann::ANNException("Starters dim and query dim does not match", -1);
             }
-            if (device_ == -1)
-            {
-                device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
-            }
             compute_starters_ = true;
             starters_num_ = starters.vecs_num;
             starters_topk_ = starters.k;
-            size_t szb = 4 * starters.vecs_num * starters.dim;
-            alloc_on_gpu(&starters_on_dev_ptr_, starters.vecs, szb);
+            if (opts.precompute_on_gpu)
+            {
+                if (device_ == -1)
+                {
+                    device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
+                }
+                size_t szb = 4 * starters.vecs_num * starters.dim;
+                alloc_on_gpu(&starters_on_dev_ptr_, starters.vecs, szb);
+            }
+            else
+            {
+                // CPU path: keep a host copy of the starter vectors for
+                // faiss::knn_L2sqr in compute_starters_for_range().
+                size_t szb = sizeof(float) * starters.vecs_num * starters.dim;
+                starters_on_cpu_ptr_ = std::make_unique<float[]>(szb / sizeof(float));
+                std::memcpy(starters_on_cpu_ptr_.get(), starters.vecs, szb);
+            }
         }
     }
 
@@ -274,22 +287,34 @@ class BatchedSearch
 
     void compute_starters_for_range(size_t i0, size_t i1, int precomp_slot)
     {
-        faiss::gpu::GpuDistanceParams args;
-        args.metric = faiss::MetricType::METRIC_L2;
-
-        args.k = starters_topk_;
-        args.dims = query_dim_;
-        args.vectors = starters_on_dev_ptr_;
-        args.numVectors = starters_num_;
-        args.queries = query_float_ + i0 * query_dim_;
-        args.numQueries = i1 - i0;
-        args.outDistances = starter_dists_slots_[precomp_slot].data();
-        args.outIndices = starter_idxs_slots_[precomp_slot].data();
-
-        args.device = device_;
-
         diskann::Timer cpu_timer;
-        faiss::gpu::bfKnn(&gpu_res_, args);
+        if (starters_on_dev_ptr_)
+        {
+            faiss::gpu::GpuDistanceParams args;
+            args.metric = faiss::MetricType::METRIC_L2;
+
+            args.k = starters_topk_;
+            args.dims = query_dim_;
+            args.vectors = starters_on_dev_ptr_;
+            args.numVectors = starters_num_;
+            args.queries = query_float_ + i0 * query_dim_;
+            args.numQueries = i1 - i0;
+            args.outDistances = starter_dists_slots_[precomp_slot].data();
+            args.outIndices = starter_idxs_slots_[precomp_slot].data();
+
+            args.device = device_;
+
+            faiss::gpu::bfKnn(&gpu_res_, args);
+        }
+        else
+        {
+            // CPU path: brute-force L2 k-NN of the query batch against the
+            // starter vectors with faiss::knn_L2sqr.
+            faiss::knn_L2sqr(query_float_ + i0 * query_dim_, starters_on_cpu_ptr_.get(), query_dim_,
+                            /*nq=*/i1 - i0, /*nb=*/starters_num_, starters_topk_,
+                            starter_dists_slots_[precomp_slot].data(),
+                            starter_idxs_slots_[precomp_slot].data());
+        }
 
         if (stats_)
         {
@@ -425,6 +450,7 @@ class BatchedSearch
 
     bool compute_starters_ = false;
     void *starters_on_dev_ptr_ = nullptr;
+    std::unique_ptr<float[]> starters_on_cpu_ptr_;
     uint32_t starters_num_;
     uint32_t starters_topk_;
 

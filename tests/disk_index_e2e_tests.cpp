@@ -305,12 +305,18 @@ struct BuildConfig
 
     // starters
     uint32_t create_n_starters = 1500; ///< number of starter centroids to train
+
+    // Optional faiss factory string (e.g. "PQ16x8") for the codec
+    // train/encode steps. When non-empty, the codec path uses
+    // faiss_generate_mcq_data instead of the built-in PQ trainer.
+    std::string faiss_index;
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
 int build_step(const std::string &data_path, const std::string &index_prefix, const std::string &params,
                const std::string &codebook_prefix, diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit,
-               size_t base_points_limit, uint32_t num_threads, uint32_t create_n_starters = 0)
+               size_t base_points_limit, uint32_t num_threads, uint32_t create_n_starters = 0,
+               const std::string &faiss_index = "")
 {
     diskann::defaults::init_block_size(4096);
 
@@ -319,6 +325,7 @@ int build_step(const std::string &data_path, const std::string &index_prefix, co
     opts.train_points_limit = train_points_limit;
     opts.base_points_limit = base_points_limit;
     opts.create_n_starters = create_n_starters;
+    opts.faiss_index = faiss_index;
 
     omp_set_num_threads((int)num_threads);
 
@@ -335,7 +342,8 @@ int run_train_codec(const std::string &train_file, const std::string &index_pref
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, /*disk_PQ=*/0, false,
                                       /*build_PQ=*/0, cfg.codec_QD);
     return build_step(train_file, index_prefix, params, /*codebook_prefix=*/"",
-                      diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0, cfg.T);
+                      diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0, cfg.T, /*create_n_starters=*/0,
+                      cfg.faiss_index);
 }
 
 /// Step 2: train starter centroids on `train_file`, producing
@@ -358,7 +366,7 @@ int run_encode_base(const std::string &base_file, const std::string &index_prefi
     std::string cb = codebook.empty() ? (index_prefix + "_pq_pivots.bin") : codebook;
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, cfg.codec_QD);
     return build_step(base_file, index_prefix, params, cb, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, 0,
-                      cfg.base_limit, cfg.T);
+                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
 }
 
 /// Step 4: build the in-memory Vamana graph, producing `<index_prefix>_mem.index`.
@@ -576,7 +584,65 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, bac
     // synthetic uint8 data, so absolute recall is lower than SIFT but stable
     // across runs (~13.4%@L=10 .. ~63.3%@L=50, variance <1.5pp); these floors
     // catch regressions without being flaky.
-    check_recall(res, /*min_first=*/10.0, /*min_last=*/58.0);
+    check_recall(res, /*min_first=*/10.0, /*min_last=*/60.0);
+}
+
+// ---------------------------------------------------------------------------
+// Build + search with a faiss codec (PQ16x8) and starters enabled at search.
+//
+// This variant exercises two features that the default synthetic test does
+// not:
+//   1. disk_builder_extra_opts_t::faiss_index = "PQ16x8"  -> the codec is
+//      trained by faiss (faiss_generate_mcq_data) instead of the built-in PQ
+//      trainer, and the compressed vectors are produced by faiss too.
+//   2. search_disk_extra_opts::starters_topk = 3 with batch_size = 64 -> the
+//      batched search path actually consumes starter centroids as entry
+//      points (the default synthetic test uses batch_size=1 and no starters).
+//
+// The dataset is the same fixed-seed synthetic uint8 set, so the recall is
+// reproducible. PQ16x8 is a coarser quantizer than the built-in codec (which
+// uses QD=16 chunks of 256 centers each, i.e. effectively PQ16x8 too, so the
+// recall is comparable). If starters regress the search, this test is the
+// place that will surface it; the recall floor is set with margin below the
+// empirically observed values.
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_faiss_pq_and_starters, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+
+    std::string data_dir = scratch_dir + "/data";
+    SyntheticDatasetConfig dcfg;
+    BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
+                                                             << ", dim=" << dcfg.dim << ", queries="
+                                                             << dcfg.query_num << ", seed=0x" << std::hex
+                                                             << dcfg.seed << std::dec << ")");
+    generate_synthetic_dataset(data_dir, dcfg);
+
+    auto paths = resolve_synthetic_dataset(data_dir);
+    const std::string index_prefix = index_path_prefix();
+
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num; // train on the full synthetic base
+    bcfg.faiss_index = "PQ16x8";
+    BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
+    BOOST_TEST_MESSAGE("Using faiss codec: " << bcfg.faiss_index);
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    SearchConfig scfg;
+    scfg.batch_size = 64;
+    scfg.starters_topk = 3;
+    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+
+    // Floors set with margin below the empirically observed stable recall
+    // values for the faiss PQ16x8 codec + starters@3/batch=64 search path on
+    // CPU (no GPU required: starters are computed with faiss::knn_L2sqr when
+    // precompute_on_gpu is false). Observed: ~17.4%@L=10 .. ~65.7%@L=50,
+    // reproducible thanks to the fixed seed; see the default synthetic test
+    // above for the rationale on the floors.
+    check_recall(res, /*min_first=*/14.0, /*min_last=*/62.0);
 }
 
 // ---------------------------------------------------------------------------
