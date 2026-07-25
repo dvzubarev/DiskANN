@@ -310,13 +310,20 @@ struct BuildConfig
     // train/encode steps. When non-empty, the codec path uses
     // faiss_generate_mcq_data instead of the built-in PQ trainer.
     std::string faiss_index;
+
+    // When true, build_disk_pipeline replaces the one-shot [4/6] build_graph
+    // step with the three-phase partitioned build (WM_PARTITION_INIT ->
+    // WM_PARTITION_BUILD_INDEX per shard -> WM_PARTITION_MERGE). Useful when
+    // the indexing RAM budget (M) is too small to hold the full graph, and to
+    // exercise the partitioned-build path end to end.
+    bool partitioned = false;
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
 int build_step(const std::string &data_path, const std::string &index_prefix, const std::string &params,
                const std::string &codebook_prefix, diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit,
                size_t base_points_limit, uint32_t num_threads, uint32_t create_n_starters = 0,
-               const std::string &faiss_index = "")
+               const std::string &faiss_index = "", uint32_t partition_num = 0)
 {
     diskann::defaults::init_block_size(4096);
 
@@ -326,6 +333,7 @@ int build_step(const std::string &data_path, const std::string &index_prefix, co
     opts.base_points_limit = base_points_limit;
     opts.create_n_starters = create_n_starters;
     opts.faiss_index = faiss_index;
+    opts.partition_num = partition_num;
 
     omp_set_num_threads((int)num_threads);
 
@@ -377,6 +385,57 @@ int run_build_graph(const std::string &base_file, const std::string &index_prefi
                       cfg.base_limit, cfg.T);
 }
 
+// ---------------------------------------------------------------------------
+// Partitioned build (replaces step 4 when BuildConfig::partitioned is set).
+//
+// The partitioned path splits the base set into RAM-fitting shards, builds a
+// low-degree Vamana graph per shard, then merges them into the same
+// `<index_prefix>_mem.index` that the one-shot build would have produced.
+// The three sub-steps map to the WM_PARTITION_* work modes (always OR'd with
+// WM_BUILD_GRAPH, which is the umbrella flag that routes the call through
+// build_merged_vamana_index's partition branch).
+//
+// The number of shards is decided by partition_with_ram_budget() during INIT
+// and re-derived afterwards via diskann::count_partitions() (a backend-aware
+// probe of the `<prefix>_subshard-<i>_ids_uint32.bin` files), so the caller
+// does not need to know it up front. This is the same helper the production
+// build_merged_vamana_index uses internally for BUILD_INDEX and MERGE.
+// ---------------------------------------------------------------------------
+
+/// Step 4a: partition the base set, producing
+/// `<index_prefix>_mem.index_tempFiles_subshard-<i>_ids_uint32.bin` and
+/// `<index_prefix>_disk.index_centroids.bin`.
+int run_partition_init(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "",
+                      diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
+                                                    diskann::DiskannBuildWorkMode::WM_PARTITION_INIT),
+                      0, cfg.base_limit, cfg.T);
+}
+
+/// Step 4b: build the Vamana index for a single shard `partition_num`,
+/// producing `<index_prefix>_mem.index_tempFiles_subshard-<partition_num>_mem.index`.
+int run_partition_build_index(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg,
+                              uint32_t partition_num)
+{
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "",
+                      diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
+                                                    diskann::DiskannBuildWorkMode::WM_PARTITION_BUILD_INDEX),
+                      0, cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num);
+}
+
+/// Step 4c: merge the per-shard indices, producing `<index_prefix>_mem.index`.
+int run_partition_merge(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "",
+                      diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
+                                                    diskann::DiskannBuildWorkMode::WM_PARTITION_MERGE),
+                      0, cfg.base_limit, cfg.T);
+}
+
 /// Step 5: assign base points to starter centroids, updating
 /// `<index_prefix>_mem.index` with starter assignments.
 int run_assign_starters(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
@@ -412,7 +471,28 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &index_pre
     BOOST_TEST(diskann::file_exists(index_prefix + "_pq_compressed.bin"));
 
     BOOST_TEST_MESSAGE("[4/6] build_graph");
-    BOOST_TEST(run_build_graph(paths.base_file, index_prefix, cfg) == 0);
+    if (cfg.partitioned)
+    {
+        // Partitioned build: INIT -> per-shard BUILD_INDEX -> MERGE. The
+        // shard count is re-derived from the id-map files produced by INIT
+        // via the backend-aware diskann::count_partitions(), so the same
+        // pipeline works over the local FS and over S3.
+        BOOST_TEST(run_partition_init(paths.base_file, index_prefix, cfg) == 0);
+        std::string merged_index_prefix = index_prefix + "_mem.index_tempFiles";
+        size_t num_parts = diskann::count_partitions(merged_index_prefix);
+        BOOST_TEST_MESSAGE("    partition_init produced " << num_parts << " shards");
+        BOOST_TEST(num_parts > 0);
+        for (size_t p = 0; p < num_parts; ++p)
+        {
+            BOOST_TEST_MESSAGE("    [4/6] partition_build_index shard " << (p + 1) << "/" << num_parts);
+            BOOST_TEST(run_partition_build_index(paths.base_file, index_prefix, cfg, (uint32_t)p) == 0);
+        }
+        BOOST_TEST(run_partition_merge(paths.base_file, index_prefix, cfg) == 0);
+    }
+    else
+    {
+        BOOST_TEST(run_build_graph(paths.base_file, index_prefix, cfg) == 0);
+    }
     BOOST_TEST(diskann::file_exists(index_prefix + "_mem.index"));
 
     BOOST_TEST_MESSAGE("[5/6] assign_starters");
@@ -643,6 +723,66 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_fais
     // reproducible thanks to the fixed seed; see the default synthetic test
     // above for the rationale on the floors.
     check_recall(res, /*min_first=*/14.0, /*min_last=*/62.0);
+}
+
+// ---------------------------------------------------------------------------
+// Partitioned build + search on the synthetic dataset.
+//
+// Same dataset as the default synthetic test, but the in-memory graph is
+// built with the partitioned pipeline: a tiny indexing RAM budget
+// (--build_DRAM_budget / cfg.M = 0.1 GB) forces the base set to be split
+// into RAM-fitting shards, a low-degree Vamana graph is built per shard, and
+// the shards are merged into the final _mem.index. The build_disk_pipeline
+// replaces the one-shot [4/6] build_graph step with:
+//   4a. WM_PARTITION_INIT              -> shard id-map files
+//   4b. WM_PARTITION_BUILD_INDEX (loop over partition_num=0..N-1)
+//   4c. WM_PARTITION_MERGE             -> <prefix>_mem.index
+//
+// The shard count N is not known up front; it is re-derived after INIT via
+// diskann::count_partitions(), a backend-aware probe (file_exists) of the
+// `<prefix>_subshard-<i>_ids_uint32.bin` files, so the same logic works over
+// the local FS and over S3 — the same helper the production
+// build_merged_vamana_index uses for its BUILD_INDEX/MERGE phases.
+//
+// Recall is expected to be slightly lower than the one-shot build because
+// shards are built with reduced degree (2R/3) and then merged, so the floors
+// are set a little below the default synthetic test (10/60).
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_partitioned, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+
+    std::string data_dir = scratch_dir + "/data";
+    SyntheticDatasetConfig dcfg;
+    BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
+                                                             << ", dim=" << dcfg.dim << ", queries="
+                                                             << dcfg.query_num << ", seed=0x" << std::hex
+                                                             << dcfg.seed << std::dec << ")");
+    generate_synthetic_dataset(data_dir, dcfg);
+
+    auto paths = resolve_synthetic_dataset(data_dir);
+    const std::string index_prefix = index_path_prefix();
+
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num; // train on the full synthetic base
+    bcfg.M = 0.1f;        // tiny indexing RAM budget -> partitioned build
+    bcfg.partitioned = true;
+    BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
+    BOOST_TEST_MESSAGE("Partitioned build with indexing RAM budget M=" << bcfg.M << " GB");
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    SearchConfig scfg;
+    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+
+    // Floors set with margin below the empirically observed stable recall for
+    // the partitioned build. Shards are built at reduced degree (2R/3) and
+    // merged, so recall is a bit lower than the one-shot synthetic build
+    // (~13.4%@L=10 .. ~63.3%@L=50); these floors catch regressions without
+    // being flaky. Reproducible thanks to the fixed seed.
+    check_recall(res, /*min_first=*/10.0, /*min_last=*/60.0);
 }
 
 // ---------------------------------------------------------------------------

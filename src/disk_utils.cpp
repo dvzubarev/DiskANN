@@ -511,6 +511,17 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
     return 0;
 }
 
+// Re-derive the number of shards produced by a WM_PARTITION_INIT step by
+// probing for the sequential id-map files (<prefix>_subshard-<i>_ids_uint32.bin).
+// Backend-aware via file_exists(), so it works over the local FS and S3.
+size_t count_partitions(const std::string &merged_index_prefix)
+{
+    size_t num_parts = 0;
+    while (file_exists(merged_index_prefix + "_subshard-" + std::to_string(num_parts) + "_ids_uint32.bin"))
+        num_parts++;
+    return num_parts;
+}
+
 // TODO: Make this a streaming implementation to avoid exceeding the memory
 // budget
 /* If the number of filters per point N exceeds the graph degree R,
@@ -775,9 +786,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         if (!did_partition)
         {
             // Re-derive num_parts from existing shard files
-            num_parts = 0;
-            while (file_exists(merged_index_prefix + "_subshard-" + std::to_string(num_parts) + "_ids_uint32.bin"))
-                num_parts++;
+            num_parts = count_partitions(merged_index_prefix);
         }
 
         int shard_start = 0;
@@ -861,8 +870,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         if (num_parts == 0)
         {
             // Re-derive num_parts from existing shard files
-            while (file_exists(merged_index_prefix + "_subshard-" + std::to_string(num_parts) + "_ids_uint32.bin"))
-                num_parts++;
+            num_parts = count_partitions(merged_index_prefix);
         }
 
         timer.reset();

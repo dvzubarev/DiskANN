@@ -71,6 +71,15 @@ DISKANN_DLLEXPORT int merge_shards(const std::string &vamana_prefix, const std::
                                    const std::string &medoids_file, bool use_filters = false,
                                    const std::string &labels_to_medoids_file = std::string(""));
 
+/// Re-derive the number of shards produced by a WM_PARTITION_INIT step by
+/// probing for the sequential id-map files
+///   <merged_index_prefix>_subshard-<i>_ids_uint32.bin
+/// for i = 0, 1, 2, ... until one is missing.  Returns the count (0 if the first shard file is
+/// absent). This is the single source of truth for re-deriving the shard
+/// count in both the per-shard build (WM_PARTITION_BUILD_INDEX) and the
+/// merge (WM_PARTITION_MERGE) phases.
+DISKANN_DLLEXPORT size_t count_partitions(const std::string &merged_index_prefix);
+
 DISKANN_DLLEXPORT void extract_shard_labels(const std::string &in_label_file, const std::string &shard_ids_bin,
                                             const std::string &shard_label_file);
 
