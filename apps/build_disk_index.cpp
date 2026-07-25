@@ -297,7 +297,7 @@ int main(int argc, char **argv)
         // "train_codec,train_starters,encode_base,build_graph,assign_starters,create_disc_layout";
         using std::operator""sv;
         using wm_t = diskann::DiskannBuildWorkMode;
-        for(auto m : std::views::split(work_mode_str, ",")){
+        for(auto m : std::views::split(work_mode_str, ',')){
             if(std::string_view(m) == "train_codec"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_TRAIN_CODEC);
             else if(std::string_view(m) == "train_starters"sv)
