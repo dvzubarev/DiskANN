@@ -365,16 +365,13 @@ int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, flo
 
     std::unique_ptr<size_t[]> shard_counts = std::make_unique<size_t[]>(num_centers);
 
-    std::vector<std::ofstream> shard_idmap_writer(num_centers);
-    uint32_t dummy_size = 0;
-    uint32_t const_one = 1;
-
+    std::vector<std::vector<uint32_t>> shard_id_buffers(num_centers);
+    // Every base point appears in k_base shards, so reserve up front to avoid
+    // repeated reallocations.
+    const size_t reserve_per_shard = (num_points * k_base) / num_centers;
     for (size_t i = 0; i < num_centers; i++)
     {
-        std::string idmap_filename = prefix_path + "_subshard-" + std::to_string(i) + "_ids_uint32.bin";
-        shard_idmap_writer[i] = std::ofstream(idmap_filename.c_str(), std::ios::binary);
-        shard_idmap_writer[i].write((char *)&dummy_size, sizeof(uint32_t));
-        shard_idmap_writer[i].write((char *)&const_one, sizeof(uint32_t));
+        shard_id_buffers[i].reserve(reserve_per_shard);
         shard_counts[i] = 0;
     }
 
@@ -403,7 +400,7 @@ int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, flo
             {
                 size_t shard_id = block_closest_centers[p * k_base + p1];
                 uint32_t original_point_map_id = (uint32_t)(start_id + p);
-                shard_idmap_writer[shard_id].write((char *)&original_point_map_id, sizeof(uint32_t));
+                shard_id_buffers[shard_id].push_back(original_point_map_id);
                 shard_counts[shard_id]++;
             }
         }
@@ -416,9 +413,12 @@ int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, flo
         uint32_t cur_shard_count = (uint32_t)shard_counts[i];
         total_count += cur_shard_count;
         diskann::cout << cur_shard_count << " ";
-        shard_idmap_writer[i].seekp(0);
-        shard_idmap_writer[i].write((char *)&cur_shard_count, sizeof(uint32_t));
-        shard_idmap_writer[i].close();
+
+        std::string idmap_filename = prefix_path + "_subshard-" + std::to_string(i) + "_ids_uint32.bin";
+        // save_bin writes the (npts, ndims) header followed by the payload,
+        // matching the on-disk layout previously produced via streaming +
+        // seekp. ndims is 1 because each id is a single uint32_t.
+        diskann::save_bin<uint32_t>(idmap_filename, shard_id_buffers[i].data(), cur_shard_count, 1);
     }
 
     diskann::cout << "\n Partitioned " << num_points << " with replication factor " << k_base << " to get "
