@@ -57,7 +57,9 @@ mmaped_graph_t &mmaped_graph_t::operator=(mmaped_graph_t &&o) noexcept
 
 void mmaped_graph_t::init(const std::string &filename, size_t expected_num_points)
 {
-    int fd = ::open(filename.c_str(), O_RDONLY);
+    auto local_path = global_storage_backend().ensure_local(StoragePath(filename));
+
+    int fd = ::open(local_path.c_str(), O_RDONLY);
     if (fd < 0)
     {
         std::cerr << "mmaped_graph_t: failed to open: " << filename << std::endl;

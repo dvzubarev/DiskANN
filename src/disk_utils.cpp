@@ -22,6 +22,7 @@
 #include "faiss_mcq.h"
 #include "starters_utils.h"
 #include "faiss_graph_builders.h"
+#include "mmaped_graph_store.h"
 
 namespace diskann
 {
@@ -30,6 +31,26 @@ template <typename T>
 uint32_t calc_nodes_per_block(uint32_t RDegree, size_t dim){
     auto max_node_len = (((uint64_t)RDegree + 1) * sizeof(uint32_t)) + (dim * sizeof(T));
     return defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
+}
+
+// Writes the disk-index metadata sector to `writer`.
+//
+// The on-disk disk index begins with a single SECTOR_LEN-byte metadata sector
+// stored in bin format: [nr=u32][nc=u32][nr uint64 values], zero-padded to
+// defaults::SECTOR_LEN. Sectors with the actual graph/data nodes follow
+// immediately after. 
+static void write_disk_index_meta_sector(std::ostream &writer, const std::vector<uint64_t> &meta)
+{
+    std::vector<char> sector(defaults::SECTOR_LEN, 0);
+    uint32_t nr = (uint32_t)meta.size();
+    uint32_t nc = 1;
+    char *p = sector.data();
+    memcpy(p, &nr, sizeof(uint32_t));
+    p += sizeof(uint32_t);
+    memcpy(p, &nc, sizeof(uint32_t));
+    p += sizeof(uint32_t);
+    memcpy(p, meta.data(), meta.size() * sizeof(uint64_t));
+    writer.write(sector.data(), defaults::SECTOR_LEN);
 }
 
 void add_new_file_to_single_index(std::string index_file, std::string new_file)
@@ -939,25 +960,18 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 {
     uint32_t npts, ndims;
 
-    // amount to read or write in one shot
-    size_t read_blk_size = 64 * 1024 * 1024;
-    size_t write_blk_size = read_blk_size;
-    // auto preader = open_cached_ifstream(data_file, read_blk_size);
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
     T* base_vecs = mmaped_data_file.buf_as<T>();
 
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
 
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    assert (graph.num_nodes() == data_file.num_points);
 
-    cached_ofstream diskann_writer(output_file, write_blk_size);
 
-    InMemGraphStore graph(data_file.num_points, 0);
-    auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
-    assert (temp_num == data_file.num_points);
-
-    uint32_t width_u32 = graph.get_max_observed_degree();
+    uint32_t width_u32 = graph.max_observed_degree();
     uint64_t medoid, max_node_len, nnodes_per_sector;
-    medoid = (uint64_t)medoid_u32;
+    medoid = graph.start();
     auto vamana_frozen_loc = medoid;
     max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
     nnodes_per_sector = calc_nodes_per_block<T>(width_u32, ndims_64);
@@ -992,14 +1006,15 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back(medoid);
     output_file_meta.push_back(max_node_len);
     output_file_meta.push_back(nnodes_per_sector);
-    output_file_meta.push_back(vamana_frozen_num);
+    output_file_meta.push_back(graph.num_frozen_points());
     output_file_meta.push_back(vamana_frozen_loc);
     output_file_meta.push_back(starter_centrs_num);
     auto append_reorder_data=false;
     output_file_meta.push_back((uint64_t)append_reorder_data);
     output_file_meta.push_back(disk_index_file_size);
 
-    diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+    auto diskann_writer = diskann::open_writer(output_file);
+    write_disk_index_meta_sector(*diskann_writer, output_file_meta);
 
     diskann::cout << "# sectors: " << n_sectors << std::endl;
 
@@ -1021,7 +1036,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 
             // write nnbrs
 
-            auto& nns = graph.neighbours(idx);
+            const auto& nns = graph.get_neighbours(idx);
             uint32_t nns_num = (std::min)((uint32_t)nns.size(), width_u32);
             *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = nns_num;
 
@@ -1037,12 +1052,10 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
             node_num++;
         }
         // flush sector to disk
-        diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+        diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
     }
 
-
-    diskann_writer.close();
-    diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), output_file_meta.size(), 1, 0);
+    diskann_writer.reset();
     //save mappings
     diskann::save_bin(output_file + "_idx2block_map.ibin", block_mapping.idx2block_.data(), data_file.num_points, 1);
     diskann::save_bin(output_file + "_block2idx_map.ibin", block_mapping.block2idx_.data(), n_sectors, nnodes_per_sector);
@@ -1055,10 +1068,8 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 {
     uint32_t npts, ndims;
 
-    // amount to read or write in one shot
-    size_t read_blk_size = 64 * 1024 * 1024;
-    size_t write_blk_size = read_blk_size;
-    auto preader = open_cached_ifstream(data_file, read_blk_size);
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    T* base_vecs = mmaped_data_file.buf_as<T>();
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
 
 
@@ -1091,36 +1102,16 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
         }
     }
 
-    // create cached reader + writer
-    size_t actual_file_size = get_file_size(mem_index_file);
-    diskann::cout << "Vamana index file size=" << actual_file_size << std::endl;
-    std::ifstream vamana_reader(mem_index_file, std::ios::binary);
-    cached_ofstream diskann_writer(output_file, write_blk_size);
+    // read graph via mmap (no seeking)
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    assert(graph.num_nodes() == data_file.num_points);
 
-    // metadata: width, medoid
-    uint32_t width_u32, medoid_u32;
-    size_t index_file_size;
-
-    vamana_reader.read((char *)&index_file_size, sizeof(uint64_t));
-    if (index_file_size != actual_file_size)
-    {
-        std::stringstream stream;
-        stream << "Vamana Index file size does not match expected size per "
-                  "meta-data."
-               << " file size from file: " << index_file_size << " actual file size: " << actual_file_size << std::endl;
-
-        throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
-    uint64_t vamana_frozen_num = false, vamana_frozen_loc = 0;
-
-    vamana_reader.read((char *)&width_u32, sizeof(uint32_t));
-    vamana_reader.read((char *)&medoid_u32, sizeof(uint32_t));
-    vamana_reader.read((char *)&vamana_frozen_num, sizeof(uint64_t));
-    // compute
-    uint64_t medoid, max_node_len, nnodes_per_sector;
-    medoid = (uint64_t)medoid_u32;
+    uint32_t width_u32 = graph.max_observed_degree();
+    uint64_t vamana_frozen_num = graph.num_frozen_points(), vamana_frozen_loc = 0;
+    uint64_t medoid = graph.start();
     if (vamana_frozen_num == 1)
         vamana_frozen_loc = medoid;
+    uint64_t max_node_len, nnodes_per_sector;
     max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
     nnodes_per_sector = defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
 
@@ -1137,8 +1128,6 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
     std::unique_ptr<char[]> multisector_buf = std::make_unique<char[]>(ROUND_UP(max_node_len, defaults::SECTOR_LEN));
     std::unique_ptr<char[]> node_buf = std::make_unique<char[]>(max_node_len);
-    uint32_t &nnbrs = *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T));
-    uint32_t *nhood_buf = (uint32_t *)(node_buf.get() + (ndims_64 * sizeof(T)) + sizeof(uint32_t));
 
     // number of sectors (1 for meta data)
     uint64_t n_sectors = nnodes_per_sector > 0 ? ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector
@@ -1172,9 +1161,9 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     }
     output_file_meta.push_back(disk_index_file_size);
 
-    diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+    auto diskann_writer = diskann::open_writer(output_file);
+    write_disk_index_meta_sector(*diskann_writer, output_file_meta);
 
-    std::unique_ptr<T[]> cur_node_coords = std::make_unique<T[]>(ndims_64);
     diskann::cout << "# sectors: " << n_sectors << std::endl;
     uint64_t cur_node_id = 0;
 
@@ -1191,31 +1180,24 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
                  sector_node_id++)
             {
                 memset(node_buf.get(), 0, max_node_len);
-                // read cur node's nnbrs
-                vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
 
-                // sanity checks on nnbrs
+                // graph neighbours for cur_node_id
+                const auto &nns = graph.get_neighbours((location_t)cur_node_id);
+                uint32_t nnbrs = (uint32_t)nns.size();
                 assert(nnbrs > 0);
                 assert(nnbrs <= width_u32);
-
-                // read node's nhood
-                vamana_reader.read((char *)nhood_buf, (std::min)(nnbrs, width_u32) * sizeof(uint32_t));
-                if (nnbrs > width_u32)
-                {
-                    vamana_reader.seekg((nnbrs - width_u32) * sizeof(uint32_t), vamana_reader.cur);
-                }
+                uint32_t nns_num = (std::min)(nnbrs, width_u32);
 
                 // write coords of node first
-                //  T *node_coords = data + ((uint64_t) ndims_64 * cur_node_id);
-                preader->read((char *)cur_node_coords.get(), sizeof(T) * ndims_64);
-                memcpy(node_buf.get(), cur_node_coords.get(), ndims_64 * sizeof(T));
+                T *node_coords = base_vecs + ((uint64_t)ndims_64 * cur_node_id);
+                memcpy(node_buf.get(), node_coords, ndims_64 * sizeof(T));
 
                 // write nnbrs
-                *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = (std::min)(nnbrs, width_u32);
+                *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = nns_num;
 
                 // write nhood next
-                memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nhood_buf,
-                       (std::min)(nnbrs, width_u32) * sizeof(uint32_t));
+                memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
+                       nns_num * sizeof(uint32_t));
 
                 // get offset into sector_buf
                 char *sector_node_buf = sector_buf.get() + (sector_node_id * max_node_len);
@@ -1225,7 +1207,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
                 cur_node_id++;
             }
             // flush sector to disk
-            diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+            diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
         }
     }
     else
@@ -1240,34 +1222,27 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
             memset(multisector_buf.get(), 0, nsectors_per_node * defaults::SECTOR_LEN);
 
             memset(node_buf.get(), 0, max_node_len);
-            // read cur node's nnbrs
-            vamana_reader.read((char *)&nnbrs, sizeof(uint32_t));
 
-            // sanity checks on nnbrs
+            // graph neighbours for i
+            const auto &nns = graph.get_neighbours((location_t)i);
+            uint32_t nnbrs = (uint32_t)nns.size();
             assert(nnbrs > 0);
             assert(nnbrs <= width_u32);
-
-            // read node's nhood
-            vamana_reader.read((char *)nhood_buf, (std::min)(nnbrs, width_u32) * sizeof(uint32_t));
-            if (nnbrs > width_u32)
-            {
-                vamana_reader.seekg((nnbrs - width_u32) * sizeof(uint32_t), vamana_reader.cur);
-            }
+            uint32_t nns_num = (std::min)(nnbrs, width_u32);
 
             // write coords of node first
-            //  T *node_coords = data + ((uint64_t) ndims_64 * cur_node_id);
-            preader->read((char *)cur_node_coords.get(), sizeof(T) * ndims_64);
-            memcpy(multisector_buf.get(), cur_node_coords.get(), ndims_64 * sizeof(T));
+            T *node_coords = base_vecs + ((uint64_t)ndims_64 * i);
+            memcpy(multisector_buf.get(), node_coords, ndims_64 * sizeof(T));
 
             // write nnbrs
-            *(uint32_t *)(multisector_buf.get() + ndims_64 * sizeof(T)) = (std::min)(nnbrs, width_u32);
+            *(uint32_t *)(multisector_buf.get() + ndims_64 * sizeof(T)) = nns_num;
 
             // write nhood next
-            memcpy(multisector_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nhood_buf,
-                   (std::min)(nnbrs, width_u32) * sizeof(uint32_t));
+            memcpy(multisector_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
+                   nns_num * sizeof(uint32_t));
 
             // flush sector to disk
-            diskann_writer.write(multisector_buf.get(), nsectors_per_node * defaults::SECTOR_LEN);
+            diskann_writer->write(multisector_buf.get(), nsectors_per_node * defaults::SECTOR_LEN);
         }
     }
 
@@ -1297,11 +1272,10 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
                 memcpy(sector_buf.get() + (sector_node_id * vec_len), vec_buf.get(), vec_len);
             }
             // flush sector to disk
-            diskann_writer.write(sector_buf.get(), defaults::SECTOR_LEN);
+            diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
         }
     }
-    diskann_writer.close();
-    diskann::save_bin<uint64_t>(output_file, output_file_meta.data(), output_file_meta.size(), 1, 0);
+    diskann_writer.reset();
     diskann::cout << "Output disk index file written to " << output_file << std::endl;
 }
 
