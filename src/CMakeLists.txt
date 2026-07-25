@@ -17,7 +17,8 @@ else()
         pq_flash_index.cpp scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp
         defaults.cpp mem_utils.cpp
         storage_backend.cpp
-        fbin_file.cpp faiss_mcq.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_to_blocks.cpp)
+        fbin_file.cpp faiss_mcq.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_to_blocks.cpp
+        disk_index_searcher.cpp)
 
     # Per-ISA float distance kernels. Compiled with their own -m flags (set
     # below) on top of the AVX2 baseline. Common code (incl. distance.cpp)

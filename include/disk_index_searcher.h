@@ -1,0 +1,205 @@
+// Copyright (c) Microsoft Corporation. All rights reserved.
+// Licensed under the MIT license.
+
+/// @file
+/// Reusable disk-index search driver.
+///
+/// `DiskIndexSearcher` encapsulates everything that the
+/// `search_disk_index` application used to do inline: loading the query set,
+/// ground truth, (optionally) compressed queries, the `PQFlashIndex`, node
+/// caching and starter vectors. A single `search()` call performs one pass
+/// over the full query set at a given list size `L` (and short-list `SL`)
+/// and returns a `search_result_t` with recall / QPS / latency statistics.
+///
+/// The two outer loops — over `runs_cnt` and over the `Lvec` sweep — stay in
+/// the application / test code so callers retain full control of the
+/// experiment structure (aggregation strategy, result saving, etc.).
+///
+/// All template method bodies live in `src/disk_index_searcher.cpp` and are
+/// explicitly instantiated there. This header contains declarations only.
+
+#pragma once
+
+#include "common_includes.h"
+#include "utils.h"
+#include "disk_utils.h"
+#include "memory_mapper.h"
+#include "pq_flash_index.h"
+
+#include <memory>
+#include <list>
+#include <string>
+#include <vector>
+
+#ifndef _WINDOWS
+#include "linux_aligned_file_reader.h"
+#else
+#ifdef USE_BING_INFRA
+#include "bing_aligned_file_reader.h"
+#else
+#include "windows_aligned_file_reader.h"
+#endif
+#endif
+
+// ===========================================================================
+// Extra options for disk-index search (moved from apps/search_disk_index.cpp)
+// ===========================================================================
+
+struct search_disk_extra_opts
+{
+    uint32_t runs_cnt = 1;
+    std::string runs_aggregate_strategy = "avg";
+
+    uint32_t batch_size = 1;
+    bool precompute_on_gpu = false;
+    bool unpack_faiss_codes = false;
+
+    bool enable_starters = true;
+    uint32_t starters_topk = 3;
+    uint32_t starters_degree = 0;
+
+    uint32_t local_cache_max_size = 3000;
+    bool calc_dist_from_block_points = false;
+    bool use_all_cached_orig_vecs = false;
+
+    bool use_os_page_cache = false;
+    double os_page_cache_loading_rate = 0.5;
+
+    uint32_t faiss_gpu_pinned_mem_gb = 0;
+    uint32_t faiss_gpu_temp_mem_gb = 0;
+
+    std::vector<uint32_t> SLvec;
+    std::string base_path;
+};
+
+// ===========================================================================
+// Result + helpers (moved from apps/search_disk_index.cpp)
+// ===========================================================================
+
+struct search_result_t
+{
+    double recall = 0;
+    double qps = 0;
+    double mean_latency = 0;
+    double mean_ios = 0;
+    double mean_cpu_us = 0;
+    double mean_precompute_wait_us = 0;
+    double mean_search_wait_us = 0;
+    double mean_precompute_cpu_us = 0;
+    double mean_io_us = 0;
+    double mean_cache_hits = 0;
+    double starters_diversification = -1;
+};
+
+/// Drop the OS page cache for the disk index file (and optionally preload a
+/// fraction of pages). Called between search passes to get cold-cache
+/// measurements.
+void prepare_index_page_cache(const std::string &index_path_prefix, const search_disk_extra_opts &opts);
+
+/// Aggregate per-run results for a single L value.
+/// Strategies: "avg", "drop_minmax_avg_rest" (needs >= 3 runs), "min".
+search_result_t aggregate_run_results(const std::string &aggr, std::list<search_result_t> &run_results);
+
+// ===========================================================================
+// Starter vectors container
+// (kept in the header because DiskIndexSearcher stores it as a member)
+// ===========================================================================
+
+struct starters_t
+{
+    float *vecs = nullptr; // non-owning pointer to starter vectors
+    size_t vecs_num = 0;
+    size_t dim = 0;
+
+    size_t k = 3; // select k starters
+};
+
+// ===========================================================================
+// DiskIndexSearcher — init-once, search-many disk index driver
+// ===========================================================================
+
+template <typename T, typename CT = T, typename LabelT = uint32_t>
+class DiskIndexSearcher
+{
+  public:
+    /// Construct and fully initialise the search driver.
+    ///
+    /// Loads the query set, (optionally) compressed queries, ground truth,
+    /// the `PQFlashIndex` (with BFS node caching) and starter vectors.
+    /// After construction, call `search()` once per (run, L) combination.
+    DiskIndexSearcher(diskann::Metric metric, const std::string &index_path_prefix,
+                      const std::string &query_file_prefix, const std::string &gt_file, uint32_t num_threads,
+                      uint32_t num_nodes_to_cache, const search_disk_extra_opts &extra_opts = {});
+
+    ~DiskIndexSearcher();
+
+    // Non-copyable, non-movable (PQFlashIndex holds a reference to reader_).
+    DiskIndexSearcher(const DiskIndexSearcher &) = delete;
+    DiskIndexSearcher &operator=(const DiskIndexSearcher &) = delete;
+
+    /// Run one search pass over the full query set at list size `L`.
+    ///
+    /// @param recall_at           K (number of neighbours to return)
+    /// @param L                   search list size
+    /// @param SL                  short-list size (0 = none)
+    /// @param beamwidth           beamwidth (0 = let caller optimise beforehand)
+    /// @param use_reorder_data    use full-precision reorder data
+    /// @param query_filters       label filters (empty = unfiltered)
+    /// @param result_ids_64       [out] uint64 ids, size `recall_at * query_num`
+    /// @param result_dists        [out] distances, size `recall_at * query_num`
+    /// @return                    recall + QPS + latency statistics
+    search_result_t search(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth, bool use_reorder_data,
+                           const std::vector<std::string> &query_filters,
+                           std::vector<uint64_t> &result_ids_64, std::vector<float> &result_dists);
+
+    /// Convenience overload without filters.
+    search_result_t search(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth,
+                           bool use_reorder_data, std::vector<uint64_t> &result_ids_64,
+                           std::vector<float> &result_dists);
+
+    size_t query_num() const;
+    size_t query_dim() const;
+    size_t gt_dim() const;
+    bool has_ground_truth() const;
+
+    diskann::PQFlashIndex<T, CT, LabelT> &index();
+
+  private:
+    std::shared_ptr<AlignedFileReader> create_reader(bool use_os_page_cache);
+
+    /// Create a starters_t that shares the (non-owning) raw pointer. Since
+    /// starters_t::vecs is a plain pointer, BatchedSearch can move the
+    /// struct without consuming the memory.
+    starters_t starters_copy();
+
+    search_disk_extra_opts opts_;
+    uint32_t num_threads_;
+    uint32_t num_nodes_to_cache_;
+    std::string index_path_prefix_;
+
+    // query
+    T *query_ = nullptr;
+    size_t query_num_ = 0, query_dim_ = 0, query_aligned_dim_ = 0;
+    bool query_aligned_ = true;
+
+    // compressed query
+    CT *compressed_query_ = nullptr;
+    size_t compressed_num_ = 0, compressed_query_dim_ = 0, aligned_compressed_query_dim_ = 0;
+
+    // ground truth
+    uint32_t *gt_ids_ = nullptr;
+    float *gt_dists_ = nullptr;
+    size_t gt_num_ = 0, gt_dim_ = 0;
+    bool calc_recall_ = false;
+
+    // index (reader_ must outlive flash_index_ — declared first)
+    std::shared_ptr<AlignedFileReader> reader_;
+    std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>> flash_index_;
+
+    // starters
+    starters_t starters_;
+    std::unique_ptr<float[]> starters_owned_; // owns the memory starters_.vecs points to
+
+    // scratch (reused across calls)
+    std::vector<uint32_t> result_ids_u32_;
+};

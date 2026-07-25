@@ -43,6 +43,7 @@
 #include "defaults.h"
 #include "diskann_extra_opts.h"
 #include "disk_utils.h"
+#include "disk_index_searcher.h"
 #include "pq_flash_index.h"
 
 #include <faiss/utils/distances.h>
@@ -301,12 +302,15 @@ struct BuildConfig
 
     // disk layout params (R reused from graph_R)
     uint32_t disk_layout_L = 100;
+
+    // starters
+    uint32_t create_n_starters = 1500; ///< number of starter centroids to train
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
 int build_step(const std::string &data_path, const std::string &index_prefix, const std::string &params,
                const std::string &codebook_prefix, diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit,
-               size_t base_points_limit, uint32_t num_threads)
+               size_t base_points_limit, uint32_t num_threads, uint32_t create_n_starters = 0)
 {
     diskann::defaults::init_block_size(4096);
 
@@ -314,6 +318,7 @@ int build_step(const std::string &data_path, const std::string &index_prefix, co
     opts.work_mode = work_mode;
     opts.train_points_limit = train_points_limit;
     opts.base_points_limit = base_points_limit;
+    opts.create_n_starters = create_n_starters;
 
     omp_set_num_threads((int)num_threads);
 
@@ -333,7 +338,19 @@ int run_train_codec(const std::string &train_file, const std::string &index_pref
                       diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0, cfg.T);
 }
 
-/// Step 2: encode `base_file` with the codebook from step 1, producing
+/// Step 2: train starter centroids on `train_file`, producing
+/// `<index_prefix>_disk.index_starters.bin`.
+int run_train_starters(const std::string &train_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    // R/L default to 64/100 (matching the CLI which doesn't pass -R/-L for
+    // this mode); they're unused by train_starters but required by the
+    // 9-token params string.
+    std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(train_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_TRAIN_STARTERS,
+                      cfg.train_limit, 0, cfg.T, cfg.create_n_starters);
+}
+
+/// Step 3: encode `base_file` with the codebook from step 1, producing
 /// `<index_prefix>_pq_compressed.bin`.
 int run_encode_base(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg,
                     const std::string &codebook = "")
@@ -344,39 +361,56 @@ int run_encode_base(const std::string &base_file, const std::string &index_prefi
                       cfg.base_limit, cfg.T);
 }
 
-/// Step 3: build the in-memory Vamana graph, producing `<index_prefix>_mem.index`.
+/// Step 4: build the in-memory Vamana graph, producing `<index_prefix>_mem.index`.
 int run_build_graph(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
 {
-    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, /*QD=*/0);
-    return build_step(base_file, index_prefix, params, /*codebook_prefix=*/"",
-                      diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0, cfg.base_limit, cfg.T);
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0,
+                      cfg.base_limit, cfg.T);
 }
 
-/// Step 4: create the on-disk layout, producing `<index_prefix>_disk.index`.
+/// Step 5: assign base points to starter centroids, updating
+/// `<index_prefix>_mem.index` with starter assignments.
+int run_assign_starters(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+{
+    // R must match the graph R so starter graph degree is consistent.
+    std::string params = build_params(cfg.graph_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_ASSIGN_STARTERS, 0,
+                      cfg.base_limit, cfg.T, cfg.create_n_starters);
+}
+
+/// Step 6: create the on-disk layout, producing `<index_prefix>_disk.index`.
 int run_create_disc_layout(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
 {
-    std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, /*QD=*/0);
-    return build_step(base_file, index_prefix, params, /*codebook_prefix=*/"",
-                      diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0, cfg.base_limit, cfg.T);
+    std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0,
+                      cfg.base_limit, cfg.T);
 }
 
-/// Run all four build steps in sequence, asserting each succeeds and produces
-/// its expected output file. Mirrors the four CLI build_disk_index commands.
+/// Run all six build steps in sequence, asserting each succeeds and produces
+/// its expected output file. Mirrors the CLI build_disk_index commands.
 void build_disk_pipeline(const DatasetPaths &paths, const std::string &index_prefix, const BuildConfig &cfg)
 {
-    BOOST_TEST_MESSAGE("[1/4] train_codec");
+    BOOST_TEST_MESSAGE("[1/6] train_codec");
     BOOST_TEST(run_train_codec(paths.train_file, index_prefix, cfg) == 0);
     BOOST_TEST(diskann::file_exists(index_prefix + "_pq_pivots.bin"));
 
-    BOOST_TEST_MESSAGE("[2/4] encode_base");
+    BOOST_TEST_MESSAGE("[2/6] train_starters");
+    BOOST_TEST(run_train_starters(paths.train_file, index_prefix, cfg) == 0);
+    BOOST_TEST(diskann::file_exists(index_prefix + "_disk.index_starters.bin"));
+
+    BOOST_TEST_MESSAGE("[3/6] encode_base");
     BOOST_TEST(run_encode_base(paths.base_file, index_prefix, cfg) == 0);
     BOOST_TEST(diskann::file_exists(index_prefix + "_pq_compressed.bin"));
 
-    BOOST_TEST_MESSAGE("[3/4] build_graph");
+    BOOST_TEST_MESSAGE("[4/6] build_graph");
     BOOST_TEST(run_build_graph(paths.base_file, index_prefix, cfg) == 0);
     BOOST_TEST(diskann::file_exists(index_prefix + "_mem.index"));
 
-    BOOST_TEST_MESSAGE("[4/4] create_disc_layout");
+    BOOST_TEST_MESSAGE("[5/6] assign_starters");
+    BOOST_TEST(run_assign_starters(paths.base_file, index_prefix, cfg) == 0);
+
+    BOOST_TEST_MESSAGE("[6/6] create_disc_layout");
     BOOST_TEST(run_create_disc_layout(paths.base_file, index_prefix, cfg) == 0);
     BOOST_TEST(diskann::file_exists(index_prefix + "_disk.index"));
 }
@@ -389,6 +423,8 @@ struct SearchConfig
     uint32_t num_threads = 8;
     std::vector<uint32_t> Lvec = {10, 20, 30, 40, 50};
     uint32_t num_nodes_to_cache = 0; ///< matches --num_nodes_to_cache.
+    uint32_t batch_size = 1;        ///< batched search (BatchedSearch path; >1 needs faiss index)
+    uint32_t starters_topk = 0;     ///< starter vectors top-k
 };
 
 /// Per-L search measurement.
@@ -406,79 +442,33 @@ struct SearchResult
     std::vector<SearchMeasurement> measurements;
 };
 
-/// Load the flash index from `index_prefix` (expects the disk layout built by
-/// build_disk_pipeline). Returns nullptr on failure.
-///
-/// NOTE: PQFlashIndex stores a *reference* to the reader shared_ptr, not a
-/// copy. The caller must therefore keep `reader_out` alive for at least as
-/// long as the returned index is in use.
-std::unique_ptr<diskann::PQFlashIndex<uint8_t, uint8_t, uint32_t>>
-load_flash_index(const std::string &index_prefix, uint32_t num_threads,
-                 std::shared_ptr<AlignedFileReader> &reader_out)
-{
-    reader_out.reset();
-#ifdef _WINDOWS
-    reader_out.reset(new WindowsAlignedFileReader());
-#else
-    reader_out.reset(new LinuxAlignedFileReader(/*use_os_page_cache=*/false));
-#endif
-    using FlashIndex = diskann::PQFlashIndex<uint8_t, uint8_t, uint32_t>;
-    std::unique_ptr<FlashIndex> flash(new FlashIndex(reader_out, diskann::Metric::L2));
-
-    if (flash->load(num_threads, index_prefix.c_str(), /*base_path=*/"") != 0)
-        return nullptr;
-
-    std::vector<uint32_t> node_list;
-    flash->cache_bfs_levels(0, node_list);
-    flash->load_cache_list(node_list);
-    return flash;
-}
-
 /// Run the search sweep over `cfg.Lvec` against `query_file`, computing recall
-/// against `gt_file`. Mirrors search_disk_index.cpp
+/// against `gt_file`. Uses DiskIndexSearcher (the same class the
+/// search_disk_index app uses) with batched search + starters enabled.
 SearchResult run_search(const std::string &index_prefix, const std::string &query_file, const std::string &gt_file,
                         const SearchConfig &cfg)
 {
     SearchResult result;
 
-    // Load queries (aligned).
-    uint8_t *query = nullptr;
-    size_t query_num = 0, query_dim = 0, query_aligned_dim = 0;
-    diskann::load_aligned_bin<uint8_t>(query_file, query, query_num, query_dim, query_aligned_dim);
-    BOOST_TEST(query != nullptr);
-    BOOST_TEST(query_num > 0);
+    // DiskIndexSearcher appends ".u8bin", so strip it if present.
+    std::string query_prefix = query_file;
+    if (query_prefix.size() >= 6 && query_prefix.substr(query_prefix.size() - 6) == ".u8bin")
+        query_prefix = query_prefix.substr(0, query_prefix.size() - 6);
 
-    // Load ground truth.
-    uint32_t *gt_ids = nullptr;
-    float *gt_dists = nullptr;
-    size_t gt_num = 0, gt_dim = 0;
-    diskann::load_truthset(gt_file, gt_ids, gt_dists, gt_num, gt_dim);
-    BOOST_TEST(gt_num == query_num, "ground-truth/query count mismatch");
-    BOOST_TEST(gt_dim >= cfg.K);
+    search_disk_extra_opts extra_opts;
+    extra_opts.batch_size = cfg.batch_size;
+    extra_opts.starters_topk = cfg.starters_topk;
+    extra_opts.enable_starters = true;
 
-    // PQFlashIndex holds a *reference* to the reader shared_ptr (not a copy),
-    // so the reader must outlive the index. Keep it in scope here.
-    std::shared_ptr<AlignedFileReader> reader;
-    auto flash = load_flash_index(index_prefix, cfg.num_threads, reader);
-    BOOST_TEST(flash != nullptr);
-    if (!flash)
-    {
-        diskann::aligned_free(query);
-        delete[] gt_ids;
-        delete[] gt_dists;
-        return result;
-    }
-    // Node caching (matches --num_nodes_to_cache).
-    if (cfg.num_nodes_to_cache > 0)
-    {
-        std::vector<uint32_t> node_list;
-        flash->cache_bfs_levels(cfg.num_nodes_to_cache, node_list);
-        flash->load_cache_list(node_list);
-    }
+    using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
+    Searcher searcher(diskann::Metric::L2, index_prefix, query_prefix, gt_file, cfg.num_threads, cfg.num_nodes_to_cache,
+                      extra_opts);
 
-    omp_set_num_threads((int)cfg.num_threads);
+    size_t query_num = searcher.query_num();
 
-    BOOST_TEST_MESSAGE("Search results (K=" << cfg.K << ", beamwidth=" << cfg.beamwidth << "):");
+    BOOST_TEST_MESSAGE("Search results (K=" << cfg.K << ", beamwidth=" << cfg.beamwidth
+                                            << ", batch_size=" << cfg.batch_size
+                                            << ", starters_topk=" << cfg.starters_topk << "):");
     BOOST_TEST_MESSAGE(std::setw(6) << "L" << std::setw(16) << "Recall@" + std::to_string(cfg.K));
 
     for (uint32_t L : cfg.Lvec)
@@ -486,41 +476,22 @@ SearchResult run_search(const std::string &index_prefix, const std::string &quer
         if (L < cfg.K)
             continue;
 
-        std::vector<uint64_t> res_ids_64((size_t)cfg.K * query_num, 0);
-        std::vector<float> res_dists((size_t)cfg.K * query_num, 0.0f);
-
-        auto t0 = std::chrono::high_resolution_clock::now();
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t i = 0; i < (int64_t)query_num; ++i)
-        {
-            flash->cached_beam_search(query + (i * query_aligned_dim), cfg.K, L, res_ids_64.data() + (i * cfg.K),
-                                      res_dists.data() + (i * cfg.K), cfg.beamwidth, /*use_reorder_data=*/false,
-                                      /*stats=*/nullptr);
-        }
-        auto t1 = std::chrono::high_resolution_clock::now();
-        std::chrono::duration<double, std::micro> diff_us = t1 - t0;
-        double secs = diff_us.count() / 1e6;
-
-        std::vector<uint32_t> res_ids((size_t)cfg.K * query_num);
-        diskann::convert_types<uint64_t, uint32_t>(res_ids_64.data(), res_ids.data(), query_num, cfg.K);
-
-        double recall = diskann::calculate_recall((unsigned)query_num, gt_ids, gt_dists, (unsigned)gt_dim,
-                                                  res_ids.data(), (unsigned)cfg.K, cfg.K);
+        std::vector<uint64_t> res_ids_64((size_t)cfg.K * query_num);
+        std::vector<float> res_dists((size_t)cfg.K * query_num);
+        search_result_t sr =
+            searcher.search(cfg.K, L, /*SL=*/0, cfg.beamwidth, /*use_reorder_data=*/false, res_ids_64, res_dists);
 
         SearchMeasurement m;
         m.L = L;
-        m.recall = recall;
-        m.qps = query_num / secs;
-        m.mean_latency_us = diff_us.count() / query_num;
+        m.recall = sr.recall;
+        m.qps = sr.qps;
+        m.mean_latency_us = sr.mean_latency;
         result.measurements.push_back(m);
 
-        BOOST_TEST_MESSAGE("  " << std::setw(4) << L << std::setw(16) << std::fixed << std::setprecision(2) << recall
-                                << "   (qps=" << std::setprecision(1) << m.qps << ")");
+        BOOST_TEST_MESSAGE("  " << std::setw(4) << L << std::setw(16) << std::fixed << std::setprecision(2) << sr.recall
+                                << "   (qps=" << std::setprecision(1) << sr.qps << ")");
     }
 
-    diskann::aligned_free(query);
-    delete[] gt_ids;
-    delete[] gt_dists;
     return result;
 }
 
@@ -563,10 +534,12 @@ using namespace diskann_e2e;
 // uint8 dataset (100k base / 1k queries, 128-dim) is generated with a fixed
 // seed into a scratch directory, then run through the full pipeline:
 //   1. build_disk_index --work_mode train_codec
-//   2. build_disk_index --work_mode encode_base
-//   3. build_disk_index --work_mode build_graph
-//   4. build_disk_index --work_mode create_disc_layout
-//   5. search_disk_index -K 10 -L 10 20 30 40 50 -W 2
+//   2. build_disk_index --work_mode train_starters
+//   3. build_disk_index --work_mode encode_base
+//   4. build_disk_index --work_mode build_graph
+//   5. build_disk_index --work_mode assign_starters
+//   6. build_disk_index --work_mode create_disc_layout
+//   7. search_disk_index -K 10 -L 10 20 30 40 50 -W 2 --batch_size 64 --starters_topk 3
 //
 // Because the seed is fixed the recall numbers are reproducible; the assertion
 // floors are set with margin below the empirically observed values.
