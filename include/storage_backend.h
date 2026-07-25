@@ -98,6 +98,7 @@ struct StorageConfig
 
     // S3 tuning
     size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB default part size for multipart uploads
+    size_t s3_multipart_buffers = 5;          // number of async upload buffers
 
     // Cache / tmp
     std::string local_cache_dir; // where ensure_local() stores downloads

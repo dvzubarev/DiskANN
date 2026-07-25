@@ -6,9 +6,11 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iomanip>
 #include <mutex>
 #include <sstream>
@@ -778,11 +780,15 @@ static std::string create_multipart_upload(
 // multipart upload.  No temp files.  Only one part (5 MiB) in memory at a time.
 //
 // Design:
-//   - Internal buffer of s3_part_size bytes (default 20 MiB)
-//   - When buffer fills → upload as a part (zero-copy via PreallocatedStreamBuf)
-//   - On sync/destruction → upload remaining data as final part
+//   - Pool of N buffers (default 5) of s3_part_size bytes each
+//   - When the active buffer fills → asynchronously upload it as a part
+//     (zero-copy via PreallocatedStreamBuf) and switch to another free buffer
+//   - If no free buffer is available, overflow blocks until one is recycled
+//   - On destruction → upload remaining data as the final part, wait for all
+//     in-flight uploads, then complete the multipart upload
 //   - Lazy initiation: CreateMultipartUpload is called on first write
 //   - If nothing was written, no S3 API calls are made at all
+//   - If the total data fits in one part (< 5 MiB), PutObject is used
 //
 // Thread safety: NOT thread-safe (same as std::ostream).
 // ===========================================================================
@@ -792,10 +798,14 @@ public:
     S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path)
         : backend_(backend), path_(path),
           part_size_(backend->config().s3_part_size),
-          buffer_(part_size_)
+          num_buffers_(std::max<size_t>(2, backend->config().s3_multipart_buffers))
     {
-        // Set up the put area.  setp(base, end) – put pointer starts at base.
-        setp(buffer_.data(), buffer_.data() + part_size_);
+        // The active buffer is the put area; the remaining buffers form a
+        // free pool used for asynchronous uploads.
+        active_buffer_.resize(part_size_);
+        for (size_t i = 1; i < num_buffers_; ++i)
+            free_buffers_.emplace_back(part_size_);
+        setp(active_buffer_.data(), active_buffer_.data() + part_size_);
     }
 
     ~S3MultipartStreamBuf()
@@ -819,17 +829,19 @@ public:
 
 protected:
     // overflow(ch) is called when the put area is full and ch needs to be
-    // written.  We upload the current buffer as a part, reset, and store ch.
+    // written.  We asynchronously upload the current buffer as a part, then
+    // switch to another free buffer and store ch.
     int_type overflow(int_type ch) override
     {
         if (ch == traits_type::eof())
             return traits_type::eof();
 
-        // Upload the full buffer as a part.
-        flush_part();
+        // Hand the full active buffer off to an async upload task.
+        submit_part();
 
-        // Reset put area and store ch.
-        setp(buffer_.data(), buffer_.data() + part_size_);
+        // Acquire a free buffer (blocks if all buffers are in flight).
+        active_buffer_ = acquire_free_buffer();
+        setp(active_buffer_.data(), active_buffer_.data() + part_size_);
         *pptr() = static_cast<char>(ch);
         pbump(1);
         return traits_type::to_int_type(ch);
@@ -872,8 +884,31 @@ private:
             impl.client, impl.bucket, path_.logical_path(), upload_id);
     }
 
-    // Upload the current put area as a part.
-    void flush_part()
+    // Acquire a free buffer from the pool, waiting for an in-flight upload
+    // to finish (and recycling its buffer) if none is currently available.
+    std::vector<char> acquire_free_buffer()
+    {
+        std::unique_lock<std::mutex> lock(mtx_);
+        cv_.wait(lock, [this] { return !free_buffers_.empty(); });
+        auto buf = std::move(free_buffers_.back());
+        free_buffers_.pop_back();
+        return buf;
+    }
+
+    // Recycle a buffer back into the free pool and notify waiters.
+    void release_buffer(std::vector<char> buf)
+    {
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            free_buffers_.push_back(std::move(buf));
+        }
+        cv_.notify_one();
+    }
+
+    // Submit the current active buffer for asynchronous upload as a part.
+    // Ownership of the buffer is transferred to the worker task; the task
+    // recycles the buffer back into the pool once the upload completes.
+    void submit_part()
     {
         size_t len = static_cast<size_t>(pptr() - pbase());
         if (len == 0)
@@ -882,11 +917,43 @@ private:
         ensure_initiated();
 
         auto &impl = backend_->impl();
+        auto client = impl.client;
+        const std::string bucket = impl.bucket;
+        const std::string key = path_.logical_path();
+        const std::string upload_id = guard_->upload_id();
         part_number_++;
-        auto cp = upload_part(
-            impl.client, impl.bucket, path_.logical_path(),
-            guard_->upload_id(), part_number_, buffer_.data(), len);
-        parts_.push_back(std::move(cp));
+        const int pn = part_number_;
+
+        // Move the active buffer into the task; it owns the data until the
+        // upload completes, then returns the buffer to the free pool.
+        std::vector<char> buf = std::move(active_buffer_);
+
+        auto fut = std::async(std::launch::async,
+            [this, client, bucket, key, upload_id, pn, len,
+             buf = std::move(buf)]() mutable
+             -> Aws::S3::Model::CompletedPart {
+                auto cp = upload_part(client, bucket, key, upload_id, pn,
+                                      buf.data(), len);
+                this->release_buffer(std::move(buf));
+                return cp;
+            });
+
+        std::lock_guard<std::mutex> lock(mtx_);
+        pending_.push_back(PendingPart{pn, std::move(fut)});
+    }
+
+    // Wait for all in-flight uploads, appending their CompletedParts.
+    // Throws (from future.get()) if any upload failed.
+    void drain_pending()
+    {
+        std::vector<PendingPart> local;
+        {
+            std::lock_guard<std::mutex> lock(mtx_);
+            local = std::move(pending_);
+            pending_.clear();
+        }
+        for (auto &p : local)
+            parts_.push_back(p.future.get());
     }
 
     // Finalize: upload remaining data + complete multipart upload.
@@ -901,11 +968,12 @@ private:
             if (len == 0)
                 return;
             // Entire object fits in one part. Use put_buffer.
-            backend_->put_buffer(path_, buffer_.data(), len);
+            backend_->put_buffer(path_, active_buffer_.data(), len);
             return;
         }
 
-        // Upload remaining data as the final part.
+        // Upload remaining data as the final part (synchronous; it is the
+        // last part and keeps ordering simple).
         size_t remaining = static_cast<size_t>(pptr() - pbase());
         if (remaining > 0)
         {
@@ -913,11 +981,20 @@ private:
             part_number_++;
             auto cp = upload_part(
                 impl.client, impl.bucket, path_.logical_path(),
-                guard_->upload_id(), part_number_, buffer_.data(), remaining);
+                guard_->upload_id(), part_number_, active_buffer_.data(), remaining);
             parts_.push_back(std::move(cp));
         }
 
-        // Complete the multipart upload.
+        // Wait for all async uploads to finish.
+        drain_pending();
+
+        // S3 requires parts ordered by part number in CompleteMultipartUpload.
+        std::sort(parts_.begin(), parts_.end(),
+            [](const Aws::S3::Model::CompletedPart &a,
+               const Aws::S3::Model::CompletedPart &b) {
+                return a.GetPartNumber() < b.GetPartNumber();
+            });
+
         auto &impl = backend_->impl();
         complete_multipart_upload(
             impl.client, impl.bucket, path_.logical_path(),
@@ -926,13 +1003,27 @@ private:
         guard_->dismiss(); // success – prevent abort in guard destructor
     }
 
+    // An in-flight (or completed) async upload.
+    struct PendingPart
+    {
+        int part_number;
+        std::future<Aws::S3::Model::CompletedPart> future;
+    };
+
     S3StorageBackend *backend_;
     StoragePath path_;
     size_t part_size_;
-    std::vector<char> buffer_;
+    size_t num_buffers_;
+    std::vector<char> active_buffer_;
     int part_number_ = 0;
     Aws::Vector<Aws::S3::Model::CompletedPart> parts_;
     std::unique_ptr<MultipartUploadGuard> guard_;
+
+    // Buffer pool + async-upload bookkeeping (shared with worker threads).
+    std::mutex mtx_;
+    std::condition_variable cv_;
+    std::vector<std::vector<char>> free_buffers_;
+    std::vector<PendingPart> pending_;
 };
 
 // ===========================================================================
