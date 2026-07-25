@@ -42,7 +42,6 @@ mmaped_graph_t &mmaped_graph_t::operator=(mmaped_graph_t &&o) noexcept
         buf_ = o.buf_;
         fileSize_ = o.fileSize_;
         node_offsets_ = std::move(o.node_offsets_);
-        expected_file_size_ = o.expected_file_size_;
         max_observed_degree_ = o.max_observed_degree_;
         start_ = o.start_;
         file_frozen_pts_ = o.file_frozen_pts_;
@@ -83,7 +82,9 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
     }
 
     const char *p = buf_;
-    expected_file_size_ = *(const size_t *)p;
+    // First header field (expected_file_size) is always 0 in new files and
+    // must not be relied upon; skip it. The actual mmap size (fileSize_) is
+    // used to bound the body instead.
     p += sizeof(size_t);
     max_observed_degree_ = *(const uint32_t *)p;
     p += sizeof(uint32_t);
@@ -92,12 +93,11 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
     file_frozen_pts_ = *(const size_t *)p;
     p += sizeof(size_t);
 
-    diskann::cout << "From graph header, expected_file_size: " << expected_file_size_
-                  << ", _max_observed_degree: " << max_observed_degree_ << ", _start: " << start_
+    diskann::cout << "From graph header, _max_observed_degree: " << max_observed_degree_ << ", _start: " << start_
                   << ", file_frozen_pts: " << file_frozen_pts_ << std::endl;
     diskann::cout << "Mmaping vamana graph " << filename << "..." << std::flush;
 
-    const size_t body_size = expected_file_size_ - kHeaderSize;
+    const size_t body_size = fileSize_ - kHeaderSize;
 
     // Fixed-degree fast path: if the body size matches N nodes of exactly
     // (D+1) uint32_t each (k field + D neighbour ids), then every node must
@@ -118,7 +118,7 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
     fixed_degree_ = 0;
     node_offsets_.reserve(expected_num_points);
     size_t bytes_read = kHeaderSize;
-    while (bytes_read != expected_file_size_)
+    while (bytes_read < fileSize_)
     {
         const uint32_t *kp = (const uint32_t *)(buf_ + bytes_read);
         uint32_t k = *kp;

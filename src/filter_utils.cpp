@@ -149,31 +149,31 @@ tsl::robin_map<std::string, std::vector<uint32_t>> generate_label_specific_vecto
  */
 load_label_index_return_values load_label_index(path label_index_path, uint32_t label_number_of_points)
 {
-    std::ifstream label_index_stream;
-    label_index_stream.exceptions(std::ios::badbit | std::ios::failbit);
-    label_index_stream.open(label_index_path, std::ios::binary);
+    auto label_index_stream = diskann::open_reader(label_index_path);
 
     uint64_t index_file_size, index_num_frozen_points;
     uint32_t index_max_observed_degree, index_entry_point;
-    const size_t INDEX_METADATA = 2 * sizeof(uint64_t) + 2 * sizeof(uint32_t);
-    label_index_stream.read((char *)&index_file_size, sizeof(uint64_t));
-    label_index_stream.read((char *)&index_max_observed_degree, sizeof(uint32_t));
-    label_index_stream.read((char *)&index_entry_point, sizeof(uint32_t));
-    label_index_stream.read((char *)&index_num_frozen_points, sizeof(uint64_t));
-    size_t bytes_read = INDEX_METADATA;
+    label_index_stream->read((char *)&index_file_size, sizeof(uint64_t));
+    label_index_stream->read((char *)&index_max_observed_degree, sizeof(uint32_t));
+    label_index_stream->read((char *)&index_entry_point, sizeof(uint32_t));
+    label_index_stream->read((char *)&index_num_frozen_points, sizeof(uint64_t));
 
     std::vector<std::vector<uint32_t>> label_index(label_number_of_points);
     uint32_t nodes_read = 0;
-    while (bytes_read != index_file_size)
+    // The size header (index_file_size) is always 0 in new files and must not
+    // be relied upon; read until we've loaded label_number_of_points nodes or
+    // the stream ends.
+    while (nodes_read < label_number_of_points)
     {
         uint32_t current_node_num_neighbors;
-        label_index_stream.read((char *)&current_node_num_neighbors, sizeof(uint32_t));
-        nodes_read++;
-
+        label_index_stream->read((char *)&current_node_num_neighbors, sizeof(uint32_t));
+        if (!*label_index_stream)
+            break;
         std::vector<uint32_t> current_node_neighbors(current_node_num_neighbors);
-        label_index_stream.read((char *)current_node_neighbors.data(), current_node_num_neighbors * sizeof(uint32_t));
-        label_index[nodes_read - 1].swap(current_node_neighbors);
-        bytes_read += sizeof(uint32_t) * (current_node_num_neighbors + 1);
+        label_index_stream->read((char *)current_node_neighbors.data(),
+                                 current_node_num_neighbors * sizeof(uint32_t));
+        label_index[nodes_read].swap(current_node_neighbors);
+        nodes_read++;
     }
 
     return std::make_tuple(label_index, index_file_size);

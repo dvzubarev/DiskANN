@@ -250,23 +250,21 @@ T *load_warmup(const std::string &cache_warmup_file, uint64_t &warmup_num, uint6
 
 void read_idmap(const std::string &fname, std::vector<uint32_t> &ivecs)
 {
-    uint32_t npts32, dim;
-    size_t actual_file_size = get_file_size(fname);
-    std::ifstream reader(fname.c_str(), std::ios::binary);
-    reader.read((char *)&npts32, sizeof(uint32_t));
-    reader.read((char *)&dim, sizeof(uint32_t));
-    if (dim != 1 || actual_file_size != ((size_t)npts32) * sizeof(uint32_t) + 2 * sizeof(uint32_t))
+    // The idmap file is a standard 1-D bin file (npts, dim=1, then npts
+    // uint32_t ids). load_bin reads it through the storage backend, so this
+    // works for both local and S3 paths. The previous hand-rolled reader
+    // duplicated load_bin's header parsing plus a redundant file-size sanity
+    // check (the size is already enforced by the backend), which we drop.
+    std::unique_ptr<uint32_t[]> ids;
+    size_t npts, dim;
+    diskann::load_bin<uint32_t>(fname, ids, npts, dim);
+    if (dim != 1)
     {
         std::stringstream stream;
-        stream << "Error reading idmap file. Check if the file is bin file with "
-                  "1 dimensional data. Actual: "
-               << actual_file_size << ", expected: " << (size_t)npts32 + 2 * sizeof(uint32_t) << std::endl;
-
+        stream << "Error reading idmap file " << fname << ": expected 1-dimensional data, got dim=" << dim;
         throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
     }
-    ivecs.resize(npts32);
-    reader.read((char *)ivecs.data(), ((size_t)npts32) * sizeof(uint32_t));
-    reader.close();
+    ivecs.assign(ids.get(), ids.get() + npts);
 }
 
 int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suffix, const std::string &idmaps_prefix,
@@ -322,14 +320,13 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
 
         for (size_t i = 0; i < nshards; i++)
         {
-            std::ifstream mapping_reader;
             std::string map_file = vamana_names[i] + "_labels_to_medoids.txt";
-            mapping_reader.open(map_file);
+            auto mapping_reader = diskann::open_reader(map_file);
 
             std::string line, token;
             uint32_t line_cnt = 0;
 
-            while (std::getline(mapping_reader, line))
+            while (std::getline(*mapping_reader, line))
             {
                 std::istringstream iss(line);
                 uint32_t cnt = 0;
@@ -351,45 +348,47 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
                 global_label_to_medoids[label].push_back(idmaps[i][medoid]);
                 line_cnt++;
             }
-            mapping_reader.close();
         }
 
-        std::ofstream mapping_writer(labels_to_medoids_file);
-        assert(mapping_writer.is_open());
+        // open_writer throws on failure, so no is_open() assert is needed.
+        auto mapping_writer = diskann::open_writer(labels_to_medoids_file);
         for (auto iter : global_label_to_medoids)
         {
-            mapping_writer << iter.first << ", ";
+            *mapping_writer << iter.first << ", ";
             auto &vec = iter.second;
             for (uint32_t idx = 0; idx < vec.size() - 1; idx++)
             {
-                mapping_writer << vec[idx] << ", ";
+                *mapping_writer << vec[idx] << ", ";
             }
-            mapping_writer << vec[vec.size() - 1] << std::endl;
+            *mapping_writer << vec[vec.size() - 1] << std::endl;
         }
-        mapping_writer.close();
     }
 
-    // create cached vamana readers
-    std::vector<cached_ifstream> vamana_readers(nshards);
+    // create vamana readers via the storage backend (local + S3). The first
+    // header field (expected_file_size) is now always written as 0 and must
+    // not be relied upon; read and discard it to advance past the header.
+    std::vector<std::unique_ptr<std::istream>> vamana_readers(nshards);
     for (size_t i = 0; i < nshards; i++)
     {
-        vamana_readers[i].open(vamana_names[i], BUFFER_SIZE_FOR_CACHED_IO);
-        size_t expected_file_size;
-        vamana_readers[i].read((char *)&expected_file_size, sizeof(uint64_t));
+        vamana_readers[i] = diskann::open_reader(vamana_names[i]);
+        uint64_t expected_file_size;
+        vamana_readers[i]->read((char *)&expected_file_size, sizeof(uint64_t));
     }
 
     size_t vamana_metadata_size =
         sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint64_t); // expected file size + max degree +
                                                                                    // medoid_id + frozen_point info
 
-    // create cached vamana writers
-    cached_ofstream merged_vamana_writer(output_vamana, BUFFER_SIZE_FOR_CACHED_IO);
+    // create merged vamana writer via the storage backend. The size header is
+    // written as 0 and never patched back -- forward-only backends (e.g. S3
+    // multipart) cannot seekp, and readers no longer rely on this field.
+    // merged_index_size is tracked only for the final log line.
+    auto merged_vamana_writer = diskann::open_writer(output_vamana);
 
-    size_t merged_index_size = vamana_metadata_size; // we initialize the size of the merged index to
-                                                     // the metadata size
+    size_t merged_index_size = vamana_metadata_size;
     size_t merged_index_frozen = 0;
-    merged_vamana_writer.write((char *)&merged_index_size,
-                               sizeof(uint64_t)); // we will overwrite the index size at the end
+    const uint64_t zero_size_header = 0;
+    merged_vamana_writer->write((char *)&zero_size_header, sizeof(uint64_t));
 
     uint32_t output_width = max_degree;
     uint32_t max_input_width = 0;
@@ -397,18 +396,19 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
     for (auto &reader : vamana_readers)
     {
         uint32_t input_width;
-        reader.read((char *)&input_width, sizeof(uint32_t));
+        reader->read((char *)&input_width, sizeof(uint32_t));
         max_input_width = input_width > max_input_width ? input_width : max_input_width;
     }
 
     diskann::cout << "Max input width: " << max_input_width << ", output width: " << output_width << std::endl;
 
-    merged_vamana_writer.write((char *)&output_width, sizeof(uint32_t));
-    std::ofstream medoid_writer(medoids_file.c_str(), std::ios::binary);
-    uint32_t nshards_u32 = (uint32_t)nshards;
-    uint32_t one_val = 1;
-    medoid_writer.write((char *)&nshards_u32, sizeof(uint32_t));
-    medoid_writer.write((char *)&one_val, sizeof(uint32_t));
+    merged_vamana_writer->write((char *)&output_width, sizeof(uint32_t));
+
+    // medoids file: standard 1-D bin (npts=nshards, ndims=1, then nshards
+    // uint32_t medoid ids). Collect and flush via save_bin through the storage
+    // backend instead of a raw ofstream.
+    std::vector<uint32_t> medoids;
+    medoids.reserve(nshards);
 
     uint64_t vamana_index_frozen = 0; // as of now the functionality to merge many overlapping vamana
                                       // indices is supported only for bulk indices without frozen point.
@@ -417,19 +417,19 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
     {
         uint32_t medoid;
         // read medoid
-        vamana_readers[shard].read((char *)&medoid, sizeof(uint32_t));
-        vamana_readers[shard].read((char *)&vamana_index_frozen, sizeof(uint64_t));
+        vamana_readers[shard]->read((char *)&medoid, sizeof(uint32_t));
+        vamana_readers[shard]->read((char *)&vamana_index_frozen, sizeof(uint64_t));
         assert(vamana_index_frozen == false);
         // rename medoid
         medoid = idmaps[shard][medoid];
 
-        medoid_writer.write((char *)&medoid, sizeof(uint32_t));
-        // write renamed medoid
+        medoids.push_back(medoid);
+        // write renamed medoid as the merged index start (last shard wins)
         if (shard == (nshards - 1)) //--> uncomment if running hierarchical
-            merged_vamana_writer.write((char *)&medoid, sizeof(uint32_t));
+            merged_vamana_writer->write((char *)&medoid, sizeof(uint32_t));
     }
-    merged_vamana_writer.write((char *)&merged_index_frozen, sizeof(uint64_t));
-    medoid_writer.close();
+    merged_vamana_writer->write((char *)&merged_index_frozen, sizeof(uint64_t));
+    diskann::save_bin<uint32_t>(medoids_file, medoids.data(), nshards, 1);
 
     diskann::cout << "Starting merge" << std::endl;
 
@@ -451,9 +451,9 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
             // Gopal. random_shuffle() is deprecated.
             std::shuffle(final_nhood.begin(), final_nhood.end(), urng);
             nnbrs = (uint32_t)(std::min)(final_nhood.size(), (uint64_t)max_degree);
-            // write into merged ofstream
-            merged_vamana_writer.write((char *)&nnbrs, sizeof(uint32_t));
-            merged_vamana_writer.write((char *)final_nhood.data(), nnbrs * sizeof(uint32_t));
+            // write into merged stream
+            merged_vamana_writer->write((char *)&nnbrs, sizeof(uint32_t));
+            merged_vamana_writer->write((char *)final_nhood.data(), nnbrs * sizeof(uint32_t));
             merged_index_size += (sizeof(uint32_t) + nnbrs * sizeof(uint32_t));
             if (cur_id % 499999 == 1)
             {
@@ -465,8 +465,8 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
                 nhood_set[p] = 0;
             final_nhood.clear();
         }
-        // read from shard_id ifstream
-        vamana_readers[shard_id].read((char *)&shard_nnbrs, sizeof(uint32_t));
+        // read from shard_id stream
+        vamana_readers[shard_id]->read((char *)&shard_nnbrs, sizeof(uint32_t));
 
         if (shard_nnbrs == 0)
         {
@@ -475,7 +475,7 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
 
         std::vector<uint32_t> shard_nhood(shard_nnbrs);
         if (shard_nnbrs > 0)
-            vamana_readers[shard_id].read((char *)shard_nhood.data(), shard_nnbrs * sizeof(uint32_t));
+            vamana_readers[shard_id]->read((char *)shard_nhood.data(), shard_nnbrs * sizeof(uint32_t));
         // rename nodes
         for (uint64_t j = 0; j < shard_nnbrs; j++)
         {
@@ -490,11 +490,11 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
     // Gopal. random_shuffle() is deprecated.
     std::shuffle(final_nhood.begin(), final_nhood.end(), urng);
     nnbrs = (uint32_t)(std::min)(final_nhood.size(), (uint64_t)max_degree);
-    // write into merged ofstream
-    merged_vamana_writer.write((char *)&nnbrs, sizeof(uint32_t));
+    // write into merged stream
+    merged_vamana_writer->write((char *)&nnbrs, sizeof(uint32_t));
     if (nnbrs > 0)
     {
-        merged_vamana_writer.write((char *)final_nhood.data(), nnbrs * sizeof(uint32_t));
+        merged_vamana_writer->write((char *)final_nhood.data(), nnbrs * sizeof(uint32_t));
     }
     merged_index_size += (sizeof(uint32_t) + nnbrs * sizeof(uint32_t));
     for (auto &p : final_nhood)
@@ -503,8 +503,9 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
 
     diskann::cout << "Expected size: " << merged_index_size << std::endl;
 
+    // Flush + close the merged writer. No seekp back to patch the size header
+    // (forward-only backends can't, and readers no longer rely on it).
     merged_vamana_writer.reset();
-    merged_vamana_writer.write((char *)&merged_index_size, sizeof(uint64_t));
 
     diskann::cout << "Finished merge" << std::endl;
     return 0;

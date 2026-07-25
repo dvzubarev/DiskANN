@@ -144,19 +144,19 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(AlignedFileRea
 std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::string &filename,
                                                                   size_t expected_num_points)
 {
-    size_t expected_file_size;
     size_t file_frozen_pts;
     uint32_t start;
 
     auto preader = diskann::open_reader(filename);
-    preader->read((char *)&expected_file_size, sizeof(size_t));
+    // First header field (expected_file_size) is always 0 in new files and must
+    // not be relied upon; read & discard it to advance past the header.
+    size_t header_file_size;
+    preader->read((char *)&header_file_size, sizeof(size_t));
     preader->read((char *)&_max_observed_degree, sizeof(uint32_t));
     preader->read((char *)&start, sizeof(uint32_t));
     preader->read((char *)&file_frozen_pts, sizeof(size_t));
-    size_t vamana_metadata_size = sizeof(size_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(size_t);
 
-    diskann::cout << "From graph header, expected_file_size: " << expected_file_size
-                  << ", _max_observed_degree: " << _max_observed_degree << ", _start: " << start
+    diskann::cout << "From graph header, _max_observed_degree: " << _max_observed_degree << ", _start: " << start
                   << ", file_frozen_pts: " << file_frozen_pts << std::endl;
 
     diskann::cout << "Loading vamana graph " << filename << "..." << std::flush;
@@ -169,13 +169,16 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
         this->resize_graph(expected_num_points);
     }
 
-    size_t bytes_read = vamana_metadata_size;
+    // The size header is no longer relied upon (always 0 in new files); read
+    // until expected_num_points nodes have been loaded or the stream ends.
     size_t cc = 0;
     uint32_t nodes_read = 0;
-    while (bytes_read != expected_file_size)
+    while (nodes_read < expected_num_points)
     {
         uint32_t k;
         preader->read((char *)&k, sizeof(uint32_t));
+        if (!*preader)
+            break;
 
         if (k == 0)
         {
@@ -183,12 +186,10 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
         }
 
         cc += k;
-        ++nodes_read;
         std::vector<uint32_t> tmp(k);
-        tmp.reserve(k);
         preader->read((char *)tmp.data(), k * sizeof(uint32_t));
-        _graph[nodes_read - 1].swap(tmp);
-        bytes_read += sizeof(uint32_t) * ((size_t)k + 1);
+        _graph[nodes_read].swap(tmp);
+        ++nodes_read;
         if (nodes_read % 10000000 == 0)
             diskann::cout << "." << std::flush;
         if (k > _max_range_of_graph)
@@ -207,7 +208,10 @@ int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size
 {
     auto pwriter = open_writer(index_path_prefix);
 
-
+    // The first header field (expected_file_size) is now always written as 0
+    // and readers must not rely on it; forward-only backends (e.g. S3
+    // multipart) cannot seekp back to patch it. index_size is still computed
+    // for the return value / logs.
     size_t index_size = 24;
     uint32_t max_degree = 0;
     for (uint32_t i = 0; i < num_points; i++){
@@ -216,7 +220,8 @@ int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size
         index_size += (size_t)(sizeof(uint32_t) * (GK + 1));
     }
 
-    pwriter->write((char *)&index_size, sizeof(uint64_t));
+    const uint64_t zero_size_header = 0;
+    pwriter->write((char *)&zero_size_header, sizeof(uint64_t));
     pwriter->write((char *)&_max_observed_degree, sizeof(uint32_t));
     uint32_t ep_u32 = start;
     pwriter->write((char *)&ep_u32, sizeof(uint32_t));

@@ -17,7 +17,7 @@ namespace diskann
 // written by InMemGraphStore::store / read by InMemGraphStore::load).
 //
 // File layout (little-endian, packed):
-//   header (24 B):  expected_file_size   (size_t)
+//   header (24 B):  expected_file_size   (size_t)   [always 0; not relied upon]
 //                   max_observed_degree (uint32_t)
 //                   start               (uint32_t)
 //                   file_frozen_pts     (size_t)
@@ -64,7 +64,6 @@ class mmaped_graph_t
     // exactly fixed_degree_ neighbours (use arithmetic into buf_).
     uint32_t fixed_degree_ = 0;
 
-    size_t expected_file_size_ = 0;
     uint32_t max_observed_degree_ = 0;
     uint32_t start_ = 0;
     size_t file_frozen_pts_ = 0;
