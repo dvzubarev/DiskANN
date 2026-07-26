@@ -169,7 +169,6 @@ int main(int argc, char **argv)
     search_disk_extra_opts extra_opts;
     std::string base_path;
     std::vector<std::string> input_prefix_args;
-    std::string base_location;
 
     po::options_description desc{
         program_options_utils::make_program_description("search_disk_index", "Searches on-disk DiskANN indexes")};
@@ -212,9 +211,28 @@ int main(int argc, char **argv)
                                        "Size of starters queue to use.");
         optional_configs.add_options()("base_path", po::value<std::string>(&extra_opts.base_path)->default_value(std::string()),
                                        "temp");
-        optional_configs.add_options()("base_location", po::value<std::string>(&base_location)->default_value(std::string()),
-                                       "Base directory (local) prepended to all relative artifact paths. "
-                                       "For S3 the bucket is configured via --s3_bucket.");
+        optional_configs.add_options()("roots",
+                                       po::value<std::vector<std::string>>(&extra_opts.roots)->multitoken(),
+                                       "Mount table entries, format: [^<prefix>=]<uri>. "
+                                       "Repeatable. See build_disk_index --help for details.");
+        optional_configs.add_options()("s3_endpoint",
+                                       po::value<std::string>(&extra_opts.s3_endpoint)->default_value(extra_opts.s3_endpoint),
+                                       "S3-compatible endpoint URL (e.g., http://localhost:9000 for MinIO)");
+        optional_configs.add_options()("s3_region",
+                                       po::value<std::string>(&extra_opts.s3_region)->default_value(extra_opts.s3_region),
+                                       "S3 region (default: us-east-1)");
+        optional_configs.add_options()("s3_access_key",
+                                       po::value<std::string>(&extra_opts.s3_access_key)->default_value(extra_opts.s3_access_key),
+                                       "S3 access key (empty = use default credentials chain)");
+        optional_configs.add_options()("s3_secret_key",
+                                       po::value<std::string>(&extra_opts.s3_secret_key)->default_value(extra_opts.s3_secret_key),
+                                       "S3 secret key (empty = use default credentials chain)");
+        optional_configs.add_options()("local_cache_dir",
+                                       po::value<std::string>(&extra_opts.local_cache_dir)->default_value(extra_opts.local_cache_dir),
+                                       "Directory for S3 object cache (default: system temp)");
+        optional_configs.add_options()("local_tmp_dir",
+                                       po::value<std::string>(&extra_opts.local_tmp_dir)->default_value(extra_opts.local_tmp_dir),
+                                       "Directory for temporary files (default: system temp)");
         optional_configs.add_options()("gt_file", po::value<std::string>(&gt_file)->default_value(std::string("null")),
                                        program_options_utils::GROUND_TRUTH_FILE_DESCRIPTION);
         optional_configs.add_options()("beamwidth,W", po::value<uint32_t>(&W)->default_value(2),
@@ -380,10 +398,18 @@ int main(int argc, char **argv)
     }
 
     // --- storage backend + artifact routing -----------------------------
-    if (!base_location.empty())
+    if (!extra_opts.roots.empty() || !extra_opts.s3_endpoint.empty() ||
+        !extra_opts.local_tmp_dir.empty() || !extra_opts.local_cache_dir.empty())
     {
-        diskann::StorageConfig cfg = diskann::global_storage_config();
-        cfg.local_root = base_location;
+        diskann::StorageConfig cfg;
+        for (const auto &spec : extra_opts.roots)
+            cfg.mounts.push_back(diskann::parse_mount_spec(spec));
+        cfg.s3_endpoint = extra_opts.s3_endpoint;
+        cfg.s3_region = extra_opts.s3_region;
+        cfg.s3_access_key = extra_opts.s3_access_key;
+        cfg.s3_secret_key = extra_opts.s3_secret_key;
+        cfg.local_cache_dir = extra_opts.local_cache_dir;
+        cfg.local_tmp_dir = extra_opts.local_tmp_dir;
         diskann::init_global_storage_backend(cfg);
     }
 

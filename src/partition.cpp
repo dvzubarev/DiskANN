@@ -34,7 +34,7 @@ template <typename T>
 void gen_random_slice(const std::string base_file, const std::string output_prefix, double sampling_rate)
 {
     size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream base_reader(base_file.c_str(), read_blk_size);
+    cached_ifstream base_reader(diskann::ensure_local_path(base_file), read_blk_size);
     std::ofstream sample_writer(std::string(output_prefix + "_data.bin").c_str(), std::ios::binary);
     std::ofstream sample_id_writer(std::string(output_prefix + "_ids.bin").c_str(), std::ios::binary);
 
@@ -100,7 +100,7 @@ void gen_random_slice(const std::string data_file, double p_val, float *&sampled
     // amount to read in one shot
     size_t read_blk_size = 64 * 1024 * 1024;
     // create cached reader + writer
-    cached_ifstream base_reader(data_file.c_str(), read_blk_size);
+    cached_ifstream base_reader(diskann::ensure_local_path(data_file), read_blk_size);
 
     // metadata: npts, ndims
     base_reader.read((char *)&npts32, sizeof(uint32_t));
@@ -247,7 +247,7 @@ int shard_data_into_clusters(const std::string data_file, float *pivots, const s
     size_t read_blk_size = 64 * 1024 * 1024;
     //  uint64_t write_blk_size = 64 * 1024 * 1024;
     // create cached reader + writer
-    cached_ifstream base_reader(data_file, read_blk_size);
+    cached_ifstream base_reader(diskann::ensure_local_path(data_file), read_blk_size);
     uint32_t npts32;
     uint32_t basedim32;
     base_reader.read((char *)&npts32, sizeof(uint32_t));
@@ -636,7 +636,7 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
     }
 
     diskann::cout << "Saving global k-center pivots" << std::endl;
-    diskann::save_bin<float>(output_file.c_str(), pivot_data, (size_t)num_parts, train_dim);
+    diskann::save_bin<float>(output_file, pivot_data, (size_t)num_parts, train_dim);
 
     shard_data_into_clusters_only_ids<T>(data_file, pivot_data, num_parts, train_dim, k_base, prefix_path);
     delete[] pivot_data;

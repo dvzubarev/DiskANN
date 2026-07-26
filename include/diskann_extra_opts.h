@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string>
+#include <vector>
 #include <cstdint>
 
 #include "defaults.h"
@@ -104,11 +105,13 @@ struct disk_builder_extra_opts_t{
     uint32_t partition_num = 0; // number of partitions for WM_PARTITION_BUILD_INDEX
 
     // Storage configuration
-    std::string s3_bucket;            // empty = local-only
-    std::string s3_endpoint;          // for non-AWS S3-compatible (e.g., MinIO)
+    std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work
+    std::string s3_endpoint;            // for non-AWS S3-compatible (e.g., MinIO)
     std::string s3_region = "us-east-1";
-    std::string local_cache_dir;      // where ensure_local() stores downloads
-    std::string local_tmp_dir;        // where intermediate files go
+    std::string s3_access_key;          // empty = use default credentials chain
+    std::string s3_secret_key;
+    std::string local_cache_dir;        // where ensure_local() stores downloads
+    std::string local_tmp_dir;          // where intermediate files go
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){

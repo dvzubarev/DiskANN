@@ -30,7 +30,7 @@ struct ObjectInfo
 // TempFile: RAII guard for temporary local files used during S3 I/O
 // ---------------------------------------------------------------------------
 // Usage:
-//   TempFile tmp(backend.config().local_tmp_dir, "pq_pivots_" + sp.logical_path());
+//   TempFile tmp("pq_pivots_" + sp.key());
 //   // ... write to tmp.path() ...
 //   backend.copy_from_local(tmp.path(), sp);
 //   // tmp automatically removed on scope exit (even on exception)
@@ -38,18 +38,9 @@ struct ObjectInfo
 class TempFile
 {
 public:
-    explicit TempFile(const std::string &dir, const std::string &name)
-        : path_(dir + "/" + name)
-    {
-        std::error_code ec;
-        std::filesystem::create_directories(std::filesystem::path(path_).parent_path(), ec);
-    }
+    explicit TempFile(std::string filename);
 
-    ~TempFile()
-    {
-        std::error_code ec;
-        std::filesystem::remove(path_, ec); // ignore errors (file may not exist)
-    }
+    ~TempFile() {cleanup();}
 
     // Non-copyable, movable
     TempFile(const TempFile &) = delete;
@@ -67,6 +58,10 @@ public:
     }
 
     const std::string &path() const { return path_; }
+    const char *c_str() const { return path_.c_str(); }
+    // Implicit conversion so a TempFile flows into existing `const std::string&`
+    // and `const char*` parameters without overloads.
+    operator const std::string &() const { return path_; }
 
 private:
     void cleanup()
@@ -82,15 +77,41 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// StorageConfig: all knobs needed to construct a backend
+// Mount: a row in the mount table that routes logical paths starting with
+// `logical_prefix` to a backend. An empty `logical_prefix` is the catch-all
+// (matches every path). At most one catch-all should be registered.
+//
+// For Local mounts, `local_root` is prepended to the (full) logical path to
+// form the filesystem path — so a catch-all `^=file:///scratch` turns logical
+// `index/foo` into `/scratch/index/foo`, reproducing the old `local_root`
+// behaviour. Absolute logical paths are returned as-is (C++ filesystem
+// semantics: `fs::path(root) / "/abs"` == `/abs`).
+//
+// For S3 mounts, `bucket` is the S3 bucket name; the S3 object key is the
+// logical path verbatim (no prefix stripping).
+//
+// The tmp directory (local_tmp_dir) is auto-registered as an implicit Local
+// mount during init so that temp files written by raw ofstream are always
+// served locally.
+// ---------------------------------------------------------------------------
+struct Mount
+{
+    enum class Kind { Local, S3 } kind = Kind::Local;
+    std::string logical_prefix; // "" = catch-all
+    std::string bucket;         // S3 only
+    std::string local_root;     // Local only
+};
+
+// ---------------------------------------------------------------------------
+// StorageConfig: all knobs needed to construct the global backends + mounts.
 // ---------------------------------------------------------------------------
 struct StorageConfig
 {
-    // Local
-    std::string local_root; // base directory for local paths ("" = cwd-relative)
+    // Mount table (parsed from --roots). The tmp-dir mount is auto-appended
+    // during init, so callers don't need to add it here.
+    std::vector<Mount> mounts;
 
-    // S3
-    std::string s3_bucket;     // empty = local-only
+    // S3 connection (shared by all S3 mounts — one AWS client)
     std::string s3_endpoint;   // for non-AWS S3-compatible (e.g. MinIO)
     std::string s3_region = "us-east-1";
     std::string s3_access_key; // empty = use default credentials chain
@@ -102,39 +123,49 @@ struct StorageConfig
 
     // Cache / tmp
     std::string local_cache_dir; // where ensure_local() stores downloads
-    std::string local_tmp_dir;   // where intermediate files go
+    std::string local_tmp_dir;   // where intermediate files go (auto-mounted)
 
-    bool is_s3() const { return !s3_bucket.empty(); }
-
-    // Factory: returns the appropriate backend
-    std::unique_ptr<class StorageBackend> create_backend() const;
+    bool has_s3() const;
 };
 
 // ---------------------------------------------------------------------------
-// StoragePath: a logical path with optional force-local flag
+// StoragePath: a fully-resolved locator built by resolve_storage().
+//
+// For Local paths, `local_path()` is the absolute filesystem path ready to
+// stat/open. For S3 paths, `bucket()` + `key()` identify the object.
+//
+// Production code must obtain StoragePath instances from resolve_storage()
+// (which also selects the backend). The public constructors exist for unit
+// tests that exercise a backend in isolation.
 // ---------------------------------------------------------------------------
 class StoragePath
 {
 public:
+    enum class Kind { Local, S3 };
+
     StoragePath() = default;
-    StoragePath(const std::string &logical)
-        : logical_path_(logical) {}
 
-    // Static helpers
-    static StoragePath from_string(const std::string &s)
-    {
-        return StoragePath(s);
-    }
+    // Local: absolute fs path.
+    explicit StoragePath(std::string local_path)
+        : kind_(Kind::Local), local_path_(std::move(local_path)) {}
 
-    const std::string &logical_path() const { return logical_path_; }
-    std::string &mutable_logical_path() { return logical_path_; }
+    // S3: bucket + object key.
+    StoragePath(std::string bucket, std::string key)
+        : kind_(Kind::S3), bucket_(std::move(bucket)), key_(std::move(key)) {}
 
-    bool force_local() const { return force_local_; }
-    void set_force_local(bool v) { force_local_ = v; }
+    Kind kind() const { return kind_; }
+    bool is_local() const { return kind_ == Kind::Local; }
+    bool is_s3() const { return kind_ == Kind::S3; }
+
+    const std::string &local_path() const { return local_path_; }
+    const std::string &bucket() const { return bucket_; }
+    const std::string &key() const { return key_; }
 
 private:
-    std::string logical_path_;
-    bool force_local_ = false;
+    Kind kind_ = Kind::Local;
+    std::string local_path_;
+    std::string bucket_;
+    std::string key_;
 };
 
 // ---------------------------------------------------------------------------
@@ -233,9 +264,6 @@ public:
     void copy(const StoragePath &src, StorageBackend &dst_backend,
               const StoragePath &dst) override;
 
-    // Resolve a logical path to an absolute local path.
-    std::string resolve(const StoragePath &path) const;
-
 private:
     StorageConfig config_;
 };
@@ -304,22 +332,56 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Global storage config singleton (initialized once at program start)
+// Global storage state (initialized once at program start)
 // ---------------------------------------------------------------------------
-StorageConfig &global_storage_config();
 
-// Convenience accessor: returns the backend created from global_storage_config().
-// Must only be called after init_global_backend() (or never, in which case a
-// default LocalStorageBackend is lazily initialised on first call).
-StorageBackend &global_storage_backend();
+// The global config (set by init_global_storage_backend). Before init, a
+// default local-only config is in effect.
+const StorageConfig &global_storage_config();
 
-// One-shot initialiser. Called once at program start (typically in
-// build_disk_index.cpp main()) when S3 is configured. It replaces the
-// default local-only backend with the configured one. Throws if called twice.
+// One-shot initialiser. Builds the mount table (auto-appending a tmp-dir
+// mount), creates the Local and (if any S3 mount exists) S3 backends.
+// Throws if called twice.
 void init_global_storage_backend(const StorageConfig &cfg);
 
-// Reset global_backend() to the default local-only backend.
-// Intended for unit tests that need to switch backends between test cases.
+// Reset to the default local-only state (no mounts, S3 disabled).
+// Intended for unit tests that need to switch configs between test cases.
 void reset_global_storage_backend_for_testing();
+
+// Resolve a logical path to (backend, StoragePath).
+//
+// Routing (longest logical_prefix wins):
+//   1. Longest-prefix match against the mount table (including the auto tmp
+//      mount). The matched mount's kind determines the backend; the logical
+//      path is composed into a StoragePath (Local: local_root / logical;
+//      S3: bucket + key=logical).
+//   2. No mount match and the path is absolute -> LocalStorageBackend with
+//      local_path = logical (the absolute-path fallback).
+//   3. No mount match and the path is relative -> throw.
+//
+// All path-taking free functions in utils.h (file_exists, get_bin_metadata,
+// load_bin, ...) route through this.
+struct ResolvedPath
+{
+    StorageBackend &backend;
+    StoragePath path;
+};
+ResolvedPath resolve_storage(const std::string &logical_path);
+
+// Convenience: resolve a logical path and download it to a local path via
+// the backend's ensure_local(). For local paths, returns the path as-is.
+// Use this for APIs that require a raw filesystem path (e.g. cached_ifstream,
+// mmap, std::ifstream).
+inline std::string ensure_local_path(const std::string &logical_path)
+{
+    auto rp = resolve_storage(logical_path);
+    return rp.backend.ensure_local(rp.path);
+}
+
+// Parse a --roots spec "[^<prefix>=]<uri>" into a Mount.
+// URI schemes: s3://<bucket> (S3 mount, bucket name only),
+//              file://<dir> or <dir> (local mount, local_root = <dir>).
+// Throws on malformed input.
+Mount parse_mount_spec(const std::string &spec);
 
 } // namespace diskann

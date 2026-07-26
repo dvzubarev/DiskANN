@@ -61,18 +61,6 @@ static std::string mangle(const std::string &key)
 }
 
 // ============================================================================
-// StorageConfig::create_backend
-// ============================================================================
-std::unique_ptr<StorageBackend> StorageConfig::create_backend() const
-{
-    if (is_s3())
-    {
-        return std::make_unique<S3StorageBackend>(*this);
-    }
-    return std::make_unique<LocalStorageBackend>(*this);
-}
-
-// ============================================================================
 // LocalStorageBackend
 // ============================================================================
 LocalStorageBackend::LocalStorageBackend(const StorageConfig &cfg)
@@ -80,33 +68,16 @@ LocalStorageBackend::LocalStorageBackend(const StorageConfig &cfg)
 {
 }
 
-std::string LocalStorageBackend::resolve(const StoragePath &path) const
-{
-    if (path.logical_path().empty())
-        throw diskann::ANNException("StorageBackend: empty logical path", -1);
-
-    // If the path is already absolute, return as-is
-    if (fs::path(path.logical_path()).is_absolute())
-        return path.logical_path();
-
-    // If local_root is set, resolve relative to it
-    if (!config_.local_root.empty())
-        return (fs::path(config_.local_root) / path.logical_path()).string();
-
-    // Otherwise, treat as relative to cwd
-    return path.logical_path();
-}
-
 bool LocalStorageBackend::exists(const StoragePath &path)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     std::error_code ec;
     return fs::exists(local, ec);
 }
 
 ObjectInfo LocalStorageBackend::head_object(const StoragePath &path)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     ObjectInfo info;
     std::error_code ec;
     info.size = static_cast<size_t>(fs::file_size(local, ec));
@@ -128,7 +99,7 @@ ObjectInfo LocalStorageBackend::head_object(const StoragePath &path)
 
 std::string LocalStorageBackend::ensure_local(const StoragePath &path)
 {
-    return resolve(path);
+    return path.local_path();
 }
 
 std::string LocalStorageBackend::ensure_local_prefix(
@@ -137,12 +108,12 @@ std::string LocalStorageBackend::ensure_local_prefix(
 {
     (void)num_bytes;
     (void)force_exact_size;
-    return resolve(path);
+    return path.local_path();
 }
 
 std::unique_ptr<std::istream> LocalStorageBackend::open_read(const StoragePath &path)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     auto stream = std::make_unique<std::ifstream>(local, std::ios::binary);
     if (!stream->is_open())
         throw diskann::ANNException("LocalStorageBackend::open_read: cannot open " + local, -1);
@@ -152,7 +123,7 @@ std::unique_ptr<std::istream> LocalStorageBackend::open_read(const StoragePath &
 std::unique_ptr<std::istream> LocalStorageBackend::open_read_with_range(
     const StoragePath &path, size_t start, size_t end)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     auto stream = std::make_unique<std::ifstream>(local, std::ios::binary);
     if (!stream->is_open())
         throw diskann::ANNException("LocalStorageBackend::open_read_with_range: cannot open " + local, -1);
@@ -163,7 +134,7 @@ std::unique_ptr<std::istream> LocalStorageBackend::open_read_with_range(
 
 std::unique_ptr<std::ostream> LocalStorageBackend::open_write(const StoragePath &path)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     // Ensure parent directory exists
     auto parent = fs::path(local).parent_path();
     if (!parent.empty()) {
@@ -179,7 +150,7 @@ std::unique_ptr<std::ostream> LocalStorageBackend::open_write(const StoragePath 
 
 void LocalStorageBackend::copy_from_local(const std::string &local_path, const StoragePath &dst)
 {
-    std::string target = resolve(dst);
+    std::string target = dst.local_path();
     std::error_code ec;
     fs::create_directories(fs::path(target).parent_path(), ec);
     fs::copy_file(local_path, target, fs::copy_options::overwrite_existing, ec);
@@ -189,7 +160,7 @@ void LocalStorageBackend::copy_from_local(const std::string &local_path, const S
 
 void LocalStorageBackend::put_buffer(const StoragePath &path, const char *data, size_t len)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     std::error_code ec;
     fs::create_directories(fs::path(local).parent_path(), ec);
     std::ofstream ofs(local, std::ios::binary | std::ios::trunc);
@@ -200,7 +171,7 @@ void LocalStorageBackend::put_buffer(const StoragePath &path, const char *data, 
 
 void LocalStorageBackend::download_to_local(const StoragePath &src, const std::string &local_path)
 {
-    std::string source = resolve(src);
+    std::string source = src.local_path();
     std::error_code ec;
     fs::create_directories(fs::path(local_path).parent_path(), ec);
     fs::copy_file(source, local_path, fs::copy_options::overwrite_existing, ec);
@@ -210,7 +181,7 @@ void LocalStorageBackend::download_to_local(const StoragePath &src, const std::s
 
 void LocalStorageBackend::remove(const StoragePath &path)
 {
-    std::string local = resolve(path);
+    std::string local = path.local_path();
     std::error_code ec;
     fs::remove(local, ec);
     // Ignore "not found" errors
@@ -218,8 +189,8 @@ void LocalStorageBackend::remove(const StoragePath &path)
 
 void LocalStorageBackend::rename(const StoragePath &from, const StoragePath &to)
 {
-    std::string src = resolve(from);
-    std::string dst = resolve(to);
+    std::string src = from.local_path();
+    std::string dst = to.local_path();
     std::error_code ec;
     fs::rename(src, dst, ec);
     if (ec)
@@ -229,7 +200,7 @@ void LocalStorageBackend::rename(const StoragePath &from, const StoragePath &to)
 void LocalStorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
                                const StoragePath &dst)
 {
-    std::string local_src = resolve(src);
+    std::string local_src = src.local_path();
     dst_backend.copy_from_local(local_src, dst);
 }
 
@@ -334,18 +305,12 @@ namespace
 struct S3StorageBackend::Impl
 {
     std::shared_ptr<Aws::S3::S3Client> client;
-    std::string bucket;
 };
 
 S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
     : config_(cfg), impl_(std::make_unique<Impl>())
 {
-    if (config_.s3_bucket.empty())
-        throw diskann::ANNException("S3StorageBackend: s3_bucket is empty", -1);
-
     AwsSdkLifecycle::ensure_initialized();
-
-    impl_->bucket = config_.s3_bucket;
 
     auto s3cfg = make_s3_config(cfg);
     auto creds = make_credentials_provider(cfg);
@@ -360,8 +325,7 @@ S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
         impl_->client = std::make_shared<Aws::S3::S3Client>(s3cfg);
     }
 
-    diskann::cout << "S3StorageBackend: bucket=" << config_.s3_bucket
-                  << " endpoint=" << config_.s3_endpoint
+    diskann::cout << "S3StorageBackend: endpoint=" << config_.s3_endpoint
                   << " region=" << config_.s3_region << std::endl;
 }
 
@@ -373,8 +337,8 @@ S3StorageBackend::~S3StorageBackend() = default;
 bool S3StorageBackend::exists(const StoragePath &path)
 {
     Aws::S3::Model::HeadObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
     auto outcome = impl_->client->HeadObject(req);
     return outcome.IsSuccess();
 }
@@ -385,8 +349,8 @@ bool S3StorageBackend::exists(const StoragePath &path)
 ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
 {
     Aws::S3::Model::HeadObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
     auto outcome = impl_->client->HeadObject(req);
     if (!outcome.IsSuccess())
     {
@@ -415,7 +379,7 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
 
-    std::string local_path = cache_dir + "/" + mangle(path.logical_path());
+    std::string local_path = cache_dir + "/" + mangle(path.key());
     std::string meta_path = cache_meta_path(local_path);
 
     // --- Cache hit: validate against S3 HEAD ---
@@ -424,8 +388,8 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
         auto [cached_size, cached_mtime] = read_cache_meta(local_path);
 
         Aws::S3::Model::HeadObjectRequest head_req;
-        head_req.SetBucket(impl_->bucket);
-        head_req.SetKey(path.logical_path());
+        head_req.SetBucket(path.bucket());
+        head_req.SetKey(path.key());
         auto head_outcome = impl_->client->HeadObject(head_req);
 
         if (head_outcome.IsSuccess())
@@ -443,8 +407,8 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
 
     // --- Full download ---
     Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
 
     auto outcome = impl_->client->GetObject(req);
     if (!outcome.IsSuccess())
@@ -496,7 +460,7 @@ std::string S3StorageBackend::ensure_local_prefix(
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
 
-    std::string base = cache_dir + "/" + mangle(path.logical_path());
+    std::string base = cache_dir + "/" + mangle(path.key());
 
     // --- Scan existing suffix-based cache entries (unless force_exact_size) ---
     if (!force_exact_size)
@@ -516,8 +480,8 @@ std::string S3StorageBackend::ensure_local_prefix(
         auto [cached_size, cached_mtime] = read_cache_meta(local_path);
 
         Aws::S3::Model::HeadObjectRequest head_req;
-        head_req.SetBucket(impl_->bucket);
-        head_req.SetKey(path.logical_path());
+        head_req.SetBucket(path.bucket());
+        head_req.SetKey(path.key());
         auto head_outcome = impl_->client->HeadObject(head_req);
 
         if (head_outcome.IsSuccess())
@@ -879,9 +843,9 @@ private:
             return;
         auto &impl = backend_->impl();
         std::string upload_id = create_multipart_upload(
-            impl.client, impl.bucket, path_.logical_path());
+            impl.client, path_.bucket(), path_.key());
         guard_ = std::make_unique<MultipartUploadGuard>(
-            impl.client, impl.bucket, path_.logical_path(), upload_id);
+            impl.client, path_.bucket(), path_.key(), upload_id);
     }
 
     // Acquire a free buffer from the pool, waiting for an in-flight upload
@@ -918,8 +882,8 @@ private:
 
         auto &impl = backend_->impl();
         auto client = impl.client;
-        const std::string bucket = impl.bucket;
-        const std::string key = path_.logical_path();
+        const std::string bucket = path_.bucket();
+        const std::string key = path_.key();
         const std::string upload_id = guard_->upload_id();
         part_number_++;
         const int pn = part_number_;
@@ -980,7 +944,7 @@ private:
             auto &impl = backend_->impl();
             part_number_++;
             auto cp = upload_part(
-                impl.client, impl.bucket, path_.logical_path(),
+                impl.client, path_.bucket(), path_.key(),
                 guard_->upload_id(), part_number_, active_buffer_.data(), remaining);
             parts_.push_back(std::move(cp));
         }
@@ -997,7 +961,7 @@ private:
 
         auto &impl = backend_->impl();
         complete_multipart_upload(
-            impl.client, impl.bucket, path_.logical_path(),
+            impl.client, path_.bucket(), path_.key(),
             guard_->upload_id(), parts_);
 
         guard_->dismiss(); // success – prevent abort in guard destructor
@@ -1050,8 +1014,8 @@ private:
 std::unique_ptr<std::istream> S3StorageBackend::open_read(const StoragePath &path)
 {
     Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
 
     auto outcome = impl_->client->GetObject(req);
     if (!outcome.IsSuccess())
@@ -1074,8 +1038,8 @@ std::unique_ptr<std::istream> S3StorageBackend::open_read_with_range(
     const StoragePath &path, size_t start, size_t end)
 {
     Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
 
     std::string range = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
     req.SetRange(range);
@@ -1115,8 +1079,8 @@ void S3StorageBackend::put_object(const std::string &local_path, const StoragePa
             "S3StorageBackend::put_object: cannot open " + local_path, -1);
 
     Aws::S3::Model::PutObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
     req.SetBody(body);
 
     auto outcome = impl_->client->PutObject(req);
@@ -1167,8 +1131,8 @@ void S3StorageBackend::upload_file(const std::string &local_path, const StorageP
 
     auto handle = transfer_mgr->UploadFile(
         local_path,
-        impl_->bucket,
-        path.logical_path(),
+        path.bucket(),
+        path.key(),
         "application/octet-stream",
         Aws::Map<Aws::String, Aws::String>());
 
@@ -1205,8 +1169,8 @@ void S3StorageBackend::put_buffer(const StoragePath &path, const char *data, siz
     auto body = Aws::MakeShared<Aws::IOStream>("put_buffer", &streambuf);
 
     Aws::S3::Model::PutObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
     req.SetContentLength(static_cast<long long>(len));
     req.SetBody(body);
 
@@ -1229,8 +1193,8 @@ void S3StorageBackend::download_to_local(const StoragePath &src, const std::stri
     fs::create_directories(fs::path(local_path).parent_path(), ec);
 
     Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(src.logical_path());
+    req.SetBucket(src.bucket());
+    req.SetKey(src.key());
 
     auto outcome = impl_->client->GetObject(req);
     if (!outcome.IsSuccess())
@@ -1258,8 +1222,8 @@ void S3StorageBackend::download_to_local(const StoragePath &src, const std::stri
 void S3StorageBackend::remove(const StoragePath &path)
 {
     Aws::S3::Model::DeleteObjectRequest req;
-    req.SetBucket(impl_->bucket);
-    req.SetKey(path.logical_path());
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
 
     auto outcome = impl_->client->DeleteObject(req);
     if (!outcome.IsSuccess())
@@ -1282,9 +1246,9 @@ void S3StorageBackend::rename(const StoragePath &from, const StoragePath &to)
 {
     // S3 rename = copy + delete.
     Aws::S3::Model::CopyObjectRequest copy_req;
-    copy_req.SetBucket(impl_->bucket);
-    copy_req.SetKey(to.logical_path());
-    copy_req.SetCopySource(impl_->bucket + "/" + from.logical_path());
+    copy_req.SetBucket(to.bucket());
+    copy_req.SetKey(to.key());
+    copy_req.SetCopySource(from.bucket() + "/" + from.key());
 
     auto copy_outcome = impl_->client->CopyObject(copy_req);
     if (!copy_outcome.IsSuccess())
@@ -1312,13 +1276,12 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
     // S3 → S3 (same bucket): server-side copy, instant and free.
     if (dst_backend.is_s3())
     {
-        auto *dst_s3 = static_cast<S3StorageBackend *>(&dst_backend);
-        if (dst_s3->impl_->bucket == impl_->bucket)
+        if (src.bucket() == dst.bucket())
         {
             Aws::S3::Model::CopyObjectRequest req;
-            req.SetBucket(impl_->bucket);
-            req.SetKey(dst.logical_path());
-            req.SetCopySource(impl_->bucket + "/" + src.logical_path());
+            req.SetBucket(dst.bucket());
+            req.SetKey(dst.key());
+            req.SetCopySource(src.bucket() + "/" + src.key());
 
             auto outcome = impl_->client->CopyObject(req);
             if (!outcome.IsSuccess())
@@ -1335,8 +1298,8 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
     // Fall back to download-to-temp-then-upload.
     std::string tmp_dir = config_.local_tmp_dir;
     if (tmp_dir.empty())
-        tmp_dir = "/tmp";
-    std::string tmp_path = tmp_dir + "/s3_copy_" + mangle(src.logical_path());
+        tmp_dir = std::filesystem::temp_directory_path().string();
+    std::string tmp_path = tmp_dir + "/s3_copy_" + mangle(src.key());
 
     download_to_local(src, tmp_path);
     dst_backend.copy_from_local(tmp_path, dst);
@@ -1346,61 +1309,235 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
 }
 
 // ============================================================================
-// Global backend singleton
+// Global storage state: mount table + Local/S3 backend singletons
 // ============================================================================
-namespace
+namespace {
+struct GlobalStorageState {
+    StorageConfig config;
+    std::vector<Mount> mounts; // includes auto tmp mount
+    std::unique_ptr<LocalStorageBackend> local;
+    std::unique_ptr<S3StorageBackend> s3; // null if no S3 mounts
+    bool initialized = false;
+};
+
+GlobalStorageState &global_state()
 {
-    // The backend is stored in a unique_ptr so that init_global_backend can
-    // replace the default local-only instance.
-    StorageBackend &default_local_backend()
-    {
-        static StorageConfig default_cfg;
-        static LocalStorageBackend backend(default_cfg);
-        return backend;
-    }
-
-    StorageBackend *&backend_ptr()
-    {
-        static StorageBackend *ptr = &default_local_backend();
-        return ptr;
-    }
-
-    bool &backend_initialized_flag()
-    {
-        static bool flag = false;
-        return flag;
-    }
-} // anonymous namespace
-
-StorageConfig &global_storage_config()
-{
-    static StorageConfig instance;
-    return instance;
+    static GlobalStorageState state;
+    return state;
 }
 
-StorageBackend &global_storage_backend()
+// The default (pre-init) state: no mounts, local-only.  We still need a
+// LocalStorageBackend instance so resolve_storage() works before init.
+LocalStorageBackend &default_local_backend()
 {
-    return *backend_ptr();
+    static StorageConfig empty_cfg;
+    static LocalStorageBackend backend(empty_cfg);
+    return backend;
+}
+
+// Canonicalise a directory path to a lexically-normal absolute path
+// without a trailing slash, so prefix comparisons are well-defined.
+std::string canonicalise_dir(const std::string &d)
+{
+    std::string result = d.empty() ? std::filesystem::temp_directory_path().string() : d;
+    if (!result.empty() && result.back() == '/')
+        result.pop_back();
+    return result;
+}
+} // anonymous namespace
+
+bool StorageConfig::has_s3() const
+{
+    for (const auto &m : mounts)
+        if (m.kind == Mount::Kind::S3)
+            return true;
+    return !s3_endpoint.empty();
+}
+
+const StorageConfig &global_storage_config()
+{
+    return global_state().config;
 }
 
 void init_global_storage_backend(const StorageConfig &cfg)
 {
-    if (backend_initialized_flag())
-    {
-        throw std::runtime_error(
-            "init_global_backend called more than once");
-    }
-    backend_initialized_flag() = true;
+    auto &s = global_state();
+    if (s.initialized)
+        throw std::runtime_error("init_global_storage_backend called more than once");
 
-    static std::unique_ptr<StorageBackend> configured_backend =
-        cfg.create_backend();
-    backend_ptr() = configured_backend.get();
+    s.config = cfg;
+    s.mounts = cfg.mounts;
+
+    // Default the tmp directory to the system temp dir if not provided.
+    // This ensures local_tmp_dir is never empty downstream.
+    if (s.config.local_tmp_dir.empty())
+        s.config.local_tmp_dir = std::filesystem::temp_directory_path().string();
+
+    // Auto-register the tmp directory as an implicit Local mount so that
+    // temp files written by raw ofstream are always served locally.
+    // The tmp dir is canonicalised to an absolute path; it matches any
+    // logical path that starts with it (i.e. absolute temp file paths).
+    std::string tmp = canonicalise_dir(s.config.local_tmp_dir);
+    if (!tmp.empty())
+    {
+        Mount tmp_mount;
+        tmp_mount.kind = Mount::Kind::Local;
+        tmp_mount.logical_prefix = tmp;
+        tmp_mount.local_root = ""; // absolute paths pass through as-is
+        s.mounts.push_back(std::move(tmp_mount));
+    }
+
+    // Create the Local backend (always).
+    s.local = std::make_unique<LocalStorageBackend>(cfg);
+
+    // Create the S3 backend only if there's at least one S3 mount.
+    bool need_s3 = false;
+    for (const auto &m : s.mounts)
+        if (m.kind == Mount::Kind::S3)
+        {
+            need_s3 = true;
+            break;
+        }
+    if (need_s3)
+        s.s3 = std::make_unique<S3StorageBackend>(cfg);
+    else
+        s.s3.reset();
+
+    s.initialized = true;
 }
 
 void reset_global_storage_backend_for_testing()
 {
-    backend_initialized_flag() = false;
-    backend_ptr() = &default_local_backend();
+    auto &s = global_state();
+    s.initialized = false;
+    s.config = StorageConfig{};
+    s.mounts.clear();
+    s.local.reset();
+    s.s3.reset();
 }
+
+std::string effective_local_tmp_dir()
+{
+    return canonicalise_dir(global_storage_config().local_tmp_dir);
+}
+
+ResolvedPath resolve_storage(const std::string &logical_path)
+{
+    auto &s = global_state();
+
+    // Pre-init fallback: no mounts -> use the default local backend.
+    if (!s.initialized)
+    {
+        StoragePath sp(logical_path);
+        return {default_local_backend(), std::move(sp)};
+    }
+
+    // Longest-prefix match against the mount table.
+    const Mount *best = nullptr;
+    size_t best_len = 0;
+    for (const auto &m : s.mounts)
+    {
+        const std::string &pfx = m.logical_prefix;
+        if (pfx.size() >= best_len &&
+            logical_path.size() >= pfx.size() &&
+            logical_path.compare(0, pfx.size(), pfx) == 0)
+        {
+            best = &m;
+            best_len = pfx.size();
+        }
+    }
+
+    if (best)
+    {
+        if (best->kind == Mount::Kind::Local)
+        {
+            std::string local = (fs::path(best->local_root) / logical_path).string();
+            return {*s.local, StoragePath(std::move(local))};
+        }
+        else
+        {
+            return {*s.s3, StoragePath(best->bucket, logical_path)};
+        }
+    }
+
+    // No mount matched: absolute paths fall back to LocalStorageBackend.
+    if (fs::path(logical_path).is_absolute())
+    {
+        return {*s.local, StoragePath(logical_path)};
+    }
+
+    throw diskann::ANNException(
+        "resolve_storage: no mount matches relative path '" + logical_path +
+            "' and no catch-all mount is registered",
+        -1);
+}
+
+TempFile::TempFile(std::string filename)
+{
+    path_ = effective_local_tmp_dir() + '/' + filename;
+    std::error_code ec;
+    std::filesystem::create_directories(std::filesystem::path(path_).parent_path(), ec);
+}
+
+// ---------------------------------------------------------------------------
+// parse_mount_spec: parse a --roots entry into a Mount.
+// Format: [^<prefix>=]<uri>
+//   ^<prefix>=  -> logical_prefix = <prefix> (stripped of leading ^)
+//   no ^...=    -> catch-all (logical_prefix = "")
+// URI:
+//   s3://<bucket>   -> S3 mount (bucket name only, no key prefix)
+//   file://<dir>    -> Local mount, local_root = <dir>
+//   <dir>           -> Local mount, local_root = <dir> (shorthand)
+// ---------------------------------------------------------------------------
+Mount parse_mount_spec(const std::string &spec)
+{
+    Mount m;
+    std::string uri = spec;
+
+    // Optional ^<prefix>= prefix
+    if (!spec.empty() && spec[0] == '^')
+    {
+        auto eq = spec.find('=');
+        if (eq == std::string::npos)
+            throw diskann::ANNException(
+                "parse_mount_spec: missing '=' in '" + spec + "'", -1);
+        m.logical_prefix = spec.substr(1, eq - 1);
+        uri = spec.substr(eq + 1);
+        if (uri.empty())
+            throw diskann::ANNException(
+                "parse_mount_spec: empty URI in '" + spec + "'", -1);
+    }
+
+    // Parse URI scheme
+    if (uri.compare(0, 5, "s3://") == 0)
+    {
+        m.kind = Mount::Kind::S3;
+        m.bucket = uri.substr(5);
+        if (m.bucket.empty())
+            throw diskann::ANNException(
+                "parse_mount_spec: empty bucket in '" + spec + "'", -1);
+        // Reject bucket names containing '/' (no key prefixes).
+        if (m.bucket.find('/') != std::string::npos)
+            throw diskann::ANNException(
+                "parse_mount_spec: bucket name must not contain '/' in '" + spec + "'", -1);
+    }
+    else if (uri.compare(0, 7, "file://") == 0)
+    {
+        m.kind = Mount::Kind::Local;
+        m.local_root = uri.substr(7);
+        if (m.local_root.empty())
+            throw diskann::ANNException(
+                "parse_mount_spec: empty local_root in '" + spec + "'", -1);
+    }
+    else
+    {
+        // Shorthand: treat as a local directory.
+        m.kind = Mount::Kind::Local;
+        m.local_root = uri;
+    }
+
+    return m;
+}
+
 
 } // namespace diskann

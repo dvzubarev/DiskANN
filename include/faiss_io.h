@@ -20,7 +20,10 @@ class FaissBackendIOWriter : public faiss::IOWriter {
 
 public:
     explicit FaissBackendIOWriter(const std::string& outpath)
-        : stream_(diskann::global_storage_backend().open_write(outpath)) {
+        : stream_([&] {
+              auto rp = diskann::resolve_storage(outpath);
+              return rp.backend.open_write(rp.path);
+          }()) {
         this->name = "BackendIOWriter";
     }
 
@@ -38,7 +41,10 @@ class FaissBackendIOReader : public faiss::IOReader {
 
 public:
     explicit FaissBackendIOReader(const std::string& inpath)
-        : stream_(diskann::global_storage_backend().open_read(inpath)) {
+        : stream_([&] {
+              auto rp = diskann::resolve_storage(inpath);
+              return rp.backend.open_read(rp.path);
+          }()) {
         this->name = "BackendIOReader";
     }
     // Returns number of items read or 0 in case of EOF.

@@ -56,7 +56,8 @@ mmaped_graph_t &mmaped_graph_t::operator=(mmaped_graph_t &&o) noexcept
 
 void mmaped_graph_t::init(const std::string &filename, size_t expected_num_points)
 {
-    auto local_path = global_storage_backend().ensure_local(StoragePath(filename));
+    auto rp = diskann::resolve_storage(filename);
+    auto local_path = rp.backend.ensure_local(rp.path);
 
     int fd = ::open(local_path.c_str(), O_RDONLY);
     if (fd < 0)

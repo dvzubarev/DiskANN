@@ -80,10 +80,10 @@ struct FbinTestFixture
             return;
 
         if (kind == BackendKind::S3) {
-            auto& backend = diskann::global_storage_backend();
-            if (backend.is_s3()) {
-                try { backend.remove(diskann::StoragePath(current_path)); } catch (...) {}
-            }
+            try {
+                auto rp = diskann::resolve_storage(current_path);
+                rp.backend.remove(rp.path);
+            } catch (...) {}
         } else {
             std::remove(current_path.c_str());
             std::filesystem::remove(std::filesystem::path(current_path).parent_path());
@@ -102,7 +102,8 @@ struct FbinTestFixture
 
         if (k == BackendKind::S3) {
             diskann::StorageConfig cfg;
-            cfg.s3_bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
+            cfg.mounts.push_back(diskann::parse_mount_spec(
+                "s3://" + minio_helpers::get_env("S3_BUCKET", "diskann-test")));
             cfg.s3_endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
             cfg.s3_region = "us-east-1";
             cfg.s3_access_key = "minioadmin";
@@ -305,8 +306,7 @@ BOOST_DATA_TEST_CASE_F(FbinTestFixture, test_ensure_local_with_npts, backend_dat
     BOOST_TEST(static_cast<size_t>(rows) == total_npts);
 
     // File size reflects the actual downloaded prefix.
-    auto& backend = diskann::global_storage_backend();
-    if (backend.is_s3())
+    if (diskann::resolve_storage(path).backend.is_s3())
     {
         // Only 10 points' worth of data was downloaded.
         size_t expected_size = 8 + 10 * dim * sizeof(float);

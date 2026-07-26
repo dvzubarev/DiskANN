@@ -102,22 +102,28 @@ struct DiskIndexE2EFixture
 
         // Local: default backend is a LocalStorageBackend, no init required.
         std::string base = "/tmp/diskann_e2e_" + std::to_string(std::rand());
-        fs::create_directories(base);
+        // The name is deterministic (std::rand() without srand), so a prior
+        // crashed run may have left stale files. Clean slate.
+        std::error_code ec;
+        fs::remove_all(base, ec);
+        fs::create_directories(base, ec);
         scratch_dir = base;
-        // NOTE: base_location (--base_location / local_root) is exercised via
-        // the CLI apps; the e2e test uses absolute per-step sub-directories so
-        // that legacy raw-fstream code paths (e.g. partition.cpp shard files)
-        // that are not yet backend-aware keep working. The artifact *routing*
-        // (index_artifacts_t input prefixes) — the core of the refactor — is
-        // what this test exercises.
+
+        // Register a catch-all local mount so that all relative paths
+        // (artifact prefixes like "index", data paths like "data/base.u8bin")
+        // resolve under scratch_dir — mirroring how S3 keys are relative to
+        // the bucket. Absolute paths (e.g. DISKANN_SIFT_UINT8_DIR) pass through.
+        diskann::StorageConfig cfg;
+        cfg.mounts.push_back(diskann::parse_mount_spec("^=file://" + scratch_dir));
+        diskann::init_global_storage_backend(cfg);
     }
 
     bool should_skip() const { return kind == BackendKind::S3; }
 
-    // Logical index path prefix. Each build step writes into its own
-    // sub-directory under it (e.g. `<scratch>/index/train_codec/`), wired
-    // together via index_artifacts_t.
-    std::string index_path_prefix() const { return scratch_dir + "/index"; }
+    // Logical index path prefix: relative to the backend's base (local_root /
+    // S3 bucket). Each build step writes into its own sub-directory under it
+    // (e.g. `index/train_codec/`), wired together via index_artifacts_t.
+    std::string index_path_prefix() const { return "index"; }
 };
 
 // ===========================================================================
@@ -705,7 +711,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, bac
     if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
 
     // Generate the synthetic dataset into a sub-directory of the scratch dir.
-    std::string data_dir = scratch_dir + "/data";
+    std::string data_dir = "data";
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="
@@ -758,7 +764,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_fais
     setup(bk);
     if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
 
-    std::string data_dir = scratch_dir + "/data";
+    std::string data_dir = "data";
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="
@@ -820,7 +826,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     setup(bk);
     if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
 
-    std::string data_dir = scratch_dir + "/data";
+    std::string data_dir = "data";
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="

@@ -64,7 +64,8 @@ inline bool file_exists(const std::string &name)
 {
     if (name.empty())
         return false;
-    return diskann::global_storage_backend().exists(diskann::StoragePath(name));
+    auto rp = diskann::resolve_storage(name);
+    return rp.backend.exists(rp.path);
 }
 
 inline void open_file_to_write(std::ofstream &writer, const std::string &filename)
@@ -93,8 +94,9 @@ inline size_t get_file_size(const std::string &fname)
 {
     if (fname.empty())
         return 0;
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(fname);
+    auto rp = diskann::resolve_storage(fname);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
     if (!backend.exists(sp))
     {
         diskann::cerr << "Could not open file: " << fname << std::endl;
@@ -107,12 +109,21 @@ inline int delete_file(const std::string &fileName)
 {
     if (fileName.empty())
         return 0;
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(fileName);
+    auto rp = diskann::resolve_storage(fileName);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
     if (backend.exists(sp))
     {
         backend.remove(sp);
     }
+    return 0;
+}
+inline int rename_file(const std::string &from, const std::string& to)
+{
+    if (from.empty() or to.empty())
+        return 0;
+    auto rp = diskann::resolve_storage(from);
+    rp.backend.rename(rp.path, diskann::resolve_storage(to).path);
     return 0;
 }
 
@@ -273,8 +284,9 @@ inline void GenRandom(std::mt19937 &rng, unsigned *addr, unsigned size, unsigned
 // get_bin_metadata functions START
 inline void get_bin_metadata(const std::string &bin_file, size_t &nrows, size_t &ncols, size_t offset = 0)
 {
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(bin_file);
+    auto rp = diskann::resolve_storage(bin_file);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
     auto stream = backend.open_read_with_range(sp, offset, offset + 7);
     uint32_t npts32, ndims32;
     stream->read(reinterpret_cast<char*>(&npts32), 4);
@@ -361,8 +373,9 @@ template <typename T> DISKANN_DLLEXPORT void read_value(AlignedFileReader &reade
 template <typename T>
 inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t &dim, size_t offset = 0, size_t limit = 0)
 {
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(bin_file);
+    auto rp = diskann::resolve_storage(bin_file);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
 
     diskann::cout << "Reading bin file " << bin_file.c_str() << " ..." << std::endl;
 
@@ -406,7 +419,7 @@ inline void wait_for_keystroke()
 inline void load_truthset(const std::string &bin_file, uint32_t *&ids, float *&dists, size_t &npts, size_t &dim)
 {
     size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream reader(bin_file, read_blk_size);
+    cached_ifstream reader(diskann::ensure_local_path(bin_file), read_blk_size);
     diskann::cout << "Reading truthset file " << bin_file.c_str() << " ..." << std::endl;
     size_t actual_file_size = reader.get_file_size();
 
@@ -456,7 +469,7 @@ inline void prune_truthset_for_range(const std::string &bin_file, float range,
                                      std::vector<std::vector<uint32_t>> &groundtruth, size_t &npts)
 {
     size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream reader(bin_file, read_blk_size);
+    cached_ifstream reader(diskann::ensure_local_path(bin_file), read_blk_size);
     diskann::cout << "Reading truthset file " << bin_file.c_str() << "... " << std::endl;
     size_t actual_file_size = reader.get_file_size();
 
@@ -522,7 +535,7 @@ inline void load_range_truthset(const std::string &bin_file, std::vector<std::ve
                                 uint64_t &gt_num)
 {
     size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream reader(bin_file, read_blk_size);
+    cached_ifstream reader(diskann::ensure_local_path(bin_file), read_blk_size);
     diskann::cout << "Reading truthset file " << bin_file.c_str() << "... " << std::flush;
     size_t actual_file_size = reader.get_file_size();
 
@@ -583,8 +596,9 @@ inline void load_bin(MemoryMappedFiles &files, const std::string &bin_file, std:
 
 inline void copy_file(const std::string &in_file, const std::string &out_file)
 {
-    auto &backend = diskann::global_storage_backend();
-    backend.copy(diskann::StoragePath(in_file), backend, diskann::StoragePath(out_file));
+    auto src_rp = diskann::resolve_storage(in_file);
+    auto dst_rp = diskann::resolve_storage(out_file);
+    src_rp.backend.copy(src_rp.path, dst_rp.backend, dst_rp.path);
 }
 
 DISKANN_DLLEXPORT double calculate_recall(unsigned num_queries, unsigned *gold_std, float *gs_dist, unsigned dim_gs,
@@ -631,14 +645,14 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
 }
 inline std::unique_ptr<std::ostream>open_writer(const std::string &filename)
 {
-    auto &backend = diskann::global_storage_backend();
-    return backend.open_write(diskann::StoragePath(filename));
+    auto rp = diskann::resolve_storage(filename);
+    return rp.backend.open_write(rp.path);
 }
 
 inline std::unique_ptr<std::istream>open_reader(const std::string &filename)
 {
-    auto &backend = diskann::global_storage_backend();
-    return backend.open_read(diskann::StoragePath(filename));
+    auto rp = diskann::resolve_storage(filename);
+    return rp.backend.open_read(rp.path);
 }
 
 template <typename T>
@@ -650,8 +664,8 @@ inline size_t bin_file_size_estimate(size_t npts, size_t ndims)
 template <typename T>
 inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims)
 {
-    auto &backend = diskann::global_storage_backend();
-    auto writer = backend.open_write(diskann::StoragePath(filename));
+    auto rp = diskann::resolve_storage(filename);
+    auto writer = rp.backend.open_write(rp.path);
 
     size_t bytes_written = bin_file_size_estimate<T>(npts, ndims);
 
@@ -739,8 +753,9 @@ inline void load_aligned_bin(MemoryMappedFiles &files, const std::string &bin_fi
 template <typename T>
 inline void load_aligned_bin(const std::string &bin_file, T *&data, size_t &npts, size_t &dim, size_t &rounded_dim)
 {
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(bin_file);
+    auto rp = diskann::resolve_storage(bin_file);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
 
     diskann::cout << "Reading (with alignment) bin file " << bin_file << " ..." << std::flush;
 
@@ -875,8 +890,8 @@ template <typename T>
 inline size_t save_data_in_base_dimensions(const std::string &filename, T *data, size_t npts, size_t ndims,
                                            size_t aligned_dim)
 {
-    auto &backend = diskann::global_storage_backend();
-    auto writer = backend.open_write(diskann::StoragePath(filename));
+    auto rp = diskann::resolve_storage(filename);
+    auto writer = rp.backend.open_write(rp.path);
 
     size_t data_bytes = npts * ndims * sizeof(T);
     size_t bytes_written = 2 * sizeof(uint32_t) + data_bytes;
@@ -904,8 +919,9 @@ inline void copy_aligned_data_from_file(const char *bin_file, T *&data, size_t &
                                     __FILE__, __LINE__);
     }
 
-    auto &backend = diskann::global_storage_backend();
-    diskann::StoragePath sp(bin_file);
+    auto rp = diskann::resolve_storage(bin_file);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
 
     // Read header (npts + dim) at the given byte offset
     auto header_stream = backend.open_read_with_range(sp, offset, offset + 7);

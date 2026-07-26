@@ -81,11 +81,11 @@ BOOST_AUTO_TEST_CASE(test_exists, * utf::precondition(RequireMinio()))
 {
     auto &b = *backend;
 
-    BOOST_TEST(!b.exists(diskann::StoragePath("nonexistent/object.bin")));
+    BOOST_TEST(!b.exists(sp("nonexistent/object.bin")));
 
     const std::string key = "exists_test.bin";
-    b.put_buffer(diskann::StoragePath(key), "hello", 5);
-    BOOST_TEST(b.exists(diskann::StoragePath(key)));
+    b.put_buffer(sp(key), "hello", 5);
+    BOOST_TEST(b.exists(sp(key)));
 }
 
 // ---------------------------------------------------------------------------
@@ -97,9 +97,9 @@ BOOST_AUTO_TEST_CASE(test_head_object, * utf::precondition(RequireMinio()))
 
     const std::string key = "head_test.bin";
     std::string content = "this is a test payload for head_object";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == content.size());
     BOOST_TEST(!info.last_modified.empty());
 }
@@ -113,9 +113,9 @@ BOOST_AUTO_TEST_CASE(test_put_buffer_and_read, * utf::precondition(RequireMinio(
 
     const std::string key = "roundtrip.bin";
     std::string content = "Round-trip test data!";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -130,9 +130,9 @@ BOOST_AUTO_TEST_CASE(test_open_read_with_range, * utf::precondition(RequireMinio
 
     const std::string key = "range_test.bin";
     std::string content = "0123456789ABCDEF";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
-    auto stream = b.open_read_with_range(diskann::StoragePath(key), 4, 9);
+    auto stream = b.open_read_with_range(sp(key), 4, 9);
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == "456789");
@@ -152,12 +152,12 @@ BOOST_AUTO_TEST_CASE(test_copy_from_local, * utf::precondition(RequireMinio()))
         ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    b.copy_from_local(tmp_path, diskann::StoragePath("copied_local.bin"));
+    b.copy_from_local(tmp_path, sp("copied_local.bin"));
 
-    auto info = b.head_object(diskann::StoragePath("copied_local.bin"));
+    auto info = b.head_object(sp("copied_local.bin"));
     BOOST_TEST(info.size == content.size());
 
-    auto stream = b.open_read(diskann::StoragePath("copied_local.bin"));
+    auto stream = b.open_read(sp("copied_local.bin"));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -175,10 +175,10 @@ BOOST_AUTO_TEST_CASE(test_download_to_local, * utf::precondition(RequireMinio())
 
     const std::string key = "download_me.bin";
     std::string content = "data to download";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
     std::string local_path = "/tmp/diskann_test_downloaded.bin";
-    b.download_to_local(diskann::StoragePath(key), local_path);
+    b.download_to_local(sp(key), local_path);
 
     std::ifstream ifs(local_path, std::ios::binary);
     std::string read_back((std::istreambuf_iterator<char>(ifs)),
@@ -197,13 +197,13 @@ BOOST_AUTO_TEST_CASE(test_remove, * utf::precondition(RequireMinio()))
     auto &b = *backend;
 
     const std::string key = "delete_me.bin";
-    b.put_buffer(diskann::StoragePath(key), "delete me", 9);
-    BOOST_TEST(b.exists(diskann::StoragePath(key)));
+    b.put_buffer(sp(key), "delete me", 9);
+    BOOST_TEST(b.exists(sp(key)));
 
-    b.remove(diskann::StoragePath(key));
-    BOOST_TEST(!b.exists(diskann::StoragePath(key)));
+    b.remove(sp(key));
+    BOOST_TEST(!b.exists(sp(key)));
 
-    b.remove(diskann::StoragePath("already_gone.bin"));
+    b.remove(sp("already_gone.bin"));
     BOOST_TEST(true);
 }
 
@@ -218,13 +218,13 @@ BOOST_AUTO_TEST_CASE(test_rename, * utf::precondition(RequireMinio()))
     const std::string dst_key = "rename_dst.bin";
     std::string content = "rename test content";
 
-    b.put_buffer(diskann::StoragePath(src_key), content.data(), content.size());
-    b.rename(diskann::StoragePath(src_key), diskann::StoragePath(dst_key));
+    b.put_buffer(sp(src_key), content.data(), content.size());
+    b.rename(sp(src_key), sp(dst_key));
 
-    BOOST_TEST(!b.exists(diskann::StoragePath(src_key)));
-    BOOST_TEST(b.exists(diskann::StoragePath(dst_key)));
+    BOOST_TEST(!b.exists(sp(src_key)));
+    BOOST_TEST(b.exists(sp(dst_key)));
 
-    auto stream = b.open_read(diskann::StoragePath(dst_key));
+    auto stream = b.open_read(sp(dst_key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -239,14 +239,14 @@ BOOST_AUTO_TEST_CASE(test_ensure_local, * utf::precondition(RequireMinio()))
 
     const std::string key = "cache_me.bin";
     std::string content = "cached content";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
     // Clean cache first
     std::error_code ec;
     std::filesystem::remove_all("/tmp/diskann_test_cache", ec);
     std::filesystem::create_directories("/tmp/diskann_test_cache", ec);
 
-    std::string local = b.ensure_local(diskann::StoragePath(key));
+    std::string local = b.ensure_local(sp(key));
     BOOST_TEST(std::filesystem::exists(local, ec));
 
     std::ifstream ifs(local, std::ios::binary);
@@ -255,7 +255,7 @@ BOOST_AUTO_TEST_CASE(test_ensure_local, * utf::precondition(RequireMinio()))
     BOOST_TEST(read_back == content);
 
     // Second call returns same cached file
-    std::string local2 = b.ensure_local(diskann::StoragePath(key));
+    std::string local2 = b.ensure_local(sp(key));
     BOOST_TEST(local == local2);
 }
 
@@ -270,13 +270,13 @@ BOOST_AUTO_TEST_CASE(test_open_write, * utf::precondition(RequireMinio()))
     std::string content = "streamed content via open_write";
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
         os->flush();
         // S3OutputStream destructor uploads the buffered content to S3.
     }
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -291,12 +291,12 @@ BOOST_AUTO_TEST_CASE(test_copy, * utf::precondition(RequireMinio()))
 
     const std::string key = "copy_source.bin";
     std::string content = "copy test content";
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
     diskann::StorageConfig local_cfg;
     diskann::LocalStorageBackend local_backend(local_cfg);
 
-    b.copy(diskann::StoragePath(key), local_backend,
+    b.copy(sp(key), local_backend,
            diskann::StoragePath("/tmp/diskann_copy_dest.bin"));
 
     auto info = local_backend.head_object(
@@ -318,12 +318,12 @@ BOOST_AUTO_TEST_CASE(test_large_object, * utf::precondition(RequireMinio()))
     const size_t size = 10 * 1024 * 1024;
 
     std::string content = make_random_content(size);
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
+    b.put_buffer(sp(key), content.data(), content.size());
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -350,8 +350,8 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_stale, * utf::precondition(RequireM
     std::filesystem::create_directories("/tmp/diskann_test_cache", ec);
 
     // Upload v1, ensure_local to populate cache + meta
-    b.put_buffer(diskann::StoragePath(key), content_v1.data(), content_v1.size());
-    std::string local = b.ensure_local(diskann::StoragePath(key));
+    b.put_buffer(sp(key), content_v1.data(), content_v1.size());
+    std::string local = b.ensure_local(sp(key));
     {
         std::ifstream ifs(local, std::ios::binary);
         std::string read_back((std::istreambuf_iterator<char>(ifs)),
@@ -360,10 +360,10 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_stale, * utf::precondition(RequireM
     }
 
     // Replace object on S3 with v2 (same key, different content)
-    b.put_buffer(diskann::StoragePath(key), content_v2.data(), content_v2.size());
+    b.put_buffer(sp(key), content_v2.data(), content_v2.size());
 
     // Second ensure_local should detect staleness via HEAD and re-download
-    std::string local2 = b.ensure_local(diskann::StoragePath(key));
+    std::string local2 = b.ensure_local(sp(key));
     BOOST_TEST(local == local2); // same cache path
 
     {
@@ -390,8 +390,8 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_meta, * utf::precondition(RequireMi
     std::filesystem::remove_all("/tmp/diskann_test_cache", ec);
     std::filesystem::create_directories("/tmp/diskann_test_cache", ec);
 
-    b.put_buffer(diskann::StoragePath(key), content.data(), content.size());
-    std::string local = b.ensure_local(diskann::StoragePath(key));
+    b.put_buffer(sp(key), content.data(), content.size());
+    std::string local = b.ensure_local(sp(key));
 
     // .cache_meta file should exist
     std::string meta_path = local + ".cache_meta";
@@ -408,7 +408,7 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_meta, * utf::precondition(RequireMi
     BOOST_TEST(!cached_mtime.empty());
 
     // Cache hit path should also work (meta is present)
-    std::string local2 = b.ensure_local(diskann::StoragePath(key));
+    std::string local2 = b.ensure_local(sp(key));
     BOOST_TEST(local == local2);
 }
 
@@ -425,23 +425,23 @@ BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy, * utf::precondition(RequireMinio()))
     const std::string dst_key = "s3copy_dst.bin";
     std::string content = "server-side copy test content";
 
-    b.put_buffer(diskann::StoragePath(src_key), content.data(), content.size());
+    b.put_buffer(sp(src_key), content.data(), content.size());
 
     // Copy to a different key in the same S3 backend
-    b.copy(diskann::StoragePath(src_key), b, diskann::StoragePath(dst_key));
+    b.copy(sp(src_key), b, sp(dst_key));
 
     // Destination exists with correct content
-    BOOST_TEST(b.exists(diskann::StoragePath(dst_key)));
-    auto info = b.head_object(diskann::StoragePath(dst_key));
+    BOOST_TEST(b.exists(sp(dst_key)));
+    auto info = b.head_object(sp(dst_key));
     BOOST_TEST(info.size == content.size());
 
-    auto stream = b.open_read(diskann::StoragePath(dst_key));
+    auto stream = b.open_read(sp(dst_key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
 
     // Source still exists (copy, not rename)
-    BOOST_TEST(b.exists(diskann::StoragePath(src_key)));
+    BOOST_TEST(b.exists(sp(src_key)));
 }
 
 // ---------------------------------------------------------------------------
@@ -463,13 +463,13 @@ BOOST_AUTO_TEST_CASE(test_small_file_upload, * utf::precondition(RequireMinio())
         ofs.write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    b.upload_file(tmp_path, diskann::StoragePath(key));
+    b.upload_file(tmp_path, sp(key));
 
     // Verify
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == content.size());
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -479,53 +479,44 @@ BOOST_AUTO_TEST_CASE(test_small_file_upload, * utf::precondition(RequireMinio())
 }
 
 // ---------------------------------------------------------------------------
-// 17. S3→S3 copy across backends with different buckets: server-side copy
-//     should be used when buckets match; cross-bucket falls back to
-//     download-temp-upload.
+// 17. S3→S3 copy across buckets (same backend, different StoragePath buckets):
+//     cross-bucket falls back to download-temp-upload (server-side copy only
+//     fires when src.bucket() == dst.bucket()).
 // ---------------------------------------------------------------------------
 BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy_cross_bucket, * utf::precondition(RequireMinio()))
 {
     auto &b = *backend;
 
-    // Create a second backend with a different bucket name
     std::string endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
-
-    diskann::StorageConfig cfg2;
-    cfg2.s3_bucket = "diskann-test-alt";
-    cfg2.s3_endpoint = endpoint;
-    cfg2.s3_region = "us-east-1";
-    cfg2.s3_access_key = "minioadmin";
-    cfg2.s3_secret_key = "minioadmin";
-    cfg2.local_tmp_dir = "/tmp";
+    const std::string alt_bucket = "diskann-test-alt";
 
     // Ensure alt bucket exists
     {
-        ensure_bucket("diskann-test-alt", endpoint);
+        ensure_bucket(alt_bucket, endpoint);
     }
-
-    auto b2 = std::make_unique<diskann::S3StorageBackend>(cfg2);
 
     const std::string src_key = "cross_bucket_src.bin";
     const std::string dst_key = "cross_bucket_dst.bin";
     std::string content = "cross-bucket copy test content";
 
-    b.put_buffer(diskann::StoragePath(src_key), content.data(), content.size());
+    b.put_buffer(sp(src_key), content.data(), content.size());
 
-    // Copy from b (diskann-test) to b2 (diskann-test-alt)
-    b.copy(diskann::StoragePath(src_key), *b2, diskann::StoragePath(dst_key));
+    // Copy from default bucket to alt bucket (same backend, different StoragePaths)
+    diskann::StoragePath dst_sp(alt_bucket, dst_key);
+    b.copy(sp(src_key), b, dst_sp);
 
     // Destination exists in alt bucket with correct content
-    BOOST_TEST(b2->exists(diskann::StoragePath(dst_key)));
-    auto info = b2->head_object(diskann::StoragePath(dst_key));
+    BOOST_TEST(b.exists(dst_sp));
+    auto info = b.head_object(dst_sp);
     BOOST_TEST(info.size == content.size());
 
-    auto stream = b2->open_read(diskann::StoragePath(dst_key));
+    auto stream = b.open_read(dst_sp);
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
 
     // Cleanup
-    b2->remove(diskann::StoragePath(dst_key));
+    b.remove(dst_sp);
 }
 
 BOOST_AUTO_TEST_SUITE_END()
@@ -545,12 +536,12 @@ BOOST_AUTO_TEST_CASE(test_stream_empty, * utf::precondition(RequireMinio()))
     const std::string key = "stream_empty.bin";
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         // Write nothing.
     }
 
     // Object should NOT exist (no S3 API calls for empty stream).
-    BOOST_TEST(!b.exists(diskann::StoragePath(key)));
+    BOOST_TEST(!b.exists(sp(key)));
 }
 
 // ---------------------------------------------------------------------------
@@ -564,14 +555,14 @@ BOOST_AUTO_TEST_CASE(test_stream_micro, * utf::precondition(RequireMinio()))
     std::string content = "hello";
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         *os<<content;
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == content.size());
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -586,15 +577,15 @@ BOOST_AUTO_TEST_CASE(test_stream_single_byte, * utf::precondition(RequireMinio()
     const std::string key = "stream_one_byte.bin";
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         char c = 'X';
         os->write(&c, 1);
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == 1u);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == "X");
@@ -613,14 +604,14 @@ BOOST_AUTO_TEST_CASE(test_stream_exact_5mib, * utf::precondition(RequireMinio())
     std::string content = make_random_content(size);
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -642,14 +633,14 @@ BOOST_AUTO_TEST_CASE(test_stream_5mib_plus_one, * utf::precondition(RequireMinio
     std::string content = make_random_content(size);
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -669,14 +660,14 @@ BOOST_AUTO_TEST_CASE(test_stream_exact_10mib, * utf::precondition(RequireMinio()
     std::string content = make_random_content(size);
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -696,14 +687,14 @@ BOOST_AUTO_TEST_CASE(test_stream_15mib, * utf::precondition(RequireMinio()))
     std::string content = make_random_content(size);
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -725,7 +716,7 @@ BOOST_AUTO_TEST_CASE(test_stream_many_small_writes, * utf::precondition(RequireM
     // Build expected content from many small writes.
     std::string expected;
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         for (int i = 0; i < 1000; i++)
         {
             std::string chunk = "chunk_" + std::to_string(i) + "|";
@@ -734,10 +725,10 @@ BOOST_AUTO_TEST_CASE(test_stream_many_small_writes, * utf::precondition(RequireM
         }
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == expected.size());
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == expected);
@@ -759,7 +750,7 @@ BOOST_AUTO_TEST_CASE(test_stream_small_writes_cross_part_boundary, * utf::precon
 
     std::string expected;
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         size_t written = 0;
         while (written < total)
         {
@@ -770,10 +761,10 @@ BOOST_AUTO_TEST_CASE(test_stream_small_writes_cross_part_boundary, * utf::precon
         }
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == total);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == total);
@@ -792,14 +783,14 @@ BOOST_AUTO_TEST_CASE(test_stream_just_under_5mib, * utf::precondition(RequireMin
     std::string content = make_random_content(size);
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == size);
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == size);
@@ -817,7 +808,7 @@ BOOST_AUTO_TEST_CASE(test_stream_putc, * utf::precondition(RequireMinio()))
 
     std::string expected;
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         for (char c = 'A'; c <= 'Z'; c++)
         {
             os->put(c);
@@ -825,7 +816,7 @@ BOOST_AUTO_TEST_CASE(test_stream_putc, * utf::precondition(RequireMinio()))
         }
     }
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == expected);
@@ -842,14 +833,14 @@ BOOST_AUTO_TEST_CASE(test_stream_flush_noop, * utf::precondition(RequireMinio())
     std::string content = "flush test data";
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         os->write(content.data(), static_cast<std::streamsize>(content.size()));
         os->flush(); // Should be a no-op
         // Still in scope, destructor hasn't run yet.
     }
     // Now destructor has run, data should be on S3.
 
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back == content);
@@ -872,16 +863,16 @@ BOOST_AUTO_TEST_CASE(test_stream_1mib_writes, * utf::precondition(RequireMinio()
         chunks.push_back(make_random_content(chunk_size));
 
     {
-        auto os = b.open_write(diskann::StoragePath(key));
+        auto os = b.open_write(sp(key));
         for (const auto &chunk : chunks)
             os->write(chunk.data(), static_cast<std::streamsize>(chunk.size()));
     }
 
-    auto info = b.head_object(diskann::StoragePath(key));
+    auto info = b.head_object(sp(key));
     BOOST_TEST(info.size == total);
 
     // Verify content by reading back and comparing chunk by chunk.
-    auto stream = b.open_read(diskann::StoragePath(key));
+    auto stream = b.open_read(sp(key));
     std::string read_back((std::istreambuf_iterator<char>(*stream)),
                           std::istreambuf_iterator<char>());
     BOOST_TEST(read_back.size() == total);
@@ -902,7 +893,7 @@ BOOST_AUTO_TEST_CASE(test_stream_seekp_throws, * utf::precondition(RequireMinio(
     auto &b = *backend;
     const std::string key = "stream_seekp.bin";
 
-    auto os = b.open_write(diskann::StoragePath(key));
+    auto os = b.open_write(sp(key));
     os->write("data", 4);
 
     // seekp should throw because S3 write streams are sequential-only.

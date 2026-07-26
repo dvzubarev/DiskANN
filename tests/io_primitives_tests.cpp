@@ -77,10 +77,10 @@ struct BackendFixture
             return;
 
         if (kind == BackendKind::S3) {
-            auto& backend = diskann::global_storage_backend();
-            if (backend.is_s3()) {
-                try { backend.remove(diskann::StoragePath(current_path)); } catch (...) {}
-            }
+            try {
+                auto rp = diskann::resolve_storage(current_path);
+                rp.backend.remove(rp.path);
+            } catch (...) {}
         } else {
             std::remove(current_path.c_str());
             std::filesystem::remove(std::filesystem::path(current_path).parent_path());
@@ -99,7 +99,8 @@ struct BackendFixture
 
         if (k == BackendKind::S3) {
             diskann::StorageConfig cfg;
-            cfg.s3_bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
+            cfg.mounts.push_back(diskann::parse_mount_spec(
+                "s3://" + minio_helpers::get_env("S3_BUCKET", "diskann-test")));
             cfg.s3_endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
             cfg.s3_region = "us-east-1";
             cfg.s3_access_key = "minioadmin";
@@ -167,8 +168,8 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_file_exists, backend_dataset, bk)
     BOOST_TEST(!file_exists(path));
 
     if (kind == BackendKind::S3) {
-        diskann::global_storage_backend().put_buffer(
-            diskann::StoragePath(path), "hello", 5);
+        auto rp = diskann::resolve_storage(path);
+        rp.backend.put_buffer(rp.path, "hello", 5);
     } else {
         std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
         ofs.write("hello", 5);
@@ -294,7 +295,8 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_load_with_offset, backend_dataset, b
 
     // Section 0 occupies: 8 + npts0*dim0*sizeof(float)
     {
-        auto writer = diskann::global_storage_backend().open_write(diskann::StoragePath(path));
+        auto rp0 = diskann::resolve_storage(path);
+        auto writer = rp0.backend.open_write(rp0.path);
         writer->write((char*)&npts0, 4);
         writer->write((char*)&dim0, 4);
         writer->write((char*)data0.data(), npts0 * dim0 * sizeof(float));
@@ -451,7 +453,8 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_file, backend_dataset, bk)
 
     // Clean up destination
     if (kind == BackendKind::S3) {
-        diskann::global_storage_backend().remove(diskann::StoragePath(dst_path));
+        auto rp = diskann::resolve_storage(dst_path);
+        rp.backend.remove(rp.path);
     } else {
         std::remove(dst_path.c_str());
     }
@@ -631,7 +634,8 @@ BOOST_DATA_TEST_CASE_F(BackendFixture, test_copy_aligned_data_from_file_offset, 
 
     // Write both sections back-to-back using backend
     {
-        auto writer = diskann::global_storage_backend().open_write(diskann::StoragePath(path));
+        auto rp2 = diskann::resolve_storage(path);
+        auto writer = rp2.backend.open_write(rp2.path);
         int npts0_i32 = (int)npts0, dim0_i32 = (int)dim0;
         writer->write((char*)&npts0_i32, sizeof(int));
         writer->write((char*)&dim0_i32, sizeof(int));

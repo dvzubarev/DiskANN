@@ -229,7 +229,7 @@ void prepend_starters(float* center_vecs, size_t centers_num, uint32_t dim,
                       const std::string& out_data_file)
 {
     constexpr size_t read_blk_size = 64 * 1024 * 1024;
-    cached_ifstream base_reader(data_file_to_use, read_blk_size);
+    cached_ifstream base_reader(diskann::ensure_local_path(data_file_to_use), read_blk_size);
     cached_ofstream base_writer(out_data_file, read_blk_size);
     uint32_t basenpts;
     uint32_t basedim;

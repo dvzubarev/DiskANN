@@ -20,8 +20,9 @@ namespace diskann{
 // ---------------------------------------------------------------------------
 std::string ensure_local_fbin(const std::string &path, size_t req_npts)
 {
-    auto &backend = global_storage_backend();
-    StoragePath sp(path);
+    auto rp = diskann::resolve_storage(path);
+    auto &backend = rp.backend;
+    auto &sp = rp.path;
 
     // Read the remote header (npts + dim).
     auto header_stream = backend.open_read_with_range(sp, 0, 7);
@@ -175,7 +176,8 @@ std::unique_ptr<cached_ifstream> open_cached_ifstream(const fbin_file_t& data_fi
     if (data_file.num_points < data_file.num_points_total_) {
         local_path = ensure_local_fbin(data_file.path, data_file.num_points);
     } else {
-        local_path = global_storage_backend().ensure_local(StoragePath(data_file.path));
+        auto rp = diskann::resolve_storage(data_file.path);
+        local_path = rp.backend.ensure_local(rp.path);
     }
 
     auto preader = std::make_unique<cached_ifstream>(local_path, read_blk_size);

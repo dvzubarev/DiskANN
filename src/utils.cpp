@@ -96,9 +96,10 @@ void block_convert(std::ostream &writr, std::istream &readr, float *read_buf, si
 
 void normalize_data_file(const std::string &inFileName, const std::string &outFileName, size_t points_limit)
 {
-    auto &backend = diskann::global_storage_backend();
-    auto readr = backend.open_read(StoragePath{inFileName});
-    auto writr = backend.open_write(StoragePath{outFileName});
+    auto rp = diskann::resolve_storage(inFileName);
+    auto readr = rp.backend.open_read(rp.path);
+    auto wp = diskann::resolve_storage(outFileName);
+    auto writr = wp.backend.open_write(wp.path);
 
     int npts_s32, ndims_s32;
     readr->read((char *)&npts_s32, sizeof(int32_t));

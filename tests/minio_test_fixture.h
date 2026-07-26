@@ -38,6 +38,7 @@
 #include <boost/process.hpp>
 #include <boost/process/v1/search_path.hpp>
 
+#include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/s3/S3Client.h>
@@ -86,13 +87,17 @@ inline int find_free_port()
 
 inline void ensure_bucket(const std::string &bucket, const std::string &endpoint)
 {
-    diskann::StorageConfig tmp_cfg;
-    tmp_cfg.s3_bucket = bucket;
-    tmp_cfg.s3_endpoint = endpoint;
-    tmp_cfg.s3_region = "us-east-1";
-    tmp_cfg.s3_access_key = "minioadmin";
-    tmp_cfg.s3_secret_key = "minioadmin";
-    auto tmp = std::make_unique<diskann::S3StorageBackend>(tmp_cfg);
+    // Aws::InitAPI must be called before any AWS SDK object is created.
+    // S3StorageBackend normally does this, but ensure_bucket may run
+    // before any backend exists.
+    static bool s_aws_initialized = false;
+    if (!s_aws_initialized)
+    {
+        Aws::SDKOptions opts;
+        opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
+        Aws::InitAPI(opts);
+        s_aws_initialized = true;
+    }
 
     Aws::S3::S3ClientConfiguration s3cfg;
     s3cfg.region = "us-east-1";
@@ -277,6 +282,7 @@ struct GlobalMinioFixture
 struct MinioFixture
 {
     std::unique_ptr<diskann::S3StorageBackend> backend;
+    std::string bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
     bool skip = false;
 
     MinioFixture()
@@ -290,7 +296,6 @@ struct MinioFixture
         std::string endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
 
         diskann::StorageConfig cfg;
-        cfg.s3_bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
         cfg.s3_endpoint = endpoint;
         cfg.s3_region = "us-east-1";
         cfg.s3_access_key = "minioadmin";
@@ -300,5 +305,11 @@ struct MinioFixture
         cfg.local_tmp_dir = "/tmp";
 
         backend = std::make_unique<diskann::S3StorageBackend>(cfg);
+    }
+
+    // Build an S3 StoragePath (bucket + key) for the default test bucket.
+    diskann::StoragePath sp(const std::string &key) const
+    {
+        return diskann::StoragePath(bucket, key);
     }
 };

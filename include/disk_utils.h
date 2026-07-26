@@ -81,6 +81,7 @@ DISKANN_DLLEXPORT int merge_shards(const std::string &vamana_prefix, const std::
 /// merge (WM_PARTITION_MERGE) phases.
 DISKANN_DLLEXPORT size_t count_partitions(const std::string &merged_index_prefix);
 
+
 DISKANN_DLLEXPORT void extract_shard_labels(const std::string &in_label_file, const std::string &shard_ids_bin,
                                             const std::string &shard_label_file);
 

@@ -9,6 +9,7 @@
 #include "pq_flash_index.h"
 #include "cosine_similarity.h"
 #include "in_mem_data_store.h"
+#include "faiss_io.h"
 
 #include <faiss/index_io.h>
 #include <faiss/IndexNeuralNetCodec.h>
@@ -879,8 +880,9 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 
     if (file_exists(faiss_mcq_meta_file)){
         //we use faiss index for compressed vectors
+        FaissBackendIOReader reader(compressed_filepath);
         std::unique_ptr<faiss::Index> index;
-        index.reset(faiss::read_index(compressed_filepath));
+        index.reset(faiss::read_index(&reader));
         if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index.get())) {
             this->_faiss_storage.reset(flat_codes_index);
             this->_num_points = _faiss_storage->ntotal;
@@ -1126,8 +1128,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     // the storage backend (local_root join for local, cache download for S3).
     // Backend-aware calls (file_exists / load_bin) keep using the logical
     // `_disk_index_file`.
-    std::string disk_index_local = diskann::global_storage_backend().ensure_local(
-        diskann::StoragePath(_disk_index_file));
+    auto rp = diskann::resolve_storage(_disk_index_file);
+    std::string disk_index_local = rp.backend.ensure_local(rp.path);
     std::ifstream index_metadata(disk_index_local, std::ios::binary);
 #endif
 

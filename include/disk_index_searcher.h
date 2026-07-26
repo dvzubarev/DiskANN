@@ -71,6 +71,15 @@ struct search_disk_extra_opts
 
     std::vector<uint32_t> SLvec;
     std::string base_path;
+
+    // Storage configuration (same shape as disk_builder_extra_opts_t)
+    std::vector<std::string> roots;
+    std::string s3_endpoint;
+    std::string s3_region = "us-east-1";
+    std::string s3_access_key;
+    std::string s3_secret_key;
+    std::string local_cache_dir;
+    std::string local_tmp_dir;
 };
 
 // ===========================================================================

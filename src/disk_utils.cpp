@@ -15,6 +15,7 @@
 #include "omp.h"
 #include "percentile_stats.h"
 #include "partition.h"
+#include "storage_backend.h"
 #include "pq_flash_index.h"
 #include "timer.h"
 #include "tsl/robin_set.h"
@@ -77,7 +78,7 @@ void add_new_file_to_single_index(std::string index_file, std::string new_file)
         throw diskann::ANNException(stream.str(), -1);
     }
 
-    cached_ifstream reader(new_file, read_blk_size);
+    cached_ifstream reader(diskann::ensure_local_path(new_file), read_blk_size);
     size_t fsize = reader.get_file_size();
     if (fsize == 0)
     {
@@ -773,7 +774,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
         std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
-        std::rename(cur_centroid_filepath.c_str(), centroids_file.c_str());
+        rename_file(cur_centroid_filepath, centroids_file);
         did_partition = true;
     }
 
@@ -807,7 +808,10 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             MallocExtension::instance()->ReleaseFreeMemory();
 #endif
 
-            std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
+            // Shard base file is a local temp file (written by raw ofstream in
+            // retrieve_shard_data_from_ids, read back through backend-aware
+            // functions). TempFile auto-removes it at scope exit.
+            diskann::TempFile shard_base_file(merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin");
 
             std::string shard_ids_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
 
@@ -856,7 +860,6 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                 }
             }
 
-            std::remove(shard_base_file.c_str());
         }
         diskann::cout << timer.elapsed_seconds_for_step("building indices on shards") << std::endl;
     }
