@@ -189,91 +189,6 @@ template <typename T, typename TagT, typename LabelT> Index<T, TagT, LabelT>::~I
 }
 
 template <typename T, typename TagT, typename LabelT>
-void Index<T, TagT, LabelT>::init_starters(const T *base_data, size_t num_points){
-
-    diskann::Timer timer;
-
-    // bfKnn requires vectorType == queryType, so we need to match types.
-    // Vectors are centroids (small), queries are data points (large).
-    // Strategy: convert centroids to match data type when needed.
-    const void* base_vecs;
-    faiss::gpu::DistanceDataType data_type;
-    std::unique_ptr<diskann::float16_t[]> fp16_data_buf; // temp buffer for data conversion
-    std::unique_ptr<diskann::float16_t[]> fp16_centers_buf; // temp buffer for center conversion
-
-    if constexpr (std::is_same_v<T, float>) {
-        base_vecs = base_data;
-        data_type = faiss::gpu::DistanceDataType::F32;
-    } else if constexpr (std::is_same_v<T, diskann::float16_t>) {
-        base_vecs = base_data;
-        data_type = faiss::gpu::DistanceDataType::F16;
-    } else if constexpr (std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>) {
-        // bfKnn_tiling doesn't support int8/uint8 directly, convert to float16
-        size_t n = num_points;
-        size_t d = _dim;
-        fp16_data_buf = std::make_unique<diskann::float16_t[]>(n * d);
-        const T* src = base_data;
-        #pragma omp parallel for
-        for (size_t i = 0; i < n * d; i++) {
-            fp16_data_buf[i] = static_cast<diskann::float16_t>(src[i]);
-        }
-        base_vecs = fp16_data_buf.get();
-        data_type = faiss::gpu::DistanceDataType::F16;
-    } else {
-        static_assert(std::is_same_v<T, float> || std::is_same_v<T, diskann::float16_t> ||
-                      std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t>,
-                      "Unsupported data type for init_starters");
-    }
-
-    size_t centers_num, centers_dim;
-    float* center_vecs;
-    std::unique_ptr<float[]> starter_vecs_guard;
-    diskann::load_bin<float>(_starter_centers_path, center_vecs, centers_num, centers_dim);
-    starter_vecs_guard.reset(center_vecs);
-
-    // bfKnn requires vectorType == queryType.
-    // If data is F16, convert centroids from F32 to F16.
-    const void* vectors_ptr = center_vecs;
-    if (data_type == faiss::gpu::DistanceDataType::F16) {
-        fp16_centers_buf = std::make_unique<diskann::float16_t[]>(centers_num * centers_dim);
-        #pragma omp parallel for
-        for (size_t i = 0; i < centers_num * centers_dim; i++) {
-            fp16_centers_buf[i] = static_cast<diskann::float16_t>(center_vecs[i]);
-        }
-        vectors_ptr = fp16_centers_buf.get();
-    }
-
-    std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res = get_faiss_gpu_res();
-
-    auto k = _starters_topk;
-    std::vector<float> dist(k * num_points);
-    _base_centroids.resize(k * num_points);
-
-    faiss::gpu::GpuDistanceParams args;
-    args.k = k;
-    args.dims = centers_dim;
-    args.vectors = vectors_ptr;
-    args.vectorType = data_type;
-    args.numVectors = centers_num;
-    args.queries = base_vecs;
-    args.queryType = data_type;
-    args.numQueries = num_points;
-    args.ignoreOutDistances = true;
-    args.outDistances = dist.data();
-    args.outIndices = _base_centroids.data();
-    args.device = faiss::gpu::getCurrentDevice();
-    size_t vec_limit = 2'000'000'000;
-    size_t query_limit = 7'000'000'000;
-    faiss::gpu::bfKnn_tiling(gpu_res.get(), args, vec_limit, query_limit);
-
-    auto graph_file = _starter_centers_path + "_graph.bin";
-    _pstarters_graph.reset(new InMemGraphStore(centers_num, _graph_store->get_max_range_of_graph()));
-    _pstarters_graph->load(graph_file, centers_num);
-
-    diskann::cout << "Init starters time: " << ((double)timer.elapsed() / (double)1000000) << "s" << std::endl;
-}
-
-template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::initialize_query_scratch(uint32_t num_threads, uint32_t search_l, uint32_t indexing_l,
                                                       uint32_t r, uint32_t maxc, size_t dim)
 {
@@ -846,28 +761,6 @@ template <typename T, typename TagT, typename LabelT> std::vector<uint32_t> Inde
 
     return init_ids;
 }
-template <typename T, typename TagT, typename LabelT> std::vector<uint32_t> Index<T, TagT, LabelT>::get_init_ids(location_t idx)
-{
-    if (not _pstarters_graph)
-        return get_init_ids();
-
-    std::vector<uint32_t> init_ids;
-    init_ids.reserve(_starters_topk * _pstarters_graph->get_max_range_of_graph());
-
-    auto idx_centers = std::span(_base_centroids.data() + idx * _starters_topk, _starters_topk);
-    tsl::robin_set<uint32_t> seen(3 * _starters_topk * _pstarters_graph->get_max_range_of_graph());
-
-    for (auto center : idx_centers){
-        const auto& starters = _pstarters_graph->get_neighbours(center);
-        for (auto st : starters){
-            if (not seen.insert(st).second)
-                continue;
-            init_ids.push_back(st);
-        }
-    }
-    return init_ids;
-}
-
 
 // Find common filter between a node's labels and a given set of labels, while
 // taking into account universal label
@@ -1094,7 +987,7 @@ void Index<T, TagT, LabelT>::search_for_point_and_prune(int location, uint32_t L
                                                         InMemQueryScratch<T> *scratch, bool use_filter,
                                                         uint32_t filteredLindex)
 {
-    const std::vector<uint32_t> init_ids = get_init_ids(location);
+    const std::vector<uint32_t> init_ids = get_init_ids();
     const std::vector<LabelT> unused_filter_label;
 
     if (!use_filter)
@@ -1701,8 +1594,6 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
         throw ANNException("ERROR: DO not use this build interface with PQ distance", -1, __FUNCSIG__, __FILE__,
                            __LINE__);
     }
-    if (not _starter_centers_path.empty())
-        init_starters(data, num_points_to_load);
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);
 
@@ -1719,10 +1610,6 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
 template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::build(const char *filename, const size_t num_points_to_load, const std::vector<TagT> &tags)
 {
-    if (not _starter_centers_path.empty()) {
-        diskann::mmaped_fbin_file_t mmaped_data_file{filename};
-        init_starters(mmaped_data_file.buf_as<T>(), mmaped_data_file.num_points);
-    }
     // idealy this should call build_filtered_index based on params passed
 
     std::unique_lock<std::shared_timed_mutex> ul(_update_lock);
