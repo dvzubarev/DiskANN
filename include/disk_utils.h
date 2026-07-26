@@ -107,7 +107,7 @@ DISKANN_DLLEXPORT uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIn
                                               uint32_t start_bw = 2);
 
 template <typename T, typename LabelT = uint32_t>
-DISKANN_DLLEXPORT int build_disk_index(const char *dataFilePath, const index_artifacts_t &artifacts,
+DISKANN_DLLEXPORT int build_disk_index(const index_artifacts_t &artifacts,
                                       const char *indexBuildParameters, diskann::Metric _compareMetric,
                                       bool use_opq = false, bool use_filters = false,
                                       const std::string &label_file = std::string(""), // empty = no label_file

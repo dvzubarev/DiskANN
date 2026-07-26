@@ -778,8 +778,7 @@ int PQFlashIndex<T, CT, LabelT>::load(MemoryMappedFiles &files, uint32_t num_thr
 {
 #else
 template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, LabelT>::load(uint32_t num_threads,
-                                                                                          const index_artifacts_t &artifacts,
-                                                                                          const std::string& base_path)
+                                                                                          const index_artifacts_t &artifacts)
 {
 #endif
     _artifacts = artifacts;
@@ -788,6 +787,7 @@ template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, Labe
     std::string _disk_index_file = artifacts.resolve(Artifact::disk_index) + "_disk.index";
     std::string ext_compressed_data = artifacts.resolve(Artifact::compressed) + "_ext_compressed.bin";
 
+    const std::string& base_path = artifacts.base_path;
     if(not base_path.empty()){
         diskann::cout<<"Loading base vecs from "<<base_path<<std::endl;
         _base_file = mmaped_fbin_file_t ( base_path );

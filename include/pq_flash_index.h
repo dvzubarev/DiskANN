@@ -61,8 +61,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     // disk index, medoids, centroids, starters, starters_graph) to its own
     // prefix; in single-prefix mode (no input prefixes set) every file is
     // read from `artifacts.output_prefix`, matching the legacy behaviour.
-    DISKANN_DLLEXPORT int load(uint32_t num_threads, const index_artifacts_t &artifacts,
-                              const std::string &base_path = "");
+    // `artifacts.base_path` (if non-empty) is the full-precision base file
+    // to mmap for reorder data.
+    DISKANN_DLLEXPORT int load(uint32_t num_threads, const index_artifacts_t &artifacts);
 #endif
 
 #ifdef EXEC_ENV_OLS

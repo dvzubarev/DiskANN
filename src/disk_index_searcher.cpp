@@ -486,12 +486,13 @@ class BatchedSearch
 
 template <typename T, typename CT, typename LabelT>
 DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, const diskann::index_artifacts_t &artifacts,
-                                                    const std::string &query_file_prefix, const std::string &gt_file,
                                                     uint32_t num_threads, uint32_t num_nodes_to_cache,
                                                     const search_disk_extra_opts &extra_opts)
     : opts_(extra_opts), num_threads_(num_threads), num_nodes_to_cache_(num_nodes_to_cache),
       artifacts_(artifacts)
 {
+    const std::string &query_file_prefix = artifacts.query_prefix;
+    const std::string &gt_file = artifacts.gt_path;
     // --- load query bin -------------------------------------------------
     if (opts_.batch_size > 1)
     {
@@ -533,7 +534,7 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     reader_ = create_reader(opts_.use_os_page_cache);
     flash_index_ = std::make_unique<diskann::PQFlashIndex<T, CT, LabelT>>(reader_, metric);
 
-    int res = flash_index_->load(num_threads_, artifacts_, opts_.base_path);
+    int res = flash_index_->load(num_threads_, artifacts_);
     if (res != 0)
     {
         throw diskann::ANNException("Failed to load flash index: " + artifacts_.output_prefix, res);

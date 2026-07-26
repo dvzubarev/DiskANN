@@ -1292,7 +1292,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 }
 
 template <typename T, typename LabelT>
-int build_disk_index(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters,
+int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildParameters,
                      diskann::Metric compareMetric, bool use_opq, bool use_filters,
                      const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold,
                      const disk_builder_extra_opts_t& extra_opts,
@@ -1363,7 +1363,7 @@ int build_disk_index(const char *dataFilePath, const index_artifacts_t &artifact
         build_pq_bytes = atoi(param_list[7].c_str());
     }
 
-    std::string base_file(dataFilePath);
+    std::string base_file(artifacts.base_path);
     std::string data_file_to_use = base_file;
     std::string labels_file_original = label_file;
     const std::string &index_prefix_path = artifacts.output_prefix;
@@ -1727,15 +1727,15 @@ template DISKANN_DLLEXPORT uint32_t optimize_beamwidth<diskann::float16_t, diska
     diskann::float16_t *tuning_sample, uint64_t tuning_sample_num, uint64_t tuning_sample_aligned_dim, uint32_t L,
     uint32_t nthreads, uint32_t start_bw);
 
-template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint32_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint32_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<float, uint32_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint32_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint32_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<float, uint32_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
 // LabelT = uint16
-template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint16_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint16_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
-template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint32_t>(const char *dataFilePath, const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<int8_t, uint16_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<uint8_t, uint16_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<float, uint16_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint16_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
+template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint32_t>(const index_artifacts_t &artifacts, const char *indexBuildParameters, diskann::Metric compareMetric, bool use_opq, bool use_filters, const std::string &label_file, const std::string &universal_label, const uint32_t filter_threshold, const disk_builder_extra_opts_t& extra_opts, const uint32_t Lf);
 
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,

@@ -115,10 +115,22 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
 /// by an earlier step. `resolve(a)` returns the input prefix if set, otherwise
 /// `output_prefix`. Callers append the well-known filename suffix to the
 /// returned prefix; the resolver never touches filenames.
+///
+/// Three data artifacts — `base_path`, `query_prefix`, `gt_path` — are
+/// paths (not prefix+suffix), so they live as dedicated fields rather than
+/// entries in the `Artifact` enum:
+///   - `base_path`     full path to the base/training data file (build input)
+///   - `query_prefix`  query file prefix; the caller appends the type extension
+///   - `gt_path`       full path to the ground-truth file ("null" = none)
 struct index_artifacts_t
 {
     std::string output_prefix;
     std::array<std::string, kArtifactCount> input_prefix{};
+
+    /// Data-artifact paths (full paths, not prefix+suffix).
+    std::string base_path;    // base/training data file
+    std::string query_prefix; // query file prefix (extension appended by caller)
+    std::string gt_path;      // ground-truth file ("null" = no GT)
 
     /// Prefix for artifact `a`: its input prefix if set, else `output_prefix`.
     std::string resolve(Artifact a) const

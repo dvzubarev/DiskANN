@@ -70,7 +70,6 @@ struct search_disk_extra_opts
     uint32_t faiss_gpu_temp_mem_gb = 0;
 
     std::vector<uint32_t> SLvec;
-    std::string base_path;
 
     // Storage configuration (same shape as disk_builder_extra_opts_t)
     std::vector<std::string> roots;
@@ -141,10 +140,12 @@ class DiskIndexSearcher
     /// vectors, disk index, medoids, centroids, starters, starters_graph) to
     /// its own prefix; in single-prefix mode (no input prefixes) every file
     /// is read from `artifacts.output_prefix`, matching the legacy behaviour.
+    /// `artifacts.base_path` (if non-empty) supplies the full-precision base
+    /// file for reorder data. `artifacts.query_prefix` and `artifacts.gt_path`
+    /// supply the query set and ground truth.
     /// After construction, call `search()` once per (run, L) combination.
     DiskIndexSearcher(diskann::Metric metric, const diskann::index_artifacts_t &artifacts,
-                      const std::string &query_file_prefix, const std::string &gt_file, uint32_t num_threads,
-                      uint32_t num_nodes_to_cache, const search_disk_extra_opts &extra_opts = {});
+                      uint32_t num_threads, uint32_t num_nodes_to_cache, const search_disk_extra_opts &extra_opts = {});
 
     ~DiskIndexSearcher();
 
