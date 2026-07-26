@@ -25,6 +25,7 @@
 #include "disk_utils.h"
 #include "memory_mapper.h"
 #include "pq_flash_index.h"
+#include "index_artifacts.h"
 
 #include <memory>
 #include <list>
@@ -93,8 +94,9 @@ struct search_result_t
 
 /// Drop the OS page cache for the disk index file (and optionally preload a
 /// fraction of pages). Called between search passes to get cold-cache
-/// measurements.
-void prepare_index_page_cache(const std::string &index_path_prefix, const search_disk_extra_opts &opts);
+/// measurements. `disk_index_file` is the fully-resolved path to the
+/// *_disk.index file (the caller resolves it via diskann::index_artifacts_t).
+void prepare_index_page_cache(const std::string &disk_index_file, const search_disk_extra_opts &opts);
 
 /// Aggregate per-run results for a single L value.
 /// Strategies: "avg", "drop_minmax_avg_rest" (needs >= 3 runs), "min".
@@ -126,8 +128,12 @@ class DiskIndexSearcher
     ///
     /// Loads the query set, (optionally) compressed queries, ground truth,
     /// the `PQFlashIndex` (with BFS node caching) and starter vectors.
+    /// `artifacts` routes each logical index artifact (codebook, compressed
+    /// vectors, disk index, medoids, centroids, starters, starters_graph) to
+    /// its own prefix; in single-prefix mode (no input prefixes) every file
+    /// is read from `artifacts.output_prefix`, matching the legacy behaviour.
     /// After construction, call `search()` once per (run, L) combination.
-    DiskIndexSearcher(diskann::Metric metric, const std::string &index_path_prefix,
+    DiskIndexSearcher(diskann::Metric metric, const diskann::index_artifacts_t &artifacts,
                       const std::string &query_file_prefix, const std::string &gt_file, uint32_t num_threads,
                       uint32_t num_nodes_to_cache, const search_disk_extra_opts &extra_opts = {});
 
@@ -175,7 +181,7 @@ class DiskIndexSearcher
     search_disk_extra_opts opts_;
     uint32_t num_threads_;
     uint32_t num_nodes_to_cache_;
-    std::string index_path_prefix_;
+    diskann::index_artifacts_t artifacts_;
 
     // query
     T *query_ = nullptr;

@@ -31,6 +31,7 @@ typedef int FileHandle;
 #include "utils.h"
 #include "windows_customizations.h"
 #include "diskann_extra_opts.h"
+#include "index_artifacts.h"
 #include "fbin_file.h"
 #include "assign_to_blocks.h"
 
@@ -105,15 +106,13 @@ DISKANN_DLLEXPORT uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIn
                                               uint32_t start_bw = 2);
 
 template <typename T, typename LabelT = uint32_t>
-DISKANN_DLLEXPORT int build_disk_index(
-    const char *dataFilePath, const char *indexFilePath, const char *indexBuildParameters,
-    diskann::Metric _compareMetric, bool use_opq = false,
-    const std::string &codebook_prefix = "", // default is empty for no codebook pass in
-    bool use_filters = false,
-    const std::string &label_file = std::string(""), // default is empty string for no label_file
-    const std::string &universal_label = "", const uint32_t filter_threshold = 0,
-    const disk_builder_extra_opts_t& extra_opts = disk_builder_extra_opts_t(),
-    const uint32_t Lf = 0); // default is empty string for no universal label
+DISKANN_DLLEXPORT int build_disk_index(const char *dataFilePath, const index_artifacts_t &artifacts,
+                                      const char *indexBuildParameters, diskann::Metric _compareMetric,
+                                      bool use_opq = false, bool use_filters = false,
+                                      const std::string &label_file = std::string(""), // empty = no label_file
+                                      const std::string &universal_label = "", const uint32_t filter_threshold = 0,
+                                      const disk_builder_extra_opts_t &extra_opts = disk_builder_extra_opts_t(),
+                                      const uint32_t Lf = 0);
 
 template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,

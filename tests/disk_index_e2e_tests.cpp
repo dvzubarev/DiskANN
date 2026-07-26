@@ -104,12 +104,19 @@ struct DiskIndexE2EFixture
         std::string base = "/tmp/diskann_e2e_" + std::to_string(std::rand());
         fs::create_directories(base);
         scratch_dir = base;
+        // NOTE: base_location (--base_location / local_root) is exercised via
+        // the CLI apps; the e2e test uses absolute per-step sub-directories so
+        // that legacy raw-fstream code paths (e.g. partition.cpp shard files)
+        // that are not yet backend-aware keep working. The artifact *routing*
+        // (index_artifacts_t input prefixes) — the core of the refactor — is
+        // what this test exercises.
     }
 
     bool should_skip() const { return kind == BackendKind::S3; }
 
-    // Logical index path prefix. For local this is a filesystem path; for S3
-    // it would be a logical object key (handled once S3 is enabled).
+    // Logical index path prefix. Each build step writes into its own
+    // sub-directory under it (e.g. `<scratch>/index/train_codec/`), wired
+    // together via index_artifacts_t.
     std::string index_path_prefix() const { return scratch_dir + "/index"; }
 };
 
@@ -320,10 +327,10 @@ struct BuildConfig
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
-int build_step(const std::string &data_path, const std::string &index_prefix, const std::string &params,
-               const std::string &codebook_prefix, diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit,
-               size_t base_points_limit, uint32_t num_threads, uint32_t create_n_starters = 0,
-               const std::string &faiss_index = "", uint32_t partition_num = 0)
+int build_step(const std::string &data_path, const diskann::index_artifacts_t &artifacts, const std::string &params,
+               diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit, size_t base_points_limit,
+               uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
+               uint32_t partition_num = 0)
 {
     diskann::defaults::init_block_size(4096);
 
@@ -337,52 +344,48 @@ int build_step(const std::string &data_path, const std::string &index_prefix, co
 
     omp_set_num_threads((int)num_threads);
 
-    return diskann::build_disk_index<uint8_t>(data_path.c_str(), index_prefix.c_str(), params.c_str(),
-                                              diskann::Metric::L2,
-                                              /*use_opq=*/false, codebook_prefix,
-                                              /*use_filters=*/false, /*label_file=*/"", /*universal_label=*/"",
-                                              /*filter_threshold=*/0, opts, /*Lf=*/0);
+    return diskann::build_disk_index<uint8_t>(data_path.c_str(), artifacts, params.c_str(), diskann::Metric::L2,
+                                              /*use_opq=*/false, /*use_filters=*/false, /*label_file=*/"",
+                                              /*universal_label=*/"", /*filter_threshold=*/0, opts, /*Lf=*/0);
 }
 
-/// Step 1: train the PQ codec on `train_file`, producing `<index_prefix>_pq_pivots.bin`.
-int run_train_codec(const std::string &train_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 1: train the PQ codec, producing `<out>/..._pq_pivots.bin`.
+int run_train_codec(const std::string &train_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, /*disk_PQ=*/0, false,
                                       /*build_PQ=*/0, cfg.codec_QD);
-    return build_step(train_file, index_prefix, params, /*codebook_prefix=*/"",
-                      diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0, cfg.T, /*create_n_starters=*/0,
-                      cfg.faiss_index);
+    return build_step(train_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0,
+                      cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
 }
 
-/// Step 2: train starter centroids on `train_file`, producing
-/// `<index_prefix>_disk.index_starters.bin`.
-int run_train_starters(const std::string &train_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 2: train starter centroids, producing `<out>/..._starters.bin`.
+int run_train_starters(const std::string &train_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     // R/L default to 64/100 (matching the CLI which doesn't pass -R/-L for
     // this mode); they're unused by train_starters but required by the
     // 9-token params string.
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(train_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_TRAIN_STARTERS,
-                      cfg.train_limit, 0, cfg.T, cfg.create_n_starters);
+    return build_step(train_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_STARTERS, cfg.train_limit,
+                      0, cfg.T, cfg.create_n_starters);
 }
 
 /// Step 3: encode `base_file` with the codebook from step 1, producing
-/// `<index_prefix>_pq_compressed.bin`.
-int run_encode_base(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg,
-                    const std::string &codebook = "")
+/// `<out>/..._pq_compressed.bin`. The codebook is read from
+/// `artifacts.resolve(codebook)` (an earlier train_codec step's output).
+int run_encode_base(const std::string &base_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
-    std::string cb = codebook.empty() ? (index_prefix + "_pq_pivots.bin") : codebook;
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, cfg.codec_QD);
-    return build_step(base_file, index_prefix, params, cb, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, 0,
-                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
+    return build_step(base_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, 0, cfg.base_limit,
+                      cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
 }
 
-/// Step 4: build the in-memory Vamana graph, producing `<index_prefix>_mem.index`.
-int run_build_graph(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 4: build the in-memory Vamana graph, producing `<out>/..._mem.index`
+/// (plus medoids/centroids).
+int run_build_graph(const std::string &base_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0,
-                      cfg.base_limit, cfg.T);
+    return build_step(base_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0, cfg.base_limit,
+                      cfg.T);
 }
 
 // ---------------------------------------------------------------------------
@@ -402,105 +405,148 @@ int run_build_graph(const std::string &base_file, const std::string &index_prefi
 // build_merged_vamana_index uses internally for BUILD_INDEX and MERGE.
 // ---------------------------------------------------------------------------
 
-/// Step 4a: partition the base set, producing
-/// `<index_prefix>_mem.index_tempFiles_subshard-<i>_ids_uint32.bin` and
-/// `<index_prefix>_disk.index_centroids.bin`.
-int run_partition_init(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 4a: partition the base set, producing shard id-map files and
+/// centroids under the mem_index prefix.
+int run_partition_init(const std::string &base_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "",
+    return build_step(base_file, artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_INIT),
                       0, cfg.base_limit, cfg.T);
 }
 
-/// Step 4b: build the Vamana index for a single shard `partition_num`,
-/// producing `<index_prefix>_mem.index_tempFiles_subshard-<partition_num>_mem.index`.
-int run_partition_build_index(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg,
-                              uint32_t partition_num)
+/// Step 4b: build the Vamana index for a single shard `partition_num`.
+int run_partition_build_index(const std::string &base_file, const diskann::index_artifacts_t &artifacts,
+                              const BuildConfig &cfg, uint32_t partition_num)
 {
     std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "",
+    return build_step(base_file, artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_BUILD_INDEX),
                       0, cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num);
 }
 
-/// Step 4c: merge the per-shard indices, producing `<index_prefix>_mem.index`.
-int run_partition_merge(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 4c: merge the per-shard indices, producing `<out>/..._mem.index`.
+int run_partition_merge(const std::string &base_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "",
+    return build_step(base_file, artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_MERGE),
                       0, cfg.base_limit, cfg.T);
 }
 
-/// Step 5: assign base points to starter centroids, updating
-/// `<index_prefix>_mem.index` with starter assignments.
-int run_assign_starters(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 5: assign base points to starter centroids, producing the starter
+/// graph `<out>/..._starters.bin_graph.bin`. Reads mem_index (from build_graph)
+/// and starter vecs (from train_starters).
+int run_assign_starters(const std::string &base_file, const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     // R must match the graph R so starter graph degree is consistent.
     std::string params = build_params(cfg.graph_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_ASSIGN_STARTERS, 0,
+    return build_step(base_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_STARTERS, 0,
                       cfg.base_limit, cfg.T, cfg.create_n_starters);
 }
 
-/// Step 6: create the on-disk layout, producing `<index_prefix>_disk.index`.
-int run_create_disc_layout(const std::string &base_file, const std::string &index_prefix, const BuildConfig &cfg)
+/// Step 6: create the on-disk layout, producing `<out>/..._disk.index`.
+/// Reads mem_index (from build_graph) and starter vecs (from train_starters).
+int run_create_disc_layout(const std::string &base_file, const diskann::index_artifacts_t &artifacts,
+                           const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(base_file, index_prefix, params, "", diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0,
+    return build_step(base_file, artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0,
                       cfg.base_limit, cfg.T);
 }
 
 /// Run all six build steps in sequence, asserting each succeeds and produces
-/// its expected output file. Mirrors the CLI build_disk_index commands.
-void build_disk_pipeline(const DatasetPaths &paths, const std::string &index_prefix, const BuildConfig &cfg)
+/// its expected output file. Each step writes into its own sub-directory under
+/// `work_prefix` (mirroring the per-step cache dirs of the bash pipeline) and
+/// downstream steps wire their inputs to the upstream dirs via
+/// index_artifacts_t::set_input — the exact mechanism the S3 backend needs
+/// (no symlinks, no co-located files).
+void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_prefix, const BuildConfig &cfg)
 {
+    // Per-step output dirs (relative to the backend's base_location).
+    std::string train_codec_dir = work_prefix + "/train_codec";
+    std::string train_starters_dir = work_prefix + "/train_starters";
+    std::string encode_base_dir = work_prefix + "/encode_base";
+    std::string build_graph_dir = work_prefix + "/build_graph";
+    std::string assign_starters_dir = work_prefix + "/assign_starters";
+    std::string create_disc_layout_dir = work_prefix + "/create_disc_layout";
+
     BOOST_TEST_MESSAGE("[1/6] train_codec");
-    BOOST_TEST(run_train_codec(paths.train_file, index_prefix, cfg) == 0);
-    BOOST_TEST(diskann::file_exists(index_prefix + "_pq_pivots.bin"));
+    {
+        diskann::index_artifacts_t a;
+        a.output_prefix = train_codec_dir;
+        BOOST_TEST(run_train_codec(paths.train_file, a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::codebook) + "_pq_pivots.bin"));
+    }
 
     BOOST_TEST_MESSAGE("[2/6] train_starters");
-    BOOST_TEST(run_train_starters(paths.train_file, index_prefix, cfg) == 0);
-    BOOST_TEST(diskann::file_exists(index_prefix + "_disk.index_starters.bin"));
+    {
+        diskann::index_artifacts_t a;
+        a.output_prefix = train_starters_dir;
+        BOOST_TEST(run_train_starters(paths.train_file, a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::starters) + "_starters.bin"));
+    }
 
     BOOST_TEST_MESSAGE("[3/6] encode_base");
-    BOOST_TEST(run_encode_base(paths.base_file, index_prefix, cfg) == 0);
-    BOOST_TEST(diskann::file_exists(index_prefix + "_pq_compressed.bin"));
+    {
+        diskann::index_artifacts_t a;
+        a.output_prefix = encode_base_dir;
+        a.set_input(diskann::Artifact::codebook, train_codec_dir); // read codebook from step 1
+        BOOST_TEST(run_encode_base(paths.base_file, a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::compressed) + "_pq_compressed.bin"));
+    }
 
     BOOST_TEST_MESSAGE("[4/6] build_graph");
-    if (cfg.partitioned)
     {
-        // Partitioned build: INIT -> per-shard BUILD_INDEX -> MERGE. The
-        // shard count is re-derived from the id-map files produced by INIT
-        // via the backend-aware diskann::count_partitions(), so the same
-        // pipeline works over the local FS and over S3.
-        BOOST_TEST(run_partition_init(paths.base_file, index_prefix, cfg) == 0);
-        std::string merged_index_prefix = index_prefix + "_mem.index_tempFiles";
-        size_t num_parts = diskann::count_partitions(merged_index_prefix);
-        BOOST_TEST_MESSAGE("    partition_init produced " << num_parts << " shards");
-        BOOST_TEST(num_parts > 0);
-        for (size_t p = 0; p < num_parts; ++p)
+        diskann::index_artifacts_t a;
+        a.output_prefix = build_graph_dir;
+        if (cfg.partitioned)
         {
-            BOOST_TEST_MESSAGE("    [4/6] partition_build_index shard " << (p + 1) << "/" << num_parts);
-            BOOST_TEST(run_partition_build_index(paths.base_file, index_prefix, cfg, (uint32_t)p) == 0);
+            // Partitioned build: INIT -> per-shard BUILD_INDEX -> MERGE. The
+            // shard count is re-derived from the id-map files produced by INIT
+            // via the backend-aware diskann::count_partitions(), so the same
+            // pipeline works over the local FS and over S3.
+            BOOST_TEST(run_partition_init(paths.base_file, a, cfg) == 0);
+            std::string merged_index_prefix = a.resolve(diskann::Artifact::mem_index) + "_mem.index_tempFiles";
+            size_t num_parts = diskann::count_partitions(merged_index_prefix);
+            BOOST_TEST_MESSAGE("    partition_init produced " << num_parts << " shards");
+            BOOST_TEST(num_parts > 0);
+            for (size_t p = 0; p < num_parts; ++p)
+            {
+                BOOST_TEST_MESSAGE("    [4/6] partition_build_index shard " << (p + 1) << "/" << num_parts);
+                BOOST_TEST(run_partition_build_index(paths.base_file, a, cfg, (uint32_t)p) == 0);
+            }
+            BOOST_TEST(run_partition_merge(paths.base_file, a, cfg) == 0);
         }
-        BOOST_TEST(run_partition_merge(paths.base_file, index_prefix, cfg) == 0);
+        else
+        {
+            BOOST_TEST(run_build_graph(paths.base_file, a, cfg) == 0);
+        }
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::mem_index) + "_mem.index"));
     }
-    else
-    {
-        BOOST_TEST(run_build_graph(paths.base_file, index_prefix, cfg) == 0);
-    }
-    BOOST_TEST(diskann::file_exists(index_prefix + "_mem.index"));
 
     BOOST_TEST_MESSAGE("[5/6] assign_starters");
-    BOOST_TEST(run_assign_starters(paths.base_file, index_prefix, cfg) == 0);
+    {
+        diskann::index_artifacts_t a;
+        a.output_prefix = assign_starters_dir;
+        a.set_input(diskann::Artifact::mem_index, build_graph_dir);   // read graph from step 4
+        a.set_input(diskann::Artifact::starters, train_starters_dir); // read starter vecs from step 2
+        BOOST_TEST(run_assign_starters(paths.base_file, a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::starters_graph) + "_starters.bin_graph.bin"));
+    }
 
     BOOST_TEST_MESSAGE("[6/6] create_disc_layout");
-    BOOST_TEST(run_create_disc_layout(paths.base_file, index_prefix, cfg) == 0);
-    BOOST_TEST(diskann::file_exists(index_prefix + "_disk.index"));
+    {
+        diskann::index_artifacts_t a;
+        a.output_prefix = create_disc_layout_dir;
+        a.set_input(diskann::Artifact::mem_index, build_graph_dir);   // read graph from step 4
+        a.set_input(diskann::Artifact::starters, train_starters_dir); // read starter vecs from step 2
+        BOOST_TEST(run_create_disc_layout(paths.base_file, a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::disk_index) + "_disk.index"));
+    }
 }
 
 /// Tunables for the search driver.
@@ -530,11 +576,32 @@ struct SearchResult
     std::vector<SearchMeasurement> measurements;
 };
 
+/// Build the artifact routing table for the search driver, pointing each
+/// logical artifact at the per-step build directory that produced it. Mirrors
+/// the wiring a bash pipeline / S3 orchestrator would pass via `--input_prefix`.
+diskann::index_artifacts_t search_artifacts(const std::string &work_prefix)
+{
+    diskann::index_artifacts_t a;
+    a.output_prefix = work_prefix;
+    a.set_input(diskann::Artifact::codebook, work_prefix + "/train_codec");
+    a.set_input(diskann::Artifact::starters, work_prefix + "/train_starters");
+    a.set_input(diskann::Artifact::compressed, work_prefix + "/encode_base");
+    a.set_input(diskann::Artifact::mem_index, work_prefix + "/build_graph");
+    a.set_input(diskann::Artifact::medoids, work_prefix + "/build_graph");
+    a.set_input(diskann::Artifact::centroids, work_prefix + "/build_graph");
+    a.set_input(diskann::Artifact::starters_graph, work_prefix + "/assign_starters");
+    a.set_input(diskann::Artifact::disk_index, work_prefix + "/create_disc_layout");
+    return a;
+}
+
 /// Run the search sweep over `cfg.Lvec` against `query_file`, computing recall
 /// against `gt_file`. Uses DiskIndexSearcher (the same class the
 /// search_disk_index app uses) with batched search + starters enabled.
-SearchResult run_search(const std::string &index_prefix, const std::string &query_file, const std::string &gt_file,
-                        const SearchConfig &cfg)
+/// `artifacts` routes each index artifact (codebook, compressed, disk_index,
+/// starters, starters_graph, medoids, centroids) to the build step that
+/// produced it.
+SearchResult run_search(const diskann::index_artifacts_t &artifacts, const std::string &query_file,
+                        const std::string &gt_file, const SearchConfig &cfg)
 {
     SearchResult result;
 
@@ -549,7 +616,7 @@ SearchResult run_search(const std::string &index_prefix, const std::string &quer
     extra_opts.enable_starters = true;
 
     using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
-    Searcher searcher(diskann::Metric::L2, index_prefix, query_prefix, gt_file, cfg.num_threads, cfg.num_nodes_to_cache,
+    Searcher searcher(diskann::Metric::L2, artifacts, query_prefix, gt_file, cfg.num_threads, cfg.num_nodes_to_cache,
                       extra_opts);
 
     size_t query_num = searcher.query_num();
@@ -657,7 +724,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, bac
     build_disk_pipeline(paths, index_prefix, bcfg);
 
     SearchConfig scfg;
-    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+    SearchResult res = run_search(search_artifacts(index_prefix), paths.query_file, paths.gt_file, scfg);
 
     // Floors set just below the empirically observed stable recall values
     // (reproducible thanks to the fixed seed). The dataset is clustered
@@ -714,7 +781,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_fais
     SearchConfig scfg;
     scfg.batch_size = 64;
     scfg.starters_topk = 3;
-    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+    SearchResult res = run_search(search_artifacts(index_prefix), paths.query_file, paths.gt_file, scfg);
 
     // Floors set with margin below the empirically observed stable recall
     // values for the faiss PQ16x8 codec + starters@3/batch=64 search path on
@@ -775,7 +842,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     build_disk_pipeline(paths, index_prefix, bcfg);
 
     SearchConfig scfg;
-    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+    SearchResult res = run_search(search_artifacts(index_prefix), paths.query_file, paths.gt_file, scfg);
 
     // Floors set with margin below the empirically observed stable recall for
     // the partitioned build. Shards are built at reduced degree (2R/3) and
@@ -820,7 +887,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_sift, backend_
     build_disk_pipeline(paths, index_prefix, bcfg);
 
     SearchConfig scfg;
-    SearchResult res = run_search(index_prefix, paths.query_file, paths.gt_file, scfg);
+    SearchResult res = run_search(search_artifacts(index_prefix), paths.query_file, paths.gt_file, scfg);
 
     // Sanity floors (with margin below the measured CLI values: ~63%@L=10 .. ~95%@L=50).
     check_recall(res, /*min_first=*/50.0, /*min_last=*/90.0);

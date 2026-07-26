@@ -19,7 +19,7 @@ namespace po = boost::program_options;
 // ===========================================================================
 
 template <typename T, typename CT = T, typename LabelT = uint32_t>
-int search_disk_index(diskann::Metric &metric, const std::string &index_path_prefix,
+int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t &artifacts,
                       const std::string &result_output_prefix, const std::string &query_file_prefix,
                       std::string &gt_file, const uint32_t num_threads, const uint32_t recall_at,
                       const uint32_t beamwidth, const uint32_t num_nodes_to_cache,
@@ -37,7 +37,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         diskann::cout << " beamwidth: " << beamwidth << std::endl;
 
     // --- construct the searcher (loads query, GT, index, starters) --------
-    DiskIndexSearcher<T, CT, LabelT> searcher(metric, index_path_prefix, query_file_prefix, gt_file, num_threads,
+    DiskIndexSearcher<T, CT, LabelT> searcher(metric, artifacts, query_file_prefix, gt_file, num_threads,
                                                num_nodes_to_cache, extra_opts);
 
     size_t query_num = searcher.query_num();
@@ -56,7 +56,7 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
         std::vector<search_result_t> run_results;
         for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
         {
-            prepare_index_page_cache(index_path_prefix, extra_opts);
+            prepare_index_page_cache(artifacts.resolve(diskann::Artifact::disk_index) + "_disk.index", extra_opts);
 
             uint32_t L = Lvec[test_id];
             uint32_t SL = 0;
@@ -168,6 +168,8 @@ int main(int argc, char **argv)
     float fail_if_recall_below = 0.0f;
     search_disk_extra_opts extra_opts;
     std::string base_path;
+    std::vector<std::string> input_prefix_args;
+    std::string base_location;
 
     po::options_description desc{
         program_options_utils::make_program_description("search_disk_index", "Searches on-disk DiskANN indexes")};
@@ -185,6 +187,12 @@ int main(int argc, char **argv)
                                        program_options_utils::DISTANCE_FUNCTION_DESCRIPTION);
         required_configs.add_options()("index_path_prefix", po::value<std::string>(&index_path_prefix)->required(),
                                        program_options_utils::INDEX_PATH_PREFIX_DESCRIPTION);
+        required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
+                                       "Override the prefix used to read a specific artifact produced by an "
+                                       "earlier build step. Repeatable, format: <artifact=prefix>. "
+                                       "Artifacts: codebook, compressed, mem_index, disk_index, medoids, "
+                                       "centroids, starters, starters_graph. "
+                                       "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("result_path", po::value<std::string>(&result_path_prefix)->required(),
                                        program_options_utils::RESULT_PATH_DESCRIPTION);
         required_configs.add_options()("query_file", po::value<std::string>(&query_file)->required(),
@@ -204,6 +212,9 @@ int main(int argc, char **argv)
                                        "Size of starters queue to use.");
         optional_configs.add_options()("base_path", po::value<std::string>(&extra_opts.base_path)->default_value(std::string()),
                                        "temp");
+        optional_configs.add_options()("base_location", po::value<std::string>(&base_location)->default_value(std::string()),
+                                       "Base directory (local) prepended to all relative artifact paths. "
+                                       "For S3 the bucket is configured via --s3_bucket.");
         optional_configs.add_options()("gt_file", po::value<std::string>(&gt_file)->default_value(std::string("null")),
                                        program_options_utils::GROUND_TRUTH_FILE_DESCRIPTION);
         optional_configs.add_options()("beamwidth,W", po::value<uint32_t>(&W)->default_value(2),
@@ -368,28 +379,56 @@ int main(int argc, char **argv)
         query_filters = read_file_to_vector_of_strings(query_filters_file);
     }
 
+    // --- storage backend + artifact routing -----------------------------
+    if (!base_location.empty())
+    {
+        diskann::StorageConfig cfg = diskann::global_storage_config();
+        cfg.local_root = base_location;
+        diskann::init_global_storage_backend(cfg);
+    }
+
+    diskann::index_artifacts_t artifacts;
+    artifacts.output_prefix = index_path_prefix;
+    for (const auto &spec : input_prefix_args)
+    {
+        auto eq = spec.find('=');
+        if (eq == std::string::npos)
+        {
+            std::cerr << "Invalid --input_prefix '" << spec << "' (expected <artifact=prefix>)" << std::endl;
+            return -1;
+        }
+        std::string name = spec.substr(0, eq), prefix = spec.substr(eq + 1);
+        auto a = diskann::artifact_from_name(name);
+        if (a == diskann::Artifact::kCount)
+        {
+            std::cerr << "Unknown artifact name in --input_prefix: '" << name << "'" << std::endl;
+            return -1;
+        }
+        artifacts.set_input(a, prefix);
+    }
+
     try
     {
         if (!query_filters.empty() && label_type == "ushort")
         {
             if (data_type == std::string("float"))
                 return search_disk_index<float, float, uint16_t>(
-                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    metric, artifacts, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
             else if (data_type == std::string("float16"))
                 return search_disk_index<diskann::float16_t, diskann::float16_t, uint16_t>(
-                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    metric, artifacts, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
-                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    metric, artifacts, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
-                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    metric, artifacts, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
             else
@@ -401,14 +440,14 @@ int main(int argc, char **argv)
         else {
             if (data_type == std::string("float"))
                 if (comp_data_type == std::string("float"))
-                    return search_disk_index<float, float>(metric, index_path_prefix,
+                    return search_disk_index<float, float>(metric, artifacts,
                                                            result_path_prefix, query_file, gt_file,
                                                            num_threads, K, W, num_nodes_to_cache,
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
                                                            use_reorder_data, print_io_time, extra_opts);
                 else if (comp_data_type == std::string("uint8"))
-                    return search_disk_index<float, uint8_t>(metric, index_path_prefix,
+                    return search_disk_index<float, uint8_t>(metric, artifacts,
                                                              result_path_prefix, query_file, gt_file,
                                                              num_threads, K, W, num_nodes_to_cache,
                                                              search_io_limit, Lvec,
@@ -421,17 +460,17 @@ int main(int argc, char **argv)
 
             else if (data_type == std::string("float16"))
                 return search_disk_index<diskann::float16_t>(
-                    metric, index_path_prefix, result_path_prefix, query_file, gt_file, num_threads, K, W,
+                    metric, artifacts, result_path_prefix, query_file, gt_file, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
                     use_reorder_data, print_io_time, extra_opts);
 
             else if (data_type == std::string("int8"))
-                return search_disk_index<int8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
+                return search_disk_index<int8_t>(metric, artifacts, result_path_prefix, query_file, gt_file,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
                                                  print_io_time, extra_opts);
             else if (data_type == std::string("uint8"))
-                return search_disk_index<uint8_t>(metric, index_path_prefix, result_path_prefix, query_file, gt_file,
+                return search_disk_index<uint8_t>(metric, artifacts, result_path_prefix, query_file, gt_file,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
                                                   print_io_time, extra_opts);

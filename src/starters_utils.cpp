@@ -1417,6 +1417,7 @@ template <typename T>
 void assign_starters (const fbin_file_t& data_file,
                       const std::string& mem_index_file,
                       const std::string &center_vecs_path,
+                      const std::string &starters_graph_path,
                       size_t R,
                       const disk_builder_extra_opts_t& opts)
 {
@@ -1430,10 +1431,9 @@ void assign_starters (const fbin_file_t& data_file,
         diskann::load_bin<float>(center_vecs_path, center_vecs, vec_num, vec_dim);
         center_vecs_guard.reset(center_vecs);
         diskann::cout << "Loaded " << vec_num << " starters from " <<center_vecs_path<< std::endl;
-        auto out_file = center_vecs_path + "_graph.bin";
-        assign_points_to_starters<T>(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, out_file);
+        assign_points_to_starters<T>(opts, center_vecs, vec_num, vec_dim, R, data_file, mem_index_file, starters_graph_path);
         diskann::cout<< "All starters " << vec_num << " link to "<<R<<" neighbors from "
-        <<data_file.path<<" and saved to "<<out_file<<std::endl;
+        <<data_file.path<<" and saved to "<<starters_graph_path<<std::endl;
     }
 
 
@@ -1448,10 +1448,10 @@ template void train_starters<int8_t>(const fbin_file_t&, const std::string&, con
 template void train_starters<uint8_t>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
 template void train_starters<diskann::float16_t>(const fbin_file_t&, const std::string&, const diskann::Metric, const disk_builder_extra_opts_t&);
 
-template void assign_starters<float>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
-template void assign_starters<int8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
-template void assign_starters<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
-template void assign_starters<diskann::float16_t>(const fbin_file_t&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<float>(const fbin_file_t&, const std::string&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<int8_t>(const fbin_file_t&, const std::string&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
+template void assign_starters<diskann::float16_t>(const fbin_file_t&, const std::string&, const std::string&, const std::string&, size_t, const disk_builder_extra_opts_t&);
 
 }
 

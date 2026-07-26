@@ -17,6 +17,7 @@
 #include "tsl/robin_set.h"
 #include "abstract_data_store.h"
 #include "in_mem_graph_store.h"
+#include "index_artifacts.h"
 
 #include "faiss/IndexFlatCodes.h"
 
@@ -55,8 +56,13 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
 #ifdef EXEC_ENV_OLS
     DISKANN_DLLEXPORT int load(diskann::MemoryMappedFiles &files, uint32_t num_threads, const char *index_prefix);
 #else
-    // load compressed data, and obtains the handle to the disk-resident index
-    DISKANN_DLLEXPORT int load(uint32_t num_threads, const char *index_prefix, const std::string& base_path = "");
+    // load compressed data, and obtains the handle to the disk-resident index.
+    // `artifacts` routes each logical artifact (codebook, compressed vectors,
+    // disk index, medoids, centroids, starters, starters_graph) to its own
+    // prefix; in single-prefix mode (no input prefixes set) every file is
+    // read from `artifacts.output_prefix`, matching the legacy behaviour.
+    DISKANN_DLLEXPORT int load(uint32_t num_threads, const index_artifacts_t &artifacts,
+                              const std::string &base_path = "");
 #endif
 
 #ifdef EXEC_ENV_OLS
@@ -238,6 +244,11 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     uint64_t _disk_bytes_per_point = 0; // Number of bytes
 
     std::string _disk_index_file;
+    // Artifact routing captured at load() time so that medoids / centroids /
+    // starters / starters_graph can be resolved independently of the disk
+    // index prefix (they may live under different prefixes when produced by
+    // separately-cached build steps).
+    index_artifacts_t _artifacts;
 
     std::unique_ptr<uint32_t[]> _idx2block_map;
     std::unique_ptr<uint32_t[]> _block2idx_map;

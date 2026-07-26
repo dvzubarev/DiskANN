@@ -35,9 +35,8 @@
 // Non-template helpers
 // ===========================================================================
 
-void prepare_index_page_cache(const std::string &index_path_prefix, const search_disk_extra_opts &opts)
+void prepare_index_page_cache(const std::string &disk_index_file, const search_disk_extra_opts &opts)
 {
-    auto disk_index_file = index_path_prefix + "_disk.index";
     diskann::drop_page_cache(disk_index_file);
     if (opts.use_os_page_cache)
     {
@@ -486,12 +485,12 @@ class BatchedSearch
 // ===========================================================================
 
 template <typename T, typename CT, typename LabelT>
-DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, const std::string &index_path_prefix,
+DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, const diskann::index_artifacts_t &artifacts,
                                                     const std::string &query_file_prefix, const std::string &gt_file,
                                                     uint32_t num_threads, uint32_t num_nodes_to_cache,
                                                     const search_disk_extra_opts &extra_opts)
     : opts_(extra_opts), num_threads_(num_threads), num_nodes_to_cache_(num_nodes_to_cache),
-      index_path_prefix_(index_path_prefix)
+      artifacts_(artifacts)
 {
     // --- load query bin -------------------------------------------------
     if (opts_.batch_size > 1)
@@ -534,10 +533,10 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     reader_ = create_reader(opts_.use_os_page_cache);
     flash_index_ = std::make_unique<diskann::PQFlashIndex<T, CT, LabelT>>(reader_, metric);
 
-    int res = flash_index_->load(num_threads_, index_path_prefix.c_str(), opts_.base_path);
+    int res = flash_index_->load(num_threads_, artifacts_, opts_.base_path);
     if (res != 0)
     {
-        throw diskann::ANNException("Failed to load flash index: " + index_path_prefix, res);
+        throw diskann::ANNException("Failed to load flash index: " + artifacts_.output_prefix, res);
     }
 
     // --- node caching ---------------------------------------------------

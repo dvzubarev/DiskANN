@@ -22,6 +22,8 @@ int main(int argc, char **argv)
     std::string data_type, dist_fn, data_path, index_path_prefix, codebook_prefix, label_file, universal_label,
         label_type;
     std::string work_mode_str;
+    std::vector<std::string> input_prefix_args;
+    std::string base_location;
 
     uint32_t num_threads, R, L, disk_PQ, build_PQ, QD, Lf, filter_threshold;
     float B, M;
@@ -44,6 +46,13 @@ int main(int argc, char **argv)
                                        program_options_utils::DISTANCE_FUNCTION_DESCRIPTION);
         required_configs.add_options()("index_path_prefix", po::value<std::string>(&index_path_prefix)->required(),
                                        program_options_utils::INDEX_PATH_PREFIX_DESCRIPTION);
+        required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
+                                       "Override the prefix used to read a specific artifact produced by an "
+                                       "earlier build step. Repeatable, format: <artifact=prefix>. "
+                                       "Artifacts: codebook, compressed, mem_index, disk_index, medoids, "
+                                       "centroids, starters, starters_graph. "
+                                       "When omitted, the artifact is read from --index_path_prefix. "
+                                       "--codebook_prefix is a legacy alias for --input_prefix codebook=...");
         required_configs.add_options()("data_path", po::value<std::string>(&data_path)->required(),
                                        program_options_utils::INPUT_DATA_PATH);
         required_configs.add_options()("search_DRAM_budget,B", po::value<float>(&B)->required(),
@@ -248,7 +257,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("QD", po::value<uint32_t>(&QD)->default_value(0),
                                        " Quantized Dimension for compression");
         optional_configs.add_options()("codebook_prefix", po::value<std::string>(&codebook_prefix)->default_value(""),
-                                       "Path prefix for pre-trained codebook");
+                                       "Legacy alias for --input_prefix codebook=<prefix>.");
+        optional_configs.add_options()("base_location", po::value<std::string>(&base_location)->default_value(std::string()),
+                                       "Base directory (local) prepended to all relative artifact paths. "
+                                       "For S3 the bucket is configured via --s3_bucket.");
         optional_configs.add_options()("PQ_disk_bytes", po::value<uint32_t>(&disk_PQ)->default_value(0),
                                        "Number of bytes to which vectors should be compressed "
                                        "on SSD; 0 for no compression");
@@ -367,6 +379,37 @@ int main(int argc, char **argv)
     diskann::defaults::init_block_size(extra_opts.block_size);
     diskann::cout<<"Block size is set to "<<diskann::defaults::SECTOR_LEN<<std::endl;
 
+    // --- storage backend + artifact routing -----------------------------
+    if (!base_location.empty())
+    {
+        diskann::StorageConfig cfg = diskann::global_storage_config();
+        cfg.local_root = base_location;
+        diskann::init_global_storage_backend(cfg);
+    }
+
+    diskann::index_artifacts_t artifacts;
+    artifacts.output_prefix = index_path_prefix;
+    // Legacy --codebook_prefix is sugar for --input_prefix codebook=...
+    if (!codebook_prefix.empty())
+        artifacts.set_input(diskann::Artifact::codebook, codebook_prefix);
+    for (const auto &spec : input_prefix_args)
+    {
+        auto eq = spec.find('=');
+        if (eq == std::string::npos)
+        {
+            std::cerr << "Invalid --input_prefix '" << spec << "' (expected <artifact=prefix>)" << std::endl;
+            return -1;
+        }
+        std::string name = spec.substr(0, eq), prefix = spec.substr(eq + 1);
+        auto a = diskann::artifact_from_name(name);
+        if (a == diskann::Artifact::kCount)
+        {
+            std::cerr << "Unknown artifact name in --input_prefix: '" << name << "'" << std::endl;
+            return -1;
+        }
+        artifacts.set_input(a, prefix);
+    }
+
     std::string params = std::string(std::to_string(R)) + " " + std::string(std::to_string(L)) + " " +
                          std::string(std::to_string(B)) + " " + std::string(std::to_string(M)) + " " +
                          std::string(std::to_string(num_threads)) + " " + std::string(std::to_string(disk_PQ)) + " " +
@@ -378,21 +421,13 @@ int main(int argc, char **argv)
         if (label_file != "" && label_type == "ushort")
         {
             if (data_type == std::string("int8"))
-                return diskann::build_disk_index<int8_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
-                                                         metric, use_opq, codebook_prefix, use_filters, label_file,
-                                                         universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<int8_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("uint8"))
-                return diskann::build_disk_index<uint8_t, uint16_t>(
-                    data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
-                                                                    use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<uint8_t, uint16_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float16"))
-                return diskann::build_disk_index<diskann::float16_t, uint16_t>(
-                    data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
-                                                                    use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<diskann::float16_t, uint16_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float"))
-                return diskann::build_disk_index<float, uint16_t>(
-                    data_path.c_str(), index_path_prefix.c_str(), params.c_str(), metric, use_opq, codebook_prefix,
-                    use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<float, uint16_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else
             {
                 diskann::cerr << "Error. Unsupported data type" << std::endl;
@@ -402,21 +437,13 @@ int main(int argc, char **argv)
         else
         {
             if (data_type == std::string("int8"))
-                return diskann::build_disk_index<int8_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
-                                                         metric, use_opq, codebook_prefix, use_filters, label_file,
-                                                         universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<int8_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("uint8"))
-                return diskann::build_disk_index<uint8_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
-                                                          metric, use_opq, codebook_prefix, use_filters, label_file,
-                                                          universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<uint8_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float16"))
-                return diskann::build_disk_index<diskann::float16_t>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
-                                                          metric, use_opq, codebook_prefix, use_filters, label_file,
-                                                          universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<diskann::float16_t>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else if (data_type == std::string("float"))
-                return diskann::build_disk_index<float>(data_path.c_str(), index_path_prefix.c_str(), params.c_str(),
-                                                        metric, use_opq, codebook_prefix, use_filters, label_file,
-                                                        universal_label, filter_threshold, extra_opts, Lf);
+                return diskann::build_disk_index<float>(data_path.c_str(), artifacts, params.c_str(), metric, use_opq, use_filters, label_file, universal_label, filter_threshold, extra_opts, Lf);
             else
             {
                 diskann::cerr << "Error. Unsupported data type" << std::endl;

@@ -100,7 +100,9 @@ int search_disk_index(diskann::Metric &metric, const std::string &index_path_pre
     std::unique_ptr<diskann::PQFlashIndex<T, T, LabelT>> _pFlashIndex(
          new diskann::PQFlashIndex<T, T, LabelT>(reader, metric));
 
-    int res = _pFlashIndex->load(num_threads, index_path_prefix.c_str());
+    diskann::index_artifacts_t artifacts;
+    artifacts.output_prefix = index_path_prefix;
+    int res = _pFlashIndex->load(num_threads, artifacts);
 
     if (res != 0)
     {

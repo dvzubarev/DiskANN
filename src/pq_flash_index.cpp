@@ -777,14 +777,15 @@ int PQFlashIndex<T, CT, LabelT>::load(MemoryMappedFiles &files, uint32_t num_thr
 {
 #else
 template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, LabelT>::load(uint32_t num_threads,
-                                                                                          const char *index_prefix,
+                                                                                          const index_artifacts_t &artifacts,
                                                                                           const std::string& base_path)
 {
 #endif
-    std::string pq_table_bin = std::string(index_prefix) + "_pq_pivots.bin";
-    std::string pq_compressed_vectors = std::string(index_prefix) + "_pq_compressed.bin";
-    std::string _disk_index_file = std::string(index_prefix) + "_disk.index";
-    std::string ext_compressed_data = std::string(index_prefix) + "_ext_compressed.bin";
+    _artifacts = artifacts;
+    std::string pq_table_bin = artifacts.resolve(Artifact::codebook) + "_pq_pivots.bin";
+    std::string pq_compressed_vectors = artifacts.resolve(Artifact::compressed) + "_pq_compressed.bin";
+    std::string _disk_index_file = artifacts.resolve(Artifact::disk_index) + "_disk.index";
+    std::string ext_compressed_data = artifacts.resolve(Artifact::compressed) + "_ext_compressed.bin";
 
     if(not base_path.empty()){
         diskann::cout<<"Loading base vecs from "<<base_path<<std::endl;
@@ -818,8 +819,11 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     std::string _disk_index_file = index_filepath;
     this->_disk_index_file = index_filepath;
     std::string ext_compressed_meta = std::string(ext_compressed_filepath) + ".meta";
-    std::string medoids_file = std::string(_disk_index_file) + "_medoids.bin";
-    std::string centroids_file = std::string(_disk_index_file) + "_centroids.bin";
+    // medoids / centroids are produced by build_graph but were historically
+    // read from the disk.index prefix; they are now first-class artifacts so
+    // they can be loaded from a different prefix than the disk index.
+    std::string medoids_file = _artifacts.resolve(Artifact::medoids) + "_medoids.bin";
+    std::string centroids_file = _artifacts.resolve(Artifact::centroids) + "_centroids.bin";
 
     std::string labels_file = std ::string(_disk_index_file) + "_labels.txt";
     std::string labels_to_medoids = std ::string(_disk_index_file) + "_labels_to_medoids.txt";
@@ -1117,7 +1121,14 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     ContentBuf buf(bytes, HEADER_SIZE);
     std::basic_istream<char> index_metadata(&buf);
 #else
-    std::ifstream index_metadata(_disk_index_file, std::ios::binary);
+    // The metadata ifstream and the AlignedFileReader open the disk index by raw
+    // path (syscall / fstream), so they need a *local* path resolved through
+    // the storage backend (local_root join for local, cache download for S3).
+    // Backend-aware calls (file_exists / load_bin) keep using the logical
+    // `_disk_index_file`.
+    std::string disk_index_local = diskann::global_storage_backend().ensure_local(
+        diskann::StoragePath(_disk_index_file));
+    std::ifstream index_metadata(disk_index_local, std::ios::binary);
 #endif
 
     uint32_t nr, nc; // metadata itself is stored as bin format (nr is number of
@@ -1178,7 +1189,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     if (this->_starters_num > 0){
         diskann::cout<< this->_starters_num << " starters points are indexed along with data."<< std::endl;
         _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
-        auto starters_graph_file = this->_disk_index_file + "_starters.bin_graph.bin";
+        auto starters_graph_file = _artifacts.resolve(Artifact::starters_graph) + "_starters.bin_graph.bin";
         _pstarters_graph->load(starters_graph_file, _starters_num);
     }
 
@@ -1230,9 +1241,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 #endif
 
 #ifndef EXEC_ENV_OLS
-    // open AlignedFileReader handle to index_file
-    std::string index_fname(_disk_index_file);
-    reader->open(index_fname);
+    // open AlignedFileReader handle to index_file (local path, see above)
+    reader->open(disk_index_local);
     this->setup_thread_data(num_threads);
     this->_max_nthreads = num_threads;
 
@@ -1377,7 +1387,7 @@ PQFlashIndex<T, CT, LabelT>::get_starter_vecs(size_t& num, size_t& dim){
         return vecs;
     }
 
-    auto starters_path = this->_disk_index_file + "_starters.bin";
+    auto starters_path = _artifacts.resolve(Artifact::starters) + "_starters.bin";
     float* temp;
     diskann::load_bin<float>(starters_path, temp, num, dim);
     vecs.reset(temp);
