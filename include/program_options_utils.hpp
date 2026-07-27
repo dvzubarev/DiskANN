@@ -104,13 +104,21 @@ struct s3_options_t
     std::string s3_secret_key;
     std::string local_cache_dir;
     std::string local_tmp_dir;
+    long s3_connect_timeout_ms = 10000;
+    long s3_request_timeout_ms = 60000;
+    int  s3_max_retries = 3;
+    bool s3_use_anon_creds = false;
 };
 
 /// Add S3 / remote-storage options to \p opts.
 ///
-/// Sensitive arguments (s3_access_key, s3_secret_key) automatically fall back
-/// to the corresponding environment variables (S3_ACCESS_KEY, S3_SECRET_KEY)
-/// when not provided on the command line.
+/// Credential priority:
+///   1. --s3_access_key / --s3_secret_key  (explicit, overrides everything)
+///   2. --s3_use_anon_creds                (anonymous, for public buckets)
+///   3. (default)                           AWS chain (AWS_ACCESS_KEY_ID, profile, IMDS, etc.)
+///
+/// --s3_endpoint and --s3_region fall back to S3_ENDPOINT / S3_REGION env
+/// vars since AWS has no standard env var for endpoint override.
 inline void add_s3_options(boost::program_options::options_description &opts, s3_options_t &s3_opts)
 {
     namespace po = boost::program_options;
@@ -131,11 +139,27 @@ inline void add_s3_options(boost::program_options::options_description &opts, s3
          po::value<std::string>(&s3_opts.s3_region)->default_value(getenv_or("S3_REGION", "us-east-1")),
          "S3 region. Env: S3_REGION")
         ("s3_access_key",
-         po::value<std::string>(&s3_opts.s3_access_key)->default_value(getenv_or("S3_ACCESS_KEY")),
-         "S3 access key (empty = use default credentials chain). Env: S3_ACCESS_KEY")
+         po::value<std::string>(&s3_opts.s3_access_key),
+         "S3 access key (overrides AWS default chain and anonymous mode). "
+         "When empty: default uses AWS_ACCESS_KEY_ID / profile / IMDS; "
+         "--s3_use_anon_creds enables anonymous access (public buckets).")
         ("s3_secret_key",
-         po::value<std::string>(&s3_opts.s3_secret_key)->default_value(getenv_or("S3_SECRET_KEY")),
-         "S3 secret key (empty = use default credentials chain). Env: S3_SECRET_KEY")
+         po::value<std::string>(&s3_opts.s3_secret_key),
+         "S3 secret key (required when --s3_access_key is set).")
+        ("s3_use_anon_creds",
+         po::bool_switch(&s3_opts.s3_use_anon_creds)->default_value(false),
+         "Use anonymous credentials (for public buckets). "
+         "When not set, the AWS default credential chain is used "
+         "(AWS_ACCESS_KEY_ID, ~/.aws/credentials, IMDS, etc.).")
+        ("s3_connect_timeout_ms",
+         po::value<long>(&s3_opts.s3_connect_timeout_ms)->default_value(s3_opts.s3_connect_timeout_ms),
+         "S3 TCP connect timeout in milliseconds (0 = SDK default).")
+        ("s3_request_timeout_ms",
+         po::value<long>(&s3_opts.s3_request_timeout_ms)->default_value(s3_opts.s3_request_timeout_ms),
+         "S3 full request timeout in milliseconds (0 = SDK default).")
+        ("s3_max_retries",
+         po::value<int>(&s3_opts.s3_max_retries)->default_value(s3_opts.s3_max_retries),
+         "Maximum number of retries for transient S3 errors.")
         ("local_cache_dir",
          po::value<std::string>(&s3_opts.local_cache_dir)->default_value(s3_opts.local_cache_dir),
          "Directory for S3 object cache (default: system temp)")

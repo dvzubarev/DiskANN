@@ -108,10 +108,14 @@ struct disk_builder_extra_opts_t{
     std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work
     std::string s3_endpoint;            // for non-AWS S3-compatible (e.g., MinIO)
     std::string s3_region = "us-east-1";
-    std::string s3_access_key;          // empty = use default credentials chain
+    std::string s3_access_key;          // empty = use AWS default chain (or anonymous if s3_use_anon_creds)
     std::string s3_secret_key;
     std::string local_cache_dir;        // where ensure_local() stores downloads
     std::string local_tmp_dir;          // where intermediate files go
+    long s3_connect_timeout_ms = 10000; // TCP connect timeout
+    long s3_request_timeout_ms = 60000; // full request timeout
+    int  s3_max_retries = 3;            // retry count for transient errors
+    bool s3_use_anon_creds = false;   // true = anonymous (public buckets); false = AWS default chain
 };
 
 inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){

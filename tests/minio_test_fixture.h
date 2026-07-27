@@ -87,17 +87,9 @@ inline int find_free_port()
 
 inline void ensure_bucket(const std::string &bucket, const std::string &endpoint)
 {
-    // Aws::InitAPI must be called before any AWS SDK object is created.
-    // S3StorageBackend normally does this, but ensure_bucket may run
-    // before any backend exists.
-    static bool s_aws_initialized = false;
-    if (!s_aws_initialized)
-    {
-        Aws::SDKOptions opts;
-        opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
-        Aws::InitAPI(opts);
-        s_aws_initialized = true;
-    }
+    // Use the same lifecycle singleton as S3StorageBackend so that
+    // InitAPI/ShutdownAPI are each called exactly once per process.
+    diskann::S3StorageBackend::ensure_aws_sdk();
 
     Aws::S3::S3ClientConfiguration s3cfg;
     s3cfg.region = "us-east-1";

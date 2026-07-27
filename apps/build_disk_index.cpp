@@ -382,6 +382,10 @@ int main(int argc, char **argv)
         cfg.s3_region = s3_opts.s3_region;
         cfg.s3_access_key = s3_opts.s3_access_key;
         cfg.s3_secret_key = s3_opts.s3_secret_key;
+        cfg.s3_connect_timeout_ms = s3_opts.s3_connect_timeout_ms;
+        cfg.s3_request_timeout_ms = s3_opts.s3_request_timeout_ms;
+        cfg.s3_max_retries = s3_opts.s3_max_retries;
+        cfg.s3_use_anon_creds = s3_opts.s3_use_anon_creds;
         cfg.local_cache_dir = s3_opts.local_cache_dir;
         cfg.local_tmp_dir = s3_opts.local_tmp_dir;
         diskann::init_global_storage_backend(cfg);

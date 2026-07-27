@@ -79,6 +79,10 @@ struct search_disk_extra_opts
     std::string s3_secret_key;
     std::string local_cache_dir;
     std::string local_tmp_dir;
+    long s3_connect_timeout_ms = 10000;
+    long s3_request_timeout_ms = 60000;
+    int  s3_max_retries = 3;
+    bool s3_use_anon_creds = false;
 };
 
 // ===========================================================================

@@ -121,6 +121,16 @@ struct StorageConfig
     size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB default part size for multipart uploads
     size_t s3_multipart_buffers = 5;          // number of async upload buffers
 
+    // S3 timeouts (milliseconds).  0 = use SDK default.
+    long s3_connect_timeout_ms = 10000;  // TCP connect timeout (10 s)
+    long s3_request_timeout_ms = 60000;  // full request timeout (60 s)
+    int  s3_max_retries = 3;             // retry count for transient errors
+
+    // When true and no s3_access_key is set, use anonymous access
+    // (for public buckets).  When false (the default), the AWS default
+    // credential chain is used (AWS_ACCESS_KEY_ID, profile, IMDS, etc.).
+    bool s3_use_anon_creds = false;
+
     // Cache / tmp
     std::string local_cache_dir; // where ensure_local() stores downloads
     std::string local_tmp_dir;   // where intermediate files go (auto-mounted)
@@ -308,6 +318,11 @@ public:
     //   < MULTIPART_THRESHOLD (64 MiB) : single PutObject (lower latency)
     //   >= MULTIPART_THRESHOLD          : TransferManager parallel multipart
     void upload_file(const std::string &local_path, const StoragePath &path);
+
+    // Ensure the AWS SDK is initialized.  Safe to call multiple times and
+    // from multiple threads.  Shutdown happens automatically via a Meyer's
+    // singleton destructor during static destruction.
+    static void ensure_aws_sdk();
 
 
     // Accessors for streaming upload classes (S3MultipartOutputStream).

@@ -78,26 +78,50 @@ namespace
 class AwsSdkLifecycle
 {
 public:
-    static void ensure_initialized()
+    // Meyer's singleton: function-local static is constructed on first call
+    // and destroyed in reverse order of initialization.  The destructor
+    // therefore runs AFTER all other static-storage objects that may have
+    // been constructed after this singleton.
+    static AwsSdkLifecycle &instance()
     {
-        if (!s_initialized_)
-        {
-            Aws::SDKOptions opts;
-            opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
-            Aws::InitAPI(opts);
-            s_initialized_ = true;
-        }
+        static AwsSdkLifecycle inst;
+        return inst;
     }
 
-private:
-    static bool s_initialized_;
-};
-bool AwsSdkLifecycle::s_initialized_ = false;
-// NOTE: We intentionally never call Aws::ShutdownAPI.  Static destruction
-// order between C++ global destructors and internal SDK thread/logger
-// globals causes crashes on exit.  The OS reclaims everything.
+    // Idempotent — safe to call from multiple threads (C++11 guarantees
+    // thread-safe initialization of function-local statics).
+    static void ensure_initialized() { (void)instance(); }
 
-// Extract credentials from config; returns empty shared_ptr if not set.
+    ~AwsSdkLifecycle()
+    {
+        Aws::SDKOptions opts;
+        opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
+        Aws::ShutdownAPI(opts);
+    }
+
+    // Non-copyable, non-movable.
+    AwsSdkLifecycle(const AwsSdkLifecycle &) = delete;
+    AwsSdkLifecycle &operator=(const AwsSdkLifecycle &) = delete;
+
+private:
+    AwsSdkLifecycle()
+    {
+        Aws::SDKOptions opts;
+        opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
+        Aws::InitAPI(opts);
+    }
+};
+
+// Extract credentials from config.
+//
+// Priority:
+//   1. Explicit access_key + secret_key → SimpleAWSCredentialsProvider
+//   2. s3_use_anon_creds == true         → AnonymousAWSCredentialsProvider
+//                                          (for public-bucket reads).
+//   3. Otherwise                          → AWS default chain (env, profile,
+//                                          IMDS, etc.) — returned as nullptr
+//                                          so the S3Client ctor uses its
+//                                          built-in default provider.
 std::shared_ptr<Aws::Auth::AWSCredentialsProvider> make_credentials_provider(
     const StorageConfig &cfg)
 {
@@ -106,12 +130,17 @@ std::shared_ptr<Aws::Auth::AWSCredentialsProvider> make_credentials_provider(
         return std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(
             cfg.s3_access_key, cfg.s3_secret_key);
     }
-    // Default credential chain (env, profile, IAM role, etc.)
+    if (cfg.s3_use_anon_creds)
+    {
+        // Anonymous access — suitable for public buckets.
+        return std::make_shared<Aws::Auth::AnonymousAWSCredentialsProvider>();
+    }
+    // Let the S3Client pick the default credential chain.
     return nullptr;
 }
 
 // Build an S3 client configuration suitable for the given StorageConfig.
-// Handles MinIO endpoints, custom regions, etc.
+// Handles MinIO endpoints, custom regions, timeouts, etc.
 Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
 {
     Aws::S3::S3ClientConfiguration s3cfg;
@@ -122,6 +151,16 @@ Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
     s3cfg.verifySSL = false;
     s3cfg.payloadSigningPolicy =
         Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never;
+
+    // Timeouts — prevent indefinite hangs on unreachable endpoints or
+    // stalled connections.
+    if (cfg.s3_connect_timeout_ms > 0)
+        s3cfg.connectTimeoutMs = cfg.s3_connect_timeout_ms;
+    if (cfg.s3_request_timeout_ms > 0)
+        s3cfg.requestTimeoutMs = cfg.s3_request_timeout_ms;
+    if (cfg.s3_max_retries >= 0)
+        s3cfg.maxConnections = cfg.s3_max_retries + 1; // at least one in-flight
+
     return s3cfg;
 }
 
@@ -353,7 +392,11 @@ GetToFileResult s3_get_to_file(
     GetToFileResult r;
     if (!outcome.IsSuccess())
     {
-        r.error = outcome.GetError().GetMessage();
+        auto err = outcome.GetError();
+        auto code = err.GetResponseCode();
+        std::ostringstream oss;
+        oss << "[" << static_cast<int>(code) << "] " << err.GetMessage();
+        r.error = oss.str();
         return r; // outcome destroyed here -> FStream closed/flushed
     }
     auto &res = outcome.GetResult();
@@ -392,11 +435,26 @@ S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
         impl_->client = std::make_shared<Aws::S3::S3Client>(s3cfg);
     }
 
+    const char *cred_mode = "default-chain";
+    if (!cfg.s3_access_key.empty())
+        cred_mode = "explicit";
+    else if (cfg.s3_use_anon_creds)
+        cred_mode = "anonymous";
+
     diskann::cout << "S3StorageBackend: endpoint=" << config_.s3_endpoint
-                  << " region=" << config_.s3_region << std::endl;
+                  << " region=" << config_.s3_region
+                  << " creds=" << cred_mode
+                  << " connect_timeout=" << config_.s3_connect_timeout_ms << "ms"
+                  << " request_timeout=" << config_.s3_request_timeout_ms << "ms"
+                  << std::endl;
 }
 
 S3StorageBackend::~S3StorageBackend() = default;
+
+void S3StorageBackend::ensure_aws_sdk()
+{
+    AwsSdkLifecycle::ensure_initialized();
+}
 
 // ---------------------------------------------------------------------------
 // exists  –  HEAD
@@ -421,9 +479,12 @@ ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
     auto outcome = impl_->client->HeadObject(req);
     if (!outcome.IsSuccess())
     {
+        auto err = outcome.GetError();
+        auto code = err.GetResponseCode();
         throw diskann::ANNException(
-            "S3StorageBackend::head_object: " +
-                outcome.GetError().GetMessage(),
+            "S3StorageBackend::head_object: [" +
+                std::to_string(static_cast<int>(code)) + "] " +
+                err.GetMessage(),
             -1);
     }
     const auto &result = outcome.GetResult();
@@ -698,6 +759,7 @@ struct S3StreamRing
     // bytes so the error XML is never delivered to the caller.
     bool status_known = false;
     bool status_ok = false;
+    int http_status = 0;        // HTTP status code (e.g. 403, 404)
     mutable std::mutex mtx;
     std::condition_variable not_full;
     std::condition_variable not_empty;
@@ -926,11 +988,12 @@ class S3StreamingIstream : public std::istream
         // discard error-response bodies before they reach the caller.
         req.SetHeadersReceivedEventHandler(
             [ring](const Aws::Http::HttpRequest *, Aws::Http::HttpResponse *resp) {
-                bool ok = resp &&
-                          static_cast<int>(resp->GetResponseCode()) / 100 == 2;
+                int status = resp ? static_cast<int>(resp->GetResponseCode()) : 0;
+                bool ok = status / 100 == 2;
                 std::lock_guard<std::mutex> lk(ring->mtx);
                 ring->status_known = true;
                 ring->status_ok = ok;
+                ring->http_status = status;
             });
 
         // Run the (synchronous, blocking) GetObject on a worker thread; curl
@@ -939,8 +1002,19 @@ class S3StreamingIstream : public std::istream
             [client, req, ring]() mutable {
                 auto outcome = client->GetObject(req);
                 bool ok = outcome.IsSuccess();
-                std::string err = ok ? std::string()
-                                     : outcome.GetError().GetMessage();
+                std::string err;
+                if (!ok)
+                {
+                    std::ostringstream oss;
+                    // Include HTTP status code when available.
+                    {
+                        std::lock_guard<std::mutex> lk(ring->mtx);
+                        if (ring->http_status != 0)
+                            oss << "[" << ring->http_status << "] ";
+                    }
+                    oss << outcome.GetError().GetMessage();
+                    err = oss.str();
+                }
                 ring->close(ok, std::move(err));
                 // outcome destroyed here -> ResponseStream -> DefaultUnderlyingStream
                 // -> S3ProducerStreamBuf freed (data already copied into ring).
