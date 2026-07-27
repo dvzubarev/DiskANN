@@ -288,9 +288,12 @@ inline void get_bin_metadata(const std::string &bin_file, size_t &nrows, size_t 
     auto &backend = rp.backend;
     auto &sp = rp.path;
     auto stream = backend.open_read_with_range(sp, offset, offset + 7);
-    uint32_t npts32, ndims32;
+    uint32_t npts32 = 0, ndims32 = 0;
     stream->read(reinterpret_cast<char*>(&npts32), 4);
     stream->read(reinterpret_cast<char*>(&ndims32), 4);
+    if (!*stream)
+        throw ANNException("get_bin_metadata: failed to read header from " + bin_file +
+                           " (S3 error or object not found)", -1);
     nrows = npts32;
     ncols = ndims32;
 }
@@ -381,9 +384,12 @@ inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t
 
     // Step 1: Read header (npts + dim) at the given byte offset
     auto header_stream = backend.open_read_with_range(sp, offset, offset + 7);
-    uint32_t npts32, dim32;
+    uint32_t npts32 = 0, dim32 = 0;
     header_stream->read(reinterpret_cast<char*>(&npts32), sizeof(uint32_t));
     header_stream->read(reinterpret_cast<char*>(&dim32), sizeof(uint32_t));
+    if (!*header_stream)
+        throw ANNException("load_bin: failed to read header from " + bin_file +
+                           " (S3 error or object not found)", -1);
     npts = npts32;
     dim = dim32;
 
@@ -403,6 +409,9 @@ inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t
     if (data_bytes > 0) {
         auto data_stream = backend.open_read_with_range(sp, data_start, data_start + data_bytes - 1);
         data_stream->read(reinterpret_cast<char*>(data), data_bytes);
+        if (!*data_stream)
+            throw ANNException("load_bin: failed to read data from " + bin_file +
+                               " (S3 error or object not found)", -1);
     }
 
     diskann::cout << "done." << std::endl;
@@ -674,6 +683,9 @@ inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t
     writer->write((char *)&npts_i32, sizeof(int));
     writer->write((char *)&ndims_i32, sizeof(int));
     writer->write((char *)data, npts * ndims * sizeof(T));
+    if (!*writer)
+        throw ANNException("save_bin: failed to write to " + filename +
+                           " (S3 error or storage unavailable)", -1);
     writer.reset(); // flush + close
 
     diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
@@ -770,6 +782,9 @@ inline void load_aligned_bin(const std::string &bin_file, T *&data, size_t &npts
 
     // Open stream for the entire file and delegate to impl
     auto stream = backend.open_read_with_range(sp, 0, fsize - 1);
+    if (!*stream)
+        throw ANNException("load_aligned_bin: failed to open stream for " + bin_file +
+                           " (S3 error or object not found)", -1);
     load_aligned_bin_impl(*stream, fsize, data, npts, dim, rounded_dim);
 }
 
@@ -903,6 +918,9 @@ inline size_t save_data_in_base_dimensions(const std::string &filename, T *data,
     {
         writer->write((char *)(data + i * aligned_dim), ndims * sizeof(T));
     }
+    if (!*writer)
+        throw ANNException("save_data_in_base_dimensions: failed to write to " + filename +
+                           " (S3 error or storage unavailable)", -1);
     writer.reset(); // flush + close
     return bytes_written;
 }
@@ -925,9 +943,12 @@ inline void copy_aligned_data_from_file(const char *bin_file, T *&data, size_t &
 
     // Read header (npts + dim) at the given byte offset
     auto header_stream = backend.open_read_with_range(sp, offset, offset + 7);
-    int npts_i32, dim_i32;
+    int npts_i32 = 0, dim_i32 = 0;
     header_stream->read(reinterpret_cast<char*>(&npts_i32), sizeof(int));
     header_stream->read(reinterpret_cast<char*>(&dim_i32), sizeof(int));
+    if (!*header_stream)
+        throw ANNException("copy_aligned_data_from_file: failed to read header from " + std::string(bin_file) +
+                           " (S3 error or object not found)", -1);
     npts = (unsigned)npts_i32;
     dim = (unsigned)dim_i32;
 
@@ -942,6 +963,9 @@ inline void copy_aligned_data_from_file(const char *bin_file, T *&data, size_t &
             data_stream->read(reinterpret_cast<char*>(data + i * rounded_dim), dim * sizeof(T));
             memset(data + i * rounded_dim + dim, 0, (rounded_dim - dim) * sizeof(T));
         }
+        if (!*data_stream)
+            throw ANNException("copy_aligned_data_from_file: failed to read data from " + std::string(bin_file) +
+                               " (S3 error or object not found)", -1);
     }
 }
 

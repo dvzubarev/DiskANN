@@ -26,6 +26,7 @@
 #include <aws/core/auth/AWSCredentials.h>
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
+#include <aws/core/client/DefaultRetryStrategy.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/AbortMultipartUploadRequest.h>
@@ -158,8 +159,16 @@ Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
         s3cfg.connectTimeoutMs = cfg.s3_connect_timeout_ms;
     if (cfg.s3_request_timeout_ms > 0)
         s3cfg.requestTimeoutMs = cfg.s3_request_timeout_ms;
-    if (cfg.s3_max_retries >= 0)
-        s3cfg.maxConnections = cfg.s3_max_retries + 1; // at least one in-flight
+
+    // Retry strategy — limit retries so transient errors don't cause
+    // indefinite hangs.
+    s3cfg.retryStrategy = std::make_shared<Aws::Client::DefaultRetryStrategy>(
+        cfg.s3_max_retries);
+
+    // IMDS (EC2 instance metadata) — disable by default to prevent
+    // indefinite hangs when running outside AWS.  Users on EC2 who want
+    // instance-role credentials can set AWS_EC2_METADATA_DISABLED=false.
+    s3cfg.credentialProviderConfig.imdsConfig.disableImds = true;
 
     return s3cfg;
 }
@@ -331,6 +340,28 @@ class StorageProgress
 };
 
 // =======================================================================
+// format_and_log_s3_error: build a consistent error string from an AWS SDK
+// error (S3Error, AWSError, ...) and log it to diskann::cerr.
+//
+// Returns the formatted message so the caller can use it in an exception.
+// We log here because several code paths (streaming GET/PUT) lose exceptions
+// inside the iostream abstraction — std::istream::read()/std::ostream::write()
+// catch exceptions from underflow()/overflow() and only set failbit.
+// =======================================================================
+template <typename ErrorT>
+static std::string format_and_log_s3_error(const std::string &operation, const ErrorT &err)
+{
+    std::ostringstream oss;
+    oss << operation << ": [" << static_cast<int>(err.GetResponseCode()) << "] ";
+    auto excName = err.GetExceptionName();
+    if (!excName.empty())
+        oss << excName << ": ";
+    oss << err.GetMessage();
+    diskann::cerr << oss.str() << std::endl;
+    return oss.str();
+}
+
+// =======================================================================
 // s3_get_to_file: streaming GET that writes the response body directly to
 // `local_path` via an Aws::FStream.
 //
@@ -392,11 +423,7 @@ GetToFileResult s3_get_to_file(
     GetToFileResult r;
     if (!outcome.IsSuccess())
     {
-        auto err = outcome.GetError();
-        auto code = err.GetResponseCode();
-        std::ostringstream oss;
-        oss << "[" << static_cast<int>(code) << "] " << err.GetMessage();
-        r.error = oss.str();
+        r.error = format_and_log_s3_error("s3_get_to_file", outcome.GetError());
         return r; // outcome destroyed here -> FStream closed/flushed
     }
     auto &res = outcome.GetResult();
@@ -421,6 +448,12 @@ S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
     : config_(cfg), impl_(std::make_unique<Impl>())
 {
     AwsSdkLifecycle::ensure_initialized();
+
+    // Disable IMDS by default to prevent indefinite hangs when running
+    // outside AWS.  Users on EC2 who want instance-role credentials can
+    // set AWS_EC2_METADATA_DISABLED=false explicitly.
+    if (!cfg.s3_use_anon_creds && cfg.s3_access_key.empty())
+        setenv("AWS_EC2_METADATA_DISABLED", "true", 0);
 
     auto s3cfg = make_s3_config(cfg);
     auto creds = make_credentials_provider(cfg);
@@ -479,12 +512,9 @@ ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
     auto outcome = impl_->client->HeadObject(req);
     if (!outcome.IsSuccess())
     {
-        auto err = outcome.GetError();
-        auto code = err.GetResponseCode();
         throw diskann::ANNException(
-            "S3StorageBackend::head_object: [" +
-                std::to_string(static_cast<int>(code)) + "] " +
-                err.GetMessage(),
+            format_and_log_s3_error("S3StorageBackend::head_object",
+                                   outcome.GetError()),
             -1);
     }
     const auto &result = outcome.GetResult();
@@ -928,6 +958,15 @@ class S3StreamingReadBuf : public std::streambuf
 
     ~S3StreamingReadBuf() override { ring_->cancel(); }
 
+    // Get the error message if the stream failed.
+    // Returns empty string if no error.
+    std::string get_error_message() const
+    {
+        if (ring_->has_error())
+            return ring_->error_message();
+        return error_msg_;
+    }
+
   protected:
     int_type underflow() override
     {
@@ -939,8 +978,10 @@ class S3StreamingReadBuf : public std::streambuf
             if (ring_->has_error())
             {
                 error_msg_ = ring_->error_message();
-                throw diskann::ANNException(
-                    "S3 streaming read failed: " + error_msg_, -1);
+                // Don't throw - std::istream::read() catches exceptions.
+                // The caller should check the stream state and call
+                // get_error_message() to get the detailed error.
+                return traits_type::eof();
             }
             return traits_type::eof();
         }
@@ -952,6 +993,7 @@ class S3StreamingReadBuf : public std::streambuf
     // the std::streambuf defaults return -1 and set failbit.
 
   private:
+    friend class S3StreamingIstream;
     std::shared_ptr<S3StreamRing> ring_;
     std::vector<char> buf_;
     std::string error_msg_;
@@ -1012,8 +1054,18 @@ class S3StreamingIstream : public std::istream
                         if (ring->http_status != 0)
                             oss << "[" << ring->http_status << "] ";
                     }
-                    oss << outcome.GetError().GetMessage();
+                    auto s3err = outcome.GetError();
+                    auto excName = s3err.GetExceptionName();
+                    if (!excName.empty())
+                        oss << excName << ": ";
+                    oss << s3err.GetMessage();
                     err = oss.str();
+                    // Log the error here because std::istream::read() swallows
+                    // exceptions from underflow() and only sets failbit, so the
+                    // caller never sees this detailed message.
+                    diskann::cerr << "S3 GET s3://" << req.GetBucket() << "/"
+                                  << req.GetKey() << " failed: " << err
+                                  << std::endl;
                 }
                 ring->close(ok, std::move(err));
                 // outcome destroyed here -> ResponseStream -> DefaultUnderlyingStream
@@ -1031,6 +1083,13 @@ class S3StreamingIstream : public std::istream
 
     S3StreamingIstream(const S3StreamingIstream &) = delete;
     S3StreamingIstream &operator=(const S3StreamingIstream &) = delete;
+
+    // Get the error message if the stream failed.
+    // Returns empty string if no error.
+    std::string get_error_message() const
+    {
+        return readbuf_.get_error_message();
+    }
 
   private:
     std::shared_ptr<S3StreamRing> ring_;
@@ -1108,8 +1167,9 @@ static Aws::S3::Model::CompletedPart upload_part(
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3MultipartUpload: UploadPart " + std::to_string(part_number) +
-                " failed: " + outcome.GetError().GetMessage(),
+            format_and_log_s3_error(
+                "S3MultipartUpload: UploadPart " + std::to_string(part_number),
+                outcome.GetError()),
             -1);
     }
 
@@ -1140,8 +1200,9 @@ static void complete_multipart_upload(
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3MultipartUpload: CompleteMultipartUpload failed: " +
-                outcome.GetError().GetMessage(),
+            format_and_log_s3_error(
+                "S3MultipartUpload: CompleteMultipartUpload",
+                outcome.GetError()),
             -1);
     }
 }
@@ -1159,8 +1220,9 @@ static std::string create_multipart_upload(
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3MultipartUpload: CreateMultipartUpload failed: " +
-                outcome.GetError().GetMessage(),
+            format_and_log_s3_error(
+                "S3MultipartUpload: CreateMultipartUpload",
+                outcome.GetError()),
             -1);
     }
     return outcome.GetResult().GetUploadId();
@@ -1228,8 +1290,20 @@ protected:
         if (ch == traits_type::eof())
             return traits_type::eof();
 
-        // Hand the full active buffer off to an async upload task.
-        submit_part();
+        try
+        {
+            // Hand the full active buffer off to an async upload task.
+            submit_part();
+        }
+        catch (const std::exception &e)
+        {
+            // std::ostream::write() swallows exceptions from overflow() and
+            // only sets failbit, so log here to avoid losing the error.
+            diskann::cerr << "S3 PUT s3://" << path_.bucket() << "/"
+                          << path_.key() << " failed: " << e.what()
+                          << std::endl;
+            throw; // re-throw so the ostream sets failbit
+        }
 
         // Acquire a free buffer (blocks if all buffers are in flight).
         active_buffer_ = acquire_free_buffer();
@@ -1512,8 +1586,8 @@ void S3StorageBackend::put_object(const std::string &local_path, const StoragePa
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3StorageBackend::put_object: " +
-                outcome.GetError().GetMessage(),
+            format_and_log_s3_error("S3StorageBackend::put_object",
+                                   outcome.GetError()),
             -1);
     }
 }
@@ -1594,7 +1668,8 @@ void S3StorageBackend::upload_file(const std::string &local_path, const StorageP
     {
         auto err = handle->GetLastError();
         throw diskann::ANNException(
-            "S3StorageBackend::upload_file: " + err.GetMessage(), -1);
+            format_and_log_s3_error("S3StorageBackend::upload_file", err),
+            -1);
     }
 }
 
@@ -1630,8 +1705,8 @@ void S3StorageBackend::put_buffer(const StoragePath &path, const char *data, siz
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3StorageBackend::put_buffer: " +
-                outcome.GetError().GetMessage(),
+            format_and_log_s3_error("S3StorageBackend::put_buffer",
+                                   outcome.GetError()),
             -1);
     }
 }
@@ -1675,8 +1750,8 @@ void S3StorageBackend::remove(const StoragePath &path)
         if (outcome.GetError().GetResponseCode() != Aws::Http::HttpResponseCode::NOT_FOUND)
         {
             throw diskann::ANNException(
-                "S3StorageBackend::remove: " +
-                    outcome.GetError().GetMessage(),
+                format_and_log_s3_error("S3StorageBackend::remove",
+                                       outcome.GetError()),
                 -1);
         }
     }
@@ -1697,8 +1772,8 @@ void S3StorageBackend::rename(const StoragePath &from, const StoragePath &to)
     if (!copy_outcome.IsSuccess())
     {
         throw diskann::ANNException(
-            "S3StorageBackend::rename (copy): " +
-                copy_outcome.GetError().GetMessage(),
+            format_and_log_s3_error("S3StorageBackend::rename (copy)",
+                                   copy_outcome.GetError()),
             -1);
     }
 
@@ -1730,8 +1805,8 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
             if (!outcome.IsSuccess())
             {
                 throw diskann::ANNException(
-                    "S3StorageBackend::copy (S3→S3): " +
-                        outcome.GetError().GetMessage(),
+                    format_and_log_s3_error("S3StorageBackend::copy (S3→S3)",
+                                           outcome.GetError()),
                     -1);
             }
             return;

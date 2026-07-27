@@ -26,12 +26,15 @@ std::string ensure_local_fbin(const std::string &path, size_t req_npts)
 
     // Read the remote header (npts + dim).
     auto header_stream = backend.open_read_with_range(sp, 0, 7);
-    uint32_t npts32, dim32;
+    uint32_t npts32 = 0, dim32 = 0;
     header_stream->read(reinterpret_cast<char*>(&npts32), 4);
     header_stream->read(reinterpret_cast<char*>(&dim32), 4);
 
+    if (!*header_stream)
+        throw ANNException("ensure_local_fbin: failed to read header from " + path +
+                           " (S3 error or object not found)", -1);
     if (npts32 == 0 || dim32 == 0)
-        throw ANNException("ensure_local_fbin: invalid header (npts=0 or dim=0)", -1);
+        throw ANNException("ensure_local_fbin: invalid header (npts=0 or dim=0) in " + path, -1);
 
     // Get the total remote size to infer bytes per element.
     auto obj_info = backend.head_object(sp);

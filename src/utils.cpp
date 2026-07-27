@@ -101,9 +101,12 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
     auto wp = diskann::resolve_storage(outFileName);
     auto writr = wp.backend.open_write(wp.path);
 
-    int npts_s32, ndims_s32;
+    int npts_s32 = 0, ndims_s32 = 0;
     readr->read((char *)&npts_s32, sizeof(int32_t));
     readr->read((char *)&ndims_s32, sizeof(int32_t));
+    if (!*readr)
+        throw ANNException("normalize_data_file: failed to read header from " + inFileName +
+                           " (S3 error or object not found)", -1);
 
     if (points_limit && npts_s32 > points_limit) {
         npts_s32 = points_limit;
