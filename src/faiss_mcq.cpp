@@ -3,7 +3,6 @@
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/IndexPQ.h>
 #include <faiss/index_io.h>
-#include <faiss/impl/io.h>
 #include <faiss/index_factory.h>
 
 
@@ -11,49 +10,11 @@
 #include "pq_common.h"
 #include "utils.h"
 #include "partition.h"
+#include "faiss_io.h"
 
 #define BLOCK_SIZE 50000
 
 namespace diskann{
-
-// --------------------------------------------------------------------------
-// BackendIOWriter: faiss IOWriter that writes through a StorageBackend.
-// This avoids creating temp files or temp buffers when writing faiss
-// indexes to S3 or other backends.
-// --------------------------------------------------------------------------
-class BackendIOWriter : public faiss::IOWriter {
-    std::unique_ptr<std::ostream> stream_;
-
-public:
-    explicit BackendIOWriter(const std::string& outpath)
-        : stream_(diskann::global_storage_backend().open_write(outpath)) {
-        this->name = "BackendIOWriter";
-    }
-
-    size_t operator()(const void* ptr, size_t size, size_t nitems) override {
-        if (size == 0 || nitems == 0) return 0;
-        auto& s = *stream_;
-        s.write(static_cast<const char*>(ptr), size * nitems);
-        if (s.fail()) return 0;
-        return nitems;
-    }
-};
-
-class BackendIOReader : public faiss::IOReader {
-    std::unique_ptr<std::istream> stream_;
-
-public:
-    explicit BackendIOReader(const std::string& inpath)
-        : stream_(diskann::global_storage_backend().open_read(inpath)) {
-        this->name = "BackendIOReader";
-    }
-    // Returns number of items read or 0 in case of EOF.
-    size_t operator()(void* ptr, size_t size, size_t nitems) override {
-        if(stream_->fail()) return 0;
-        stream_->read(static_cast<char*>(ptr), size * nitems);
-        return stream_->gcount()/size;
-    }
-};
 
 
 
@@ -133,7 +94,7 @@ int train_mcq(float* train_data,
     size_t compressed_vec_bytes = storage->code_size;
 
     {
-        BackendIOWriter io_writer(mcq_path); 
+        FaissBackendIOWriter io_writer(mcq_path); 
         faiss::write_index(storage.get(), &io_writer);
     }
     
@@ -195,7 +156,7 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
     }
 
     std::unique_ptr<faiss::Index> index;
-    BackendIOReader reader(mcq_path);
+    FaissBackendIOReader reader(mcq_path);
     index.reset(faiss::read_index(&reader));
     index->verbose = true;
 
@@ -233,7 +194,7 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
         diskann::cout << ".done." << std::endl;
     }
     diskann::cout << timer.elapsed_seconds_for_step("encoding_vectors") << std::endl;
-    BackendIOWriter io_writer(mcq_compressed_vectors_path); 
+    FaissBackendIOWriter io_writer(mcq_compressed_vectors_path); 
     faiss::write_index(index.get(), &io_writer);
     return 0;
 

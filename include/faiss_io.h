@@ -1,0 +1,54 @@
+#ifndef FAISS_IO_H_
+#define FAISS_IO_H_
+
+#include <memory>
+
+#include <faiss/impl/io.h>
+
+#include "storage_backend.h"
+
+namespace diskann
+{
+    
+// --------------------------------------------------------------------------
+// BackendIOWriter: faiss IOWriter that writes through a StorageBackend.
+// This avoids creating temp files or temp buffers when writing faiss
+// indexes to S3 or other backends.
+// --------------------------------------------------------------------------
+class FaissBackendIOWriter : public faiss::IOWriter {
+    std::unique_ptr<std::ostream> stream_;
+
+public:
+    explicit FaissBackendIOWriter(const std::string& outpath)
+        : stream_(diskann::global_storage_backend().open_write(outpath)) {
+        this->name = "BackendIOWriter";
+    }
+
+    size_t operator()(const void* ptr, size_t size, size_t nitems) override {
+        if (size == 0 || nitems == 0) return 0;
+        auto& s = *stream_;
+        s.write(static_cast<const char*>(ptr), size * nitems);
+        if (s.fail()) return 0;
+        return nitems;
+    }
+};
+
+class FaissBackendIOReader : public faiss::IOReader {
+    std::unique_ptr<std::istream> stream_;
+
+public:
+    explicit FaissBackendIOReader(const std::string& inpath)
+        : stream_(diskann::global_storage_backend().open_read(inpath)) {
+        this->name = "BackendIOReader";
+    }
+    // Returns number of items read or 0 in case of EOF.
+    size_t operator()(void* ptr, size_t size, size_t nitems) override {
+        if(stream_->fail()) return 0;
+        stream_->read(static_cast<char*>(ptr), size * nitems);
+        return stream_->gcount()/size;
+    }
+};
+
+}//diskann
+
+#endif // FAISS_IO_H_
