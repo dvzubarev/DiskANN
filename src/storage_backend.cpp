@@ -4,18 +4,23 @@
 #include "storage_backend.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <future>
 #include <iomanip>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <stdexcept>
 #include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
 
 #include <aws/core/Aws.h>
 #include <aws/core/auth/AWSCredentials.h>
@@ -212,90 +217,294 @@ void LocalStorageBackend::copy(const StoragePath &src, StorageBackend &dst_backe
 //
 namespace
 {
-    class AwsSdkLifecycle
+class AwsSdkLifecycle
+{
+public:
+    static void ensure_initialized()
     {
-    public:
-        static void ensure_initialized()
+        if (!s_initialized_)
         {
-            if (!s_initialized_)
-            {
-                Aws::SDKOptions opts;
-                opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
-                Aws::InitAPI(opts);
-                s_initialized_ = true;
-            }
+            Aws::SDKOptions opts;
+            opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
+            Aws::InitAPI(opts);
+            s_initialized_ = true;
         }
+    }
+
+private:
+    static bool s_initialized_;
+};
+bool AwsSdkLifecycle::s_initialized_ = false;
+// NOTE: We intentionally never call Aws::ShutdownAPI.  Static destruction
+// order between C++ global destructors and internal SDK thread/logger
+// globals causes crashes on exit.  The OS reclaims everything.
+
+// Extract credentials from config; returns empty shared_ptr if not set.
+std::shared_ptr<Aws::Auth::AWSCredentialsProvider> make_credentials_provider(
+    const StorageConfig &cfg)
+{
+    if (!cfg.s3_access_key.empty() && !cfg.s3_secret_key.empty())
+    {
+        return std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(
+            cfg.s3_access_key, cfg.s3_secret_key);
+    }
+    // Default credential chain (env, profile, IAM role, etc.)
+    return nullptr;
+}
+
+// Build an S3 client configuration suitable for the given StorageConfig.
+// Handles MinIO endpoints, custom regions, etc.
+Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
+{
+    Aws::S3::S3ClientConfiguration s3cfg;
+    s3cfg.region = cfg.s3_region;
+    s3cfg.endpointOverride = cfg.s3_endpoint;
+    s3cfg.useVirtualAddressing = cfg.s3_endpoint.empty();
+    s3cfg.scheme = Aws::Http::Scheme::HTTP;
+    s3cfg.verifySSL = false;
+    s3cfg.payloadSigningPolicy =
+        Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never;
+    return s3cfg;
+}
+
+constexpr size_t MULTIPART_THRESHOLD = 64ULL * 1024 * 1024; // 64 MiB
+
+// -----------------------------------------------------------------------
+// Cache meta helpers  –  persist {size, last_modified} alongside
+//                        locally cached S3 objects for staleness checks.
+// -----------------------------------------------------------------------
+std::string cache_meta_path(const std::string &local_path)
+{
+    return local_path + ".cache_meta";
+}
+
+void write_cache_meta(const std::string &local_path, size_t size,
+                        const std::string &last_modified)
+{
+    std::string meta = cache_meta_path(local_path);
+    std::ofstream f(meta, std::ios::trunc);
+    if (f)
+        f << size << '\n' << last_modified << '\n';
+    // Silently ignore write failures (non-fatal; worst case re-download)
+}
+
+std::pair<size_t, std::string> read_cache_meta(const std::string &local_path)
+{
+    std::string meta = cache_meta_path(local_path);
+    std::ifstream f(meta);
+    size_t size = 0;
+    std::string mtime;
+    if (f >> size)
+    {
+        f.ignore();          // skip newline after size
+        std::getline(f, mtime);
+    }
+    return {size, mtime};
+}
+
+// =======================================================================
+// StorageProgress: throttled progress reporter for large S3 transfers.
+//
+//   - On a TTY: redraws a single-line progress bar with \r (every 200 ms).
+//   - Off a TTY (pipe/file/log): emits a newline-terminated line at most
+//     every 5 s, so logs stay readable.
+//
+// Small transfers (< 1 MiB) that finish within the first throttle window
+// print nothing at all, keeping small-object I/O quiet.
+//
+// Thread-safe: AWS SDK fires DataReceived/DataSent events from its HTTP
+// worker thread, so add() must be safe to call concurrently.
+// =======================================================================
+class StorageProgress
+{
+    public:
+    explicit StorageProgress(std::string label)
+        : label_(std::move(label)),
+            tty_(::isatty(::fileno(stdout))),
+            last_report_(Clock::now())
+    {
+    }
+
+    StorageProgress(std::string label, size_t total)
+        : label_(std::move(label)), total_(total),
+            tty_(::isatty(::fileno(stdout))),
+            last_report_(Clock::now())
+    {
+    }
+
+    // Total may be unknown for streaming writes (e.g. multipart upload
+    // fed by an ostream the caller writes to incrementally).  When unset,
+    // the reporter shows transferred bytes instead of a percentage.
+    void set_total(size_t total) { total_ = total; }
+
+    void add(size_t delta)
+    {
+        size_t cur =
+            done_.fetch_add(delta, std::memory_order_relaxed) + delta;
+        maybe_report(cur);
+    }
+
+    void finish()
+    {
+        size_t cur = done_.load(std::memory_order_relaxed);
+        std::lock_guard<std::mutex> lk(mtx_);
+        if (ever_printed_ || cur >= kMinBytes)
+        {
+            // Avoid reprinting if the last intermediate draw already
+            // showed this exact byte count (e.g. a fast transfer whose
+            // final chunk landed on a throttle tick).
+            if (!(ever_printed_ && last_printed_bytes_ == cur))
+                print_locked(cur);
+            if (tty_)
+                diskann::cout << "\n" << std::flush;
+        }
+    }
 
     private:
-        static bool s_initialized_;
-    };
-    bool AwsSdkLifecycle::s_initialized_ = false;
-    // NOTE: We intentionally never call Aws::ShutdownAPI.  Static destruction
-    // order between C++ global destructors and internal SDK thread/logger
-    // globals causes crashes on exit.  The OS reclaims everything.
+    using Clock = std::chrono::steady_clock;
 
-    // Extract credentials from config; returns empty shared_ptr if not set.
-    std::shared_ptr<Aws::Auth::AWSCredentialsProvider> make_credentials_provider(
-        const StorageConfig &cfg)
+    void maybe_report(size_t bytes)
     {
-        if (!cfg.s3_access_key.empty() && !cfg.s3_secret_key.empty())
+        auto t = Clock::now();
+        std::lock_guard<std::mutex> lk(mtx_);
+        auto interval = tty_ ? kTtyInterval : kLogInterval;
+        if (t - last_report_ < interval)
+            return;
+        last_report_ = t;
+        print_locked(bytes);
+        ever_printed_ = true;
+    }
+
+    static std::string human(uint64_t b)
+    {
+        char buf[32];
+        if (b >= (1ULL << 30))
+            std::snprintf(buf, sizeof(buf), "%.2f GiB",
+                            b / static_cast<double>(1ULL << 30));
+        else if (b >= (1ULL << 20))
+            std::snprintf(buf, sizeof(buf), "%.2f MiB",
+                            b / static_cast<double>(1ULL << 20));
+        else if (b >= (1ULL << 10))
+            std::snprintf(buf, sizeof(buf), "%.2f KiB",
+                            b / static_cast<double>(1ULL << 10));
+        else
+            std::snprintf(buf, sizeof(buf), "%llu B",
+                            static_cast<unsigned long long>(b));
+        return buf;
+    }
+
+    void print_locked(size_t bytes)
+    {
+        std::ostringstream os;
+        if (tty_)
+            os << "\r";
+        os << label_ << " ";
+        if (total_)
         {
-            return std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(
-                cfg.s3_access_key, cfg.s3_secret_key);
+            double pct =
+                *total_ ? static_cast<double>(bytes) /
+                                static_cast<double>(*total_)
+                        : 1.0;
+            if (pct > 1.0)
+                pct = 1.0;
+            os << static_cast<int>(pct * 100) << "% (" << human(bytes)
+                << "/" << human(*total_) << ")";
         }
-        // Default credential chain (env, profile, IAM role, etc.)
-        return nullptr;
-    }
-
-    // Build an S3 client configuration suitable for the given StorageConfig.
-    // Handles MinIO endpoints, custom regions, etc.
-    Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
-    {
-        Aws::S3::S3ClientConfiguration s3cfg;
-        s3cfg.region = cfg.s3_region;
-        s3cfg.endpointOverride = cfg.s3_endpoint;
-        s3cfg.useVirtualAddressing = cfg.s3_endpoint.empty();
-        s3cfg.scheme = Aws::Http::Scheme::HTTP;
-        s3cfg.verifySSL = false;
-        s3cfg.payloadSigningPolicy =
-            Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never;
-        return s3cfg;
-    }
-
-    constexpr size_t MULTIPART_THRESHOLD = 64ULL * 1024 * 1024; // 64 MiB
-
-    // -----------------------------------------------------------------------
-    // Cache meta helpers  –  persist {size, last_modified} alongside
-    //                        locally cached S3 objects for staleness checks.
-    // -----------------------------------------------------------------------
-    std::string cache_meta_path(const std::string &local_path)
-    {
-        return local_path + ".cache_meta";
-    }
-
-    void write_cache_meta(const std::string &local_path, size_t size,
-                          const std::string &last_modified)
-    {
-        std::string meta = cache_meta_path(local_path);
-        std::ofstream f(meta, std::ios::trunc);
-        if (f)
-            f << size << '\n' << last_modified << '\n';
-        // Silently ignore write failures (non-fatal; worst case re-download)
-    }
-
-    std::pair<size_t, std::string> read_cache_meta(const std::string &local_path)
-    {
-        std::string meta = cache_meta_path(local_path);
-        std::ifstream f(meta);
-        size_t size = 0;
-        std::string mtime;
-        if (f >> size)
+        else
         {
-            f.ignore();          // skip newline after size
-            std::getline(f, mtime);
+            os << human(bytes);
         }
-        return {size, mtime};
+        if (!tty_)
+            os << "\n";
+        diskann::cout << os.str() << std::flush;
+        last_printed_bytes_ = bytes;
     }
+
+    std::string label_;
+    std::optional<size_t> total_;
+    std::atomic<size_t> done_{0};
+    std::mutex mtx_;
+    Clock::time_point last_report_;
+    bool ever_printed_ = false;
+    bool tty_;
+    size_t last_printed_bytes_ = 0;
+    static constexpr auto kTtyInterval = std::chrono::milliseconds(200);
+    static constexpr auto kLogInterval = std::chrono::seconds(5);
+    static constexpr size_t kMinBytes = 1ULL << 20; // 1 MiB
+};
+
+// =======================================================================
+// s3_get_to_file: streaming GET that writes the response body directly to
+// `local_path` via an Aws::FStream.
+//
+// This is the critical fix for large-object downloads: by installing a
+// custom ResponseStreamFactory we override the SDK default (which buffers
+// the entire body into an in-memory Aws::StringBuf).  Socket data is
+// written straight to disk; only a small SDK-internal read buffer is in
+// RAM at any time.
+//
+// `range` (e.g. "bytes=0-1048575") restricts the byte range; empty means
+// the full object.  `progress` (optional) receives incremental byte
+// counts via the SDK's DataReceivedEventHandler.
+//
+// The GetObject outcome is destroyed before this function returns, which
+// closes/flushes the underlying FStream, so the file is complete on disk
+// when the call returns.
+// =======================================================================
+struct GetToFileResult
+{
+    bool success = false;
+    std::string error;
+    long long content_length = 0;
+    std::string last_modified; // GMT string, RFC 1123
+};
+
+GetToFileResult s3_get_to_file(
+    const std::shared_ptr<Aws::S3::S3Client> &client,
+    const StoragePath &path, const std::string &local_path,
+    const std::string &range, StorageProgress *progress)
+{
+    Aws::S3::Model::GetObjectRequest req;
+    req.SetBucket(path.bucket());
+    req.SetKey(path.key());
+    if (!range.empty())
+        req.SetRange(range);
+
+    // Stream the response body straight to disk — never buffered in RAM.
+    // The factory is invoked synchronously inside client->GetObject(),
+    // so capturing local_path by reference is safe.
+    req.SetResponseStreamFactory([&local_path]() {
+        return Aws::New<Aws::FStream>(
+            "s3_get_to_file", local_path.c_str(),
+            std::ios::binary | std::ios::out | std::ios::trunc);
+    });
+
+    if (progress)
+    {
+        req.SetDataReceivedEventHandler(
+            [progress](const Aws::Http::HttpRequest *,
+                        Aws::Http::HttpResponse *, long long bytes) {
+                progress->add(static_cast<size_t>(bytes));
+            });
+    }
+
+    auto outcome = client->GetObject(req);
+    if (progress)
+        progress->finish();
+
+    GetToFileResult r;
+    if (!outcome.IsSuccess())
+    {
+        r.error = outcome.GetError().GetMessage();
+        return r; // outcome destroyed here -> FStream closed/flushed
+    }
+    auto &res = outcome.GetResult();
+    r.success = true;
+    r.content_length = res.GetContentLength();
+    r.last_modified =
+        res.GetLastModified().ToGmtString("%a, %d %b %Y %H:%M:%S GMT");
+    return r; // outcome destroyed -> file flushed & closed
+}
 
 } // anonymous namespace
 
@@ -405,35 +614,24 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
         // HEAD failed or cache is stale — fall through to re-download
     }
 
-    // --- Full download ---
-    Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(path.bucket());
-    req.SetKey(path.key());
-
-    auto outcome = impl_->client->GetObject(req);
-    if (!outcome.IsSuccess())
+    // --- Full download (streamed straight to disk — no full-body buffering) ---
+    //
+    // We install a custom ResponseStreamFactory that returns an Aws::FStream
+    // on `local_path`, so the SDK writes socket data directly to disk.  The
+    // previous implementation did `ofs << body.rdbuf()` on the *default*
+    // response stream, which the SDK backs with an in-memory Aws::StringBuf —
+    // i.e. the entire object was resident in RAM before being copied to disk.
+    StorageProgress progress("S3 download " + path.key());
+    auto res = s3_get_to_file(impl_->client, path, local_path,
+                              /*range=*/"", &progress);
+    if (!res.success)
     {
         throw diskann::ANNException(
-            "S3StorageBackend::ensure_local: " +
-                outcome.GetError().GetMessage(),
-            -1);
+            "S3StorageBackend::ensure_local: " + res.error, -1);
     }
 
-    auto &result = outcome.GetResult();
-    auto &body = result.GetBody();
-
-    size_t remote_size = static_cast<size_t>(result.GetContentLength());
-    std::string remote_mtime = result.GetLastModified().ToGmtString(
-        "%a, %d %b %Y %H:%M:%S GMT");
-
-    std::ofstream ofs(local_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open())
-    {
-        throw diskann::ANNException(
-            "S3StorageBackend::ensure_local: cannot write " + local_path, -1);
-    }
-    ofs << body.rdbuf();
-    ofs.close();
+    size_t remote_size = static_cast<size_t>(res.content_length);
+    const std::string &remote_mtime = res.last_modified;
 
     write_cache_meta(local_path, remote_size, remote_mtime);
     return local_path;
@@ -496,27 +694,27 @@ std::string S3StorageBackend::ensure_local_prefix(
         }
     }
 
-    // --- Download ---
+    // --- Download (streamed straight to disk — no full-body buffering) ---
+    //
+    // The previous implementation used open_read_with_range() + a 64 KiB
+    // chunk loop.  That did NOT avoid the in-memory copy: open_read_with_range
+    // calls GetObject with the SDK default response-stream factory, which
+    // buffers the *entire* requested range into an in-memory Aws::StringBuf
+    // before the chunk loop runs.  We now install a custom ResponseStreamFactory
+    // that writes the byte range directly to `local_path`.
     size_t range_end = (num_bytes > 0) ? (num_bytes - 1) : 0;
-    auto data_stream = open_read_with_range(path, 0, range_end);
+    std::string range =
+        "bytes=0-" + std::to_string(range_end);
 
-    std::ofstream ofs(local_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open())
+    StorageProgress progress("S3 prefix-download " + path.key(),
+                             num_bytes);
+    auto res = s3_get_to_file(impl_->client, path, local_path,
+                              range, &progress);
+    if (!res.success)
     {
         throw diskann::ANNException(
-            "S3StorageBackend::ensure_local_prefix: cannot write " + local_path, -1);
+            "S3StorageBackend::ensure_local_prefix: " + res.error, -1);
     }
-
-    std::vector<char> buf(64 * 1024);
-    size_t remaining = num_bytes;
-    while (remaining > 0)
-    {
-        size_t chunk = std::min(remaining, buf.size());
-        data_stream->read(buf.data(), static_cast<std::streamsize>(chunk));
-        ofs.write(buf.data(), static_cast<std::streamsize>(chunk));
-        remaining -= chunk;
-    }
-    ofs.close();
 
     auto obj_info = head_object(path);
     write_cache_meta(local_path, obj_info.size, obj_info.last_modified);
@@ -762,7 +960,8 @@ public:
     S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path)
         : backend_(backend), path_(path),
           part_size_(backend->config().s3_part_size),
-          num_buffers_(std::max<size_t>(2, backend->config().s3_multipart_buffers))
+          num_buffers_(std::max<size_t>(2, backend->config().s3_multipart_buffers)),
+          progress_("S3 multipart upload " + path.key())
     {
         // The active buffer is the put area; the remaining buffers form a
         // free pool used for asynchronous uploads.
@@ -898,6 +1097,7 @@ private:
              -> Aws::S3::Model::CompletedPart {
                 auto cp = upload_part(client, bucket, key, upload_id, pn,
                                       buf.data(), len);
+                this->progress_.add(len); // bytes actually uploaded
                 this->release_buffer(std::move(buf));
                 return cp;
             });
@@ -933,6 +1133,8 @@ private:
                 return;
             // Entire object fits in one part. Use put_buffer.
             backend_->put_buffer(path_, active_buffer_.data(), len);
+            progress_.add(len);
+            progress_.finish();
             return;
         }
 
@@ -947,6 +1149,7 @@ private:
                 impl.client, path_.bucket(), path_.key(),
                 guard_->upload_id(), part_number_, active_buffer_.data(), remaining);
             parts_.push_back(std::move(cp));
+            progress_.add(remaining);
         }
 
         // Wait for all async uploads to finish.
@@ -965,6 +1168,7 @@ private:
             guard_->upload_id(), parts_);
 
         guard_->dismiss(); // success – prevent abort in guard destructor
+        progress_.finish();
     }
 
     // An in-flight (or completed) async upload.
@@ -982,6 +1186,7 @@ private:
     int part_number_ = 0;
     Aws::Vector<Aws::S3::Model::CompletedPart> parts_;
     std::unique_ptr<MultipartUploadGuard> guard_;
+    StorageProgress progress_;
 
     // Buffer pool + async-upload bookkeeping (shared with worker threads).
     std::mutex mtx_;
@@ -1083,7 +1288,22 @@ void S3StorageBackend::put_object(const std::string &local_path, const StoragePa
     req.SetKey(path.key());
     req.SetBody(body);
 
+    // Progress reporting (throttled; quiet for small files).
+    size_t total = 0;
+    {
+        std::error_code sec;
+        auto sz = fs::file_size(local_path, sec);
+        if (!sec)
+            total = static_cast<size_t>(sz);
+    }
+    StorageProgress progress("S3 upload " + path.key(), total);
+    req.SetDataSentEventHandler(
+        [&progress](const Aws::Http::HttpRequest *, long long bytes) {
+            progress.add(static_cast<size_t>(bytes));
+        });
+
     auto outcome = impl_->client->PutObject(req);
+    progress.finish();
     if (!outcome.IsSuccess())
     {
         throw diskann::ANNException(
@@ -1136,6 +1356,33 @@ void S3StorageBackend::upload_file(const std::string &local_path, const StorageP
         "application/octet-stream",
         Aws::Map<Aws::String, Aws::String>());
 
+    // Poll the handle for progress until the transfer finishes.
+    // (TransferHandle has no per-chunk callback; polling GetBytesTransferred()
+    //  is the supported way to report progress from TransferManager.)
+    {
+        const size_t total = static_cast<size_t>(fsize);
+        StorageProgress progress("S3 upload " + path.key(), total);
+        constexpr auto kPollInterval = std::chrono::milliseconds(250);
+        uint64_t last = 0;
+        for (;;)
+        {
+            uint64_t cur = handle->GetBytesTransferred();
+            if (cur > last)
+            {
+                progress.add(static_cast<size_t>(cur - last));
+                last = cur;
+            }
+            auto status = handle->GetStatus();
+            if (status == Aws::Transfer::TransferStatus::COMPLETED ||
+                status == Aws::Transfer::TransferStatus::FAILED ||
+                status == Aws::Transfer::TransferStatus::ABORTED ||
+                status == Aws::Transfer::TransferStatus::CANCELED)
+                break;
+            std::this_thread::sleep_for(kPollInterval);
+        }
+        progress.finish();
+    }
+
     handle->WaitUntilFinished();
 
     if (handle->GetStatus() != Aws::Transfer::TransferStatus::COMPLETED)
@@ -1186,34 +1433,25 @@ void S3StorageBackend::put_buffer(const StoragePath &path, const char *data, siz
 
 // ---------------------------------------------------------------------------
 // download_to_local  –  download S3 object to a local file
+//
+// Streams the response body straight to disk via a custom ResponseStreamFactory
+// (Aws::FStream).  The entire object is never held in RAM — the previous
+// `ofs << body.rdbuf()` implementation relied on the SDK default response
+// stream, which buffers the full body into an in-memory Aws::StringBuf.
 // ---------------------------------------------------------------------------
 void S3StorageBackend::download_to_local(const StoragePath &src, const std::string &local_path)
 {
     std::error_code ec;
     fs::create_directories(fs::path(local_path).parent_path(), ec);
 
-    Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(src.bucket());
-    req.SetKey(src.key());
-
-    auto outcome = impl_->client->GetObject(req);
-    if (!outcome.IsSuccess())
+    StorageProgress progress("S3 download " + src.key());
+    auto res = s3_get_to_file(impl_->client, src, local_path,
+                              /*range=*/"", &progress);
+    if (!res.success)
     {
         throw diskann::ANNException(
-            "S3StorageBackend::download_to_local: " +
-                outcome.GetError().GetMessage(),
-            -1);
+            "S3StorageBackend::download_to_local: " + res.error, -1);
     }
-
-    auto &result = outcome.GetResult();
-    auto &body = result.GetBody();
-
-    std::ofstream ofs(local_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open())
-        throw diskann::ANNException(
-            "S3StorageBackend::download_to_local: cannot write " + local_path, -1);
-    ofs << body.rdbuf();
-    ofs.close();
 }
 
 // ---------------------------------------------------------------------------
