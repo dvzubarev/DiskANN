@@ -1095,8 +1095,7 @@ inline void clean_up_artifacts(tsl::robin_set<std::string> paths_to_clean, tsl::
             for (const auto &suffix : path_suffixes)
             {
                 std::string curr_path_to_clean(path + "_" + suffix);
-                if (std::remove(curr_path_to_clean.c_str()) != 0)
-                    diskann::cout << "Warning: Unable to remove file :" << curr_path_to_clean << std::endl;
+                delete_file(curr_path_to_clean);
             }
         }
         diskann::cout << "Cleaned all artifacts" << std::endl;

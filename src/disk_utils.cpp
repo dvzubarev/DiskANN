@@ -745,14 +745,14 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         {
             // need to copy the labels_to_medoids file to the specified input
             // file
-            std::remove(labels_to_medoids_file.c_str());
+            delete_file(labels_to_medoids_file);
             std::string mem_labels_to_medoid_file = mem_index_path + "_labels_to_medoids.txt";
             copy_file(mem_labels_to_medoid_file, labels_to_medoids_file);
-            std::remove(mem_labels_to_medoid_file.c_str());
+            delete_file(mem_labels_to_medoid_file);
         }
 
-        std::remove(medoids_file.c_str());
-        std::remove(centroids_file.c_str());
+        delete_file(medoids_file);
+        delete_file(centroids_file);
         return 0;
     }
 
@@ -891,19 +891,19 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
             std::string shard_index_file_data = shard_index_file + ".data";
 
-            std::remove(shard_base_file.c_str());
-            std::remove(shard_id_file.c_str());
-            std::remove(shard_index_file.c_str());
-            std::remove(shard_index_file_data.c_str());
+            delete_file(shard_base_file);
+            delete_file(shard_id_file);
+            delete_file(shard_index_file);
+            delete_file(shard_index_file_data);
             if (use_filters)
             {
                 std::string shard_index_label_file = shard_index_file + "_labels.txt";
                 std::string shard_index_univ_label_file = shard_index_file + "_universal_label.txt";
                 std::string shard_index_label_map_file = shard_index_file + "_labels_to_medoids.txt";
-                std::remove(shard_labels_file.c_str());
-                std::remove(shard_index_label_file.c_str());
-                std::remove(shard_index_label_map_file.c_str());
-                std::remove(shard_index_univ_label_file.c_str());
+                delete_file(shard_labels_file);
+                delete_file(shard_index_label_file);
+                delete_file(shard_index_label_map_file);
+                delete_file(shard_index_univ_label_file);
             }
         }
     }
@@ -1630,25 +1630,27 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     if (use_filters)
     {
         copy_file(labels_file_to_use, disk_labels_file);
-        std::remove(mem_labels_file.c_str());
+        delete_file(mem_labels_file);
         if (universal_label != "")
         {
             copy_file(mem_univ_label_file, disk_univ_label_file);
-            std::remove(mem_univ_label_file.c_str());
+            delete_file(mem_univ_label_file);
         }
-        std::remove(augmented_data_file.c_str());
-        std::remove(augmented_labels_file.c_str());
-        std::remove(labels_file_to_use.c_str());
+        delete_file(augmented_data_file);
+        delete_file(augmented_labels_file);
+        delete_file(labels_file_to_use);
     }
     if (created_temp_file_for_processed_data)
-        std::remove(prepped_base.c_str());
+        delete_file(prepped_base);
 
-    std::remove((mem_index_path + ".data").c_str());
-    std::remove((mem_index_path + ".tags").c_str());
+    delete_file(mem_index_path + ".data");
+    delete_file(mem_index_path + ".tags");
     if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
-        std::remove(mem_index_path.c_str());
+        //Do not delete index.
+        //We need it to experiments with disk layout.
+        // delete_file(mem_index_path);
         if (use_disk_pq)
-            std::remove(disk_pq_compressed_vectors_path.c_str());
+            delete_file(disk_pq_compressed_vectors_path);
     }
 
     auto e = std::chrono::high_resolution_clock::now();

@@ -86,7 +86,7 @@ fbin_file_t::fbin_file_t(fbin_file_t&& f){
 fbin_file_t::~fbin_file_t()
 {
     if (own_file_) {
-        std::remove(path.c_str());
+        delete_file(path);
     }
 }
 

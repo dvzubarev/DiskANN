@@ -52,6 +52,8 @@
 #include "linux_aligned_file_reader.h"
 #endif
 
+#include "minio_test_fixture.h"
+
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
 #endif
@@ -60,30 +62,48 @@ namespace data = boost::unit_test::data;
 namespace fs = std::filesystem;
 
 // ===========================================================================
-// Backend selection (mirrors io_primitives_tests.cpp)
+// Backend selection
 // ===========================================================================
+//
+// Each test case runs three times:
+//   Local — all data and index artifacts on the local filesystem.
+//   S3    — all data and index artifacts in an S3 bucket (MinIO).
+//   Mixed — input data (base/query/gt) on S3, index artifacts on local FS.
+//
+// S3 and Mixed require a running MinIO instance (provided by
+// GlobalMinioFixture, registered in s3_storage_backend_tests.cpp). When
+// MinIO is unavailable they skip gracefully.
 
-enum class BackendKind { Local = 0, S3 = 1 };
+enum class BackendKind { Local = 0, S3 = 1, Mixed = 2 };
 
-const char *backend_name(BackendKind k) { return k == BackendKind::Local ? "local" : "s3"; }
+const char *backend_name(BackendKind k)
+{
+    switch (k)
+    {
+    case BackendKind::Local: return "local";
+    case BackendKind::S3: return "s3";
+    case BackendKind::Mixed: return "mixed";
+    }
+    return "?";
+}
 
-// NOTE: only Local is exercised for now; S3 will be re-enabled once the
-// S3 disk-index path is working end to end.
-const BackendKind backend_dataset[] = {BackendKind::Local};
+const BackendKind backend_dataset[] = {BackendKind::Local, BackendKind::S3, BackendKind::Mixed};
 
 std::ostream &operator<<(std::ostream &os, BackendKind k) { return os << backend_name(k); }
 
 // ===========================================================================
-// Fixture: sets up global_backend() and a scratch directory per test
+// Fixture: sets up the mount table and a scratch directory per test
 // ===========================================================================
 
 struct DiskIndexE2EFixture
 {
     BackendKind kind = BackendKind::Local;
-    std::string scratch_dir;
+    std::string scratch_dir;  // local filesystem root (Local & Mixed only)
+    std::string key_prefix;   // unique S3 key prefix (S3 & Mixed only); "" for Local
 
     ~DiskIndexE2EFixture()
     {
+        diskann::reset_global_storage_backend_for_testing();
         if (!scratch_dir.empty())
         {
             std::error_code ec;
@@ -95,35 +115,98 @@ struct DiskIndexE2EFixture
     {
         kind = k;
 
-        if (k == BackendKind::S3)
-            return; // not exercised yet; test will skip
+        if (k == BackendKind::S3 || k == BackendKind::Mixed)
+        {
+            if (!g_minio_ready)
+                return; // will skip
+        }
 
         diskann::reset_global_storage_backend_for_testing();
 
-        // Local: default backend is a LocalStorageBackend, no init required.
+        // Generate a unique key prefix so that successive test cases (and
+        // successive program runs) don't trip over each other's stale S3
+        // objects. For Local mode the unique scratch_dir already provides
+        // isolation, so no key_prefix is needed.
+        if (k == BackendKind::S3 || k == BackendKind::Mixed)
+            key_prefix = make_key_prefix();
+        else
+            key_prefix.clear();
+
+        diskann::StorageConfig cfg;
+
+        if (k == BackendKind::Local)
+        {
+            scratch_dir = make_scratch_dir();
+            cfg.mounts.push_back(diskann::parse_mount_spec("^=file://" + scratch_dir));
+        }
+        else if (k == BackendKind::S3)
+        {
+            // Everything goes to S3 via a catch-all mount. The unique
+            // key_prefix is baked into the logical paths themselves
+            // (e.g. "e2e_42_1/index/...").
+            std::string bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
+            cfg.mounts.push_back(diskann::parse_mount_spec("^=s3://" + bucket));
+            add_s3_conn(cfg);
+        }
+        else // Mixed
+        {
+            // Input data (<key_prefix>data/...) → S3;
+            // everything else (<key_prefix>index/...) → local FS.
+            scratch_dir = make_scratch_dir();
+            std::string bucket = minio_helpers::get_env("S3_BUCKET", "diskann-test");
+            cfg.mounts.push_back(diskann::parse_mount_spec("^" + key_prefix + "data/=s3://" + bucket));
+            cfg.mounts.push_back(diskann::parse_mount_spec("^" + key_prefix + "=file://" + scratch_dir));
+            add_s3_conn(cfg);
+        }
+
+        diskann::init_global_storage_backend(cfg);
+    }
+
+    bool should_skip() const
+    {
+        if (kind == BackendKind::Local)
+            return false;
+        return !g_minio_ready;
+    }
+
+    // Logical index path prefix: relative to the backend's base (local_root /
+    // S3 bucket). Each build step writes into its own sub-directory under it
+    // (e.g. `<prefix>/train_codec/`), wired together via index_artifacts_t.
+    std::string index_path_prefix() const { return key_prefix + "index"; }
+
+    // Logical data directory (base/query/gt files).
+    std::string data_dir() const { return key_prefix + "data"; }
+
+private:
+    static std::string make_scratch_dir()
+    {
         std::string base = "/tmp/diskann_e2e_" + std::to_string(std::rand());
         // The name is deterministic (std::rand() without srand), so a prior
         // crashed run may have left stale files. Clean slate.
         std::error_code ec;
         fs::remove_all(base, ec);
         fs::create_directories(base, ec);
-        scratch_dir = base;
-
-        // Register a catch-all local mount so that all relative paths
-        // (artifact prefixes like "index", data paths like "data/base.u8bin")
-        // resolve under scratch_dir — mirroring how S3 keys are relative to
-        // the bucket. Absolute paths (e.g. DISKANN_SIFT_UINT8_DIR) pass through.
-        diskann::StorageConfig cfg;
-        cfg.mounts.push_back(diskann::parse_mount_spec("^=file://" + scratch_dir));
-        diskann::init_global_storage_backend(cfg);
+        return base;
     }
 
-    bool should_skip() const { return kind == BackendKind::S3; }
+    // Unique per-process, per-test-case key prefix for S3 objects.
+    // Combines PID (uniqueness across program runs) with a monotonic counter
+    // (uniqueness within a single run).
+    static std::string make_key_prefix()
+    {
+        static int counter = 0;
+        return "e2e_" + std::to_string(getpid()) + "_" + std::to_string(++counter) + "/";
+    }
 
-    // Logical index path prefix: relative to the backend's base (local_root /
-    // S3 bucket). Each build step writes into its own sub-directory under it
-    // (e.g. `index/train_codec/`), wired together via index_artifacts_t.
-    std::string index_path_prefix() const { return "index"; }
+    static void add_s3_conn(diskann::StorageConfig &cfg)
+    {
+        cfg.s3_endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
+        cfg.s3_region = "us-east-1";
+        cfg.s3_access_key = "minioadmin";
+        cfg.s3_secret_key = "minioadmin";
+        cfg.local_cache_dir = "/tmp/diskann_e2e_cache";
+        cfg.local_tmp_dir = "/tmp";
+    }
 };
 
 // ===========================================================================
@@ -533,6 +616,21 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
                 BOOST_TEST(run_partition_build_index(a, cfg, (uint32_t)p) == 0);
             }
             BOOST_TEST(run_partition_merge(a, cfg) == 0);
+
+            // After merge, the per-shard temp files (_subshard-*_ids_uint32.bin,
+            // _subshard-*_mem.index, etc.) and the _centroids.bin file should
+            // have been deleted by build_merged_vamana_index's cleanup loop.
+            // This verifies that delete_file() routes through the storage
+            // backend (S3 or local) rather than silently no-op'ing like
+            // std::remove() would on S3 paths.
+            BOOST_TEST(!diskann::file_exists(merged_index_prefix + "_centroids.bin"));
+            for (size_t p = 0; p < num_parts; ++p)
+            {
+                BOOST_TEST(!diskann::file_exists(merged_index_prefix + "_subshard-" + std::to_string(p) +
+                                                 "_ids_uint32.bin"));
+                BOOST_TEST(!diskann::file_exists(merged_index_prefix + "_subshard-" + std::to_string(p) +
+                                                 "_mem.index"));
+            }
         }
         else
         {
@@ -561,6 +659,14 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         a.set_input(diskann::Artifact::starters, train_starters_dir); // read starter vecs from step 2
         BOOST_TEST(run_create_disc_layout(a, cfg) == 0);
         BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::disk_index) + "_disk.index"));
+
+        // After create_disc_layout, the in-memory graph and its sidecar
+        // files (.data, .tags) should have been deleted — they're intermediates
+        // that are baked into the disk index layout and no longer needed.
+        std::string mem_prefix = a.resolve(diskann::Artifact::mem_index) + "_mem.index";
+        // BOOST_TEST(!diskann::file_exists(mem_prefix));
+        BOOST_TEST(!diskann::file_exists(mem_prefix + ".data"));
+        BOOST_TEST(!diskann::file_exists(mem_prefix + ".tags"));
     }
 }
 
@@ -719,10 +825,10 @@ using namespace diskann_e2e;
 BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, backend_dataset, bk)
 {
     setup(bk);
-    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (MinIO not available)"); return; }
 
     // Generate the synthetic dataset into a sub-directory of the scratch dir.
-    std::string data_dir = "data";
+    std::string data_dir = this->data_dir();
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="
@@ -773,9 +879,9 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic, bac
 BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_faiss_pq_and_starters, backend_dataset, bk)
 {
     setup(bk);
-    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (MinIO not available)"); return; }
 
-    std::string data_dir = "data";
+    std::string data_dir = this->data_dir();
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="
@@ -835,9 +941,9 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_fais
 BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_partitioned, backend_dataset, bk)
 {
     setup(bk);
-    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (MinIO not available)"); return; }
 
-    std::string data_dir = "data";
+    std::string data_dir = this->data_dir();
     SyntheticDatasetConfig dcfg;
     BOOST_TEST_MESSAGE("Generating synthetic dataset into " << data_dir << " (base=" << dcfg.base_num
                                                              << ", dim=" << dcfg.dim << ", queries="
@@ -883,7 +989,7 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
 BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_sift, backend_dataset, bk)
 {
     setup(bk);
-    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (S3 not enabled yet)"); return; }
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (MinIO not available)"); return; }
 
     std::string data_dir = resolve_data_dir();
     if (data_dir.empty() || !fs::exists(data_dir + "/base.u8bin"))
