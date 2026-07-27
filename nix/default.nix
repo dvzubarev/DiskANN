@@ -24,16 +24,19 @@ stdenv.mkDerivation {
 
   nativeBuildInputs = [cmake];
   buildInputs=
-    [libaio boost mkl gperftools faiss-git aws-cpp-s3.dev
-     #testing
-     minio curl] ++
+    [libaio boost mkl gperftools faiss-git aws-cpp-s3.dev] ++
     lib.optionals llvm-env [llvmPackages.openmp];
   cmakeFlags = [
     "-DOMP_PATH=${mkl}/lib"
     "-DMKL_PATH=${mkl}/lib"
     "-DMKL_INCLUDE_PATH=${mkl}/include"
+    "-DUNIT_TEST=on"
   ];
   cmakeBuildType = if debug then "Debug" else "Release";
+
+  doCheck=true;
+  checkPhase=''ctest -R diskann_unit_tests --verbose --output-on-failure'';
+  checkInputs=[minio curl];
 
   enableParallelBuilding=true;
 }

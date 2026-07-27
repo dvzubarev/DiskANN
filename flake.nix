@@ -7,15 +7,16 @@
   };
 
   outputs = { self, nixpkgs, faiss }:
-    let pkgs = import nixpkgs {
+    let pkgs-config = {
+          allowUnfree = true;
+          permittedInsecurePackages = [
+            "minio-2025-10-15T17-29-55Z"
+          ];
+        };
+        pkgs = import nixpkgs {
           system = "x86_64-linux";
           overlays = [ self.overlays.default faiss.overlays.default ];
-          config = {
-            allowUnfree = true;
-            permittedInsecurePackages = [
-              "minio-2025-10-15T17-29-55Z"
-            ];
-          };
+          config = pkgs-config;
         };
     in {
       overlays.default = final: prev: {
@@ -35,6 +36,9 @@
           faiss-git
           diskann;
         default = pkgs.diskann;
+      };
+      passthru = {
+        inherit pkgs-config;
       };
 
       devShells.x86_64-linux = {
