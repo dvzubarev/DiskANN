@@ -42,6 +42,7 @@
 #include <aws/s3/model/UploadPartRequest.h>
 #include <aws/transfer/TransferManager.h>
 #include <aws/core/utils/threading/DefaultExecutor.h>
+#include <boost/circular_buffer.hpp>
 
 namespace fs = std::filesystem;
 
@@ -785,28 +786,325 @@ std::string S3StorageBackend::scan_prefix_cache(
 }
 
 // ============================================================================
-// S3GetObjectStream: an istream that owns a GetObjectResult (keeping its
-// socket-backed ResponseStream alive) and exposes it directly.  The entire
-// S3 response body is never copied into RAM — data streams from the socket
-// on demand.
+// True streaming S3 reader.
+//
+// Problem: client->GetObject(req) is synchronous — curl_easy_perform() blocks
+// until the *entire* response body has been downloaded, feeding chunks to the
+// WriteData callback which writes them into the response body stream.  With the
+// SDK default response-stream factory that stream is an in-memory StringBuf, so
+// the whole object is resident in RAM before GetObject returns.  Even handing
+// the caller result.GetBody() afterwards only lets them read from that buffer —
+// it is not streaming from the socket.
+//
+// Solution: run GetObject on a worker thread and install a custom
+// ResponseStreamFactory whose stream blocks when its buffer is full.  curl's
+// WriteData callback then blocks too (it calls stream.write() on the same
+// thread), pausing the socket read — natural backpressure.  The caller reads
+// from the consumer side of the same shared ring buffer on the foreground
+// thread, so only a bounded amount of data (S3_STREAM_RING_CAP) is ever in
+// RAM at once, regardless of object size.
+//
+// Error handling: a HeadersReceivedEventHandler records whether the HTTP status
+// is 2xx.  When it is not, the producer silently discards subsequent body bytes
+// (the error XML) so the caller never sees them; the worker then closes the
+// ring with the GetObject outcome's error message, and the consumer throws an
+// ANNException on the next read.  This mirrors the old throw-on-failure
+// behaviour of open_read.
+//
+// Cancellation: if the caller destroys the istream before draining it, the ring
+// is cancelled — the producer's next write returns false, WriteData reports 0
+// to curl (aborting the transfer), GetObject returns, and the worker joins.
+//
+// Seeking is meaningless on a live socket stream, so the reader streambuf does
+// NOT override seekoff/seekpos; the std::streambuf defaults return -1 and set
+// failbit, which is the correct signal.
 // ============================================================================
-class S3GetObjectStream : public std::istream
+
+// Bounded shared ring buffer (single producer = curl worker thread,
+// single consumer = caller thread).  Uses boost::circular_buffer for the
+// fixed-capacity circular storage (no manual head/tail/wrap arithmetic, one
+// allocation for the ring's lifetime).  boost::circular_buffer is NOT
+// thread-safe and its default behavior when full is to *overwrite* the front
+// (the opposite of backpressure), so push() gates insertion on reserve() and
+// blocks via condition variables instead.
+constexpr size_t S3_STREAM_RING_CAP = 4ULL * 1024 * 1024; // 4 MiB in flight
+
+struct S3StreamRing
 {
-public:
-    explicit S3GetObjectStream(Aws::S3::Model::GetObjectResult result)
-        : std::istream(result.GetBody().rdbuf()),
-          result_(std::move(result))
+    boost::circular_buffer<char> cb;
+    bool closed = false;         // producer finished (see `error`)
+    bool cancelled = false;      // consumer gave up — abort producer
+    bool error = false;         // closed due to failure
+    std::string error_msg;
+    // Status known after headers (set by HeadersReceivedEventHandler on the
+    // worker thread).  When the response is not 2xx the producer discards body
+    // bytes so the error XML is never delivered to the caller.
+    bool status_known = false;
+    bool status_ok = false;
+    mutable std::mutex mtx;
+    std::condition_variable not_full;
+    std::condition_variable not_empty;
+
+    explicit S3StreamRing(size_t cap) : cb(cap) {}
+
+    // Producer: push n bytes.  Blocks while the ring is full.  Returns false
+    // if the ring was cancelled or closed (caller should abort the transfer).
+    bool push(const char *data, size_t n)
     {
+        std::unique_lock<std::mutex> lk(mtx);
+        // For non-2xx responses, silently drop the (error) body — the worker
+        // will report the failure via close().
+        if (status_known && !status_ok)
+            return true;
+        size_t pushed = 0;
+        while (pushed < n)
+        {
+            not_full.wait(lk, [this] {
+                return cb.reserve() > 0 || cancelled || closed;
+            });
+            if (cancelled || closed)
+                return false;
+            // Re-check status in case headers arrived while we were waiting.
+            if (status_known && !status_ok)
+                return true;
+            // insert(end, first, last) is safe: we never insert more than
+            // reserve(), so the overwrite-when-full path cannot trigger.
+            size_t to_insert = std::min(n - pushed, cb.reserve());
+            cb.insert(cb.end(), data + pushed, data + pushed + to_insert);
+            pushed += to_insert;
+            not_empty.notify_one();
+        }
+        return true;
     }
 
-    // Non-copyable, non-movable
-    S3GetObjectStream(const S3GetObjectStream &) = delete;
-    S3GetObjectStream &operator=(const S3GetObjectStream &) = delete;
-    S3GetObjectStream(S3GetObjectStream &&) = delete;
-    S3GetObjectStream &operator=(S3GetObjectStream &&) = delete;
+    // Consumer: read up to n bytes into dst.  Blocks until at least one byte is
+    // available or the ring is closed.  Returns bytes read; 0 means EOF.
+    size_t pop(char *dst, size_t n)
+    {
+        std::unique_lock<std::mutex> lk(mtx);
+        not_empty.wait(lk, [this] {
+            return !cb.empty() || closed;
+        });
+        if (cb.empty())
+            return 0; // closed and empty -> EOF (or error; checked by caller)
+        size_t to_read = std::min(n, cb.size());
+        // array_one()/array_two() expose the two contiguous segments so we
+        // can memcpy directly — no iterator overhead.
+        auto ar1 = cb.array_one();
+        size_t from1 = std::min(to_read, ar1.second);
+        std::memcpy(dst, ar1.first, from1);
+        if (to_read > from1)
+        {
+            auto ar2 = cb.array_two();
+            std::memcpy(dst + from1, ar2.first, to_read - from1);
+        }
+        cb.erase_begin(to_read); // O(1) for scalar types (pointer bump)
+        not_full.notify_one();
+        return to_read;
+    }
 
-private:
-    Aws::S3::Model::GetObjectResult result_;
+    // Producer: signal completion.  If !ok, discards any buffered error body
+    // so the caller never observes it.
+    void close(bool ok, std::string msg)
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            closed = true;
+            if (!ok)
+            {
+                error = true;
+                error_msg = std::move(msg);
+                cb.clear();
+            }
+        }
+        not_empty.notify_all();
+        not_full.notify_all();
+    }
+
+    // Consumer: give up — wake the producer so it can abort.
+    void cancel()
+    {
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            cancelled = true;
+        }
+        not_full.notify_all();
+    }
+
+    bool has_error() const
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        return error;
+    }
+    std::string error_message() const
+    {
+        std::lock_guard<std::mutex> lk(mtx);
+        return error_msg;
+    }
+};
+
+// Producer-side streambuf installed via SetResponseStreamFactory.  curl's
+// WriteData callback writes to this stream (sputn -> xsputn) and queries tellp
+// before each write, so seekoff(0, cur, out) must return a valid position.
+class S3ProducerStreamBuf : public std::streambuf
+{
+  public:
+    explicit S3ProducerStreamBuf(std::shared_ptr<S3StreamRing> ring)
+        : ring_(std::move(ring)) {}
+
+  protected:
+    std::streamsize xsputn(const char *s, std::streamsize n) override
+    {
+        if (n <= 0)
+            return 0;
+        if (!ring_->push(s, static_cast<size_t>(n)))
+            return 0; // cancelled/closed -> sputn returns < n -> stream failbit
+        pos_ += n;
+        return n;
+    }
+
+    int_type overflow(int_type ch) override
+    {
+        if (traits_type::eq_int_type(ch, traits_type::eof()))
+            return traits_type::eof();
+        char c = static_cast<char>(ch);
+        if (!ring_->push(&c, 1))
+            return traits_type::eof();
+        pos_ += 1;
+        return ch;
+    }
+
+    // tellp() support: the curl write callback calls tellp() before every
+    // write and aborts if it returns -1.  We report a monotonic byte counter.
+    pos_type seekoff(off_type off, std::ios_base::seekdir dir,
+                     std::ios_base::openmode which) override
+    {
+        if ((which & std::ios_base::out) &&
+            dir == std::ios_base::cur && off == 0)
+            return pos_;
+        return pos_type(off_type(-1));
+    }
+
+    pos_type seekpos(pos_type, std::ios_base::openmode) override
+    {
+        return pos_type(off_type(-1));
+    }
+
+    int sync() override { return 0; }
+
+  private:
+    std::shared_ptr<S3StreamRing> ring_;
+    pos_type pos_ = 0;
+};
+
+// Consumer-side streambuf returned to the caller of open_read().
+class S3StreamingReadBuf : public std::streambuf
+{
+  public:
+    explicit S3StreamingReadBuf(std::shared_ptr<S3StreamRing> ring)
+        : ring_(std::move(ring))
+    {
+        buf_.resize(64 * 1024);
+    }
+
+    ~S3StreamingReadBuf() override { ring_->cancel(); }
+
+  protected:
+    int_type underflow() override
+    {
+        if (gptr() < egptr())
+            return traits_type::to_int_type(*gptr());
+        size_t got = ring_->pop(buf_.data(), buf_.size());
+        if (got == 0)
+        {
+            if (ring_->has_error())
+            {
+                error_msg_ = ring_->error_message();
+                throw diskann::ANNException(
+                    "S3 streaming read failed: " + error_msg_, -1);
+            }
+            return traits_type::eof();
+        }
+        setg(buf_.data(), buf_.data(), buf_.data() + got);
+        return traits_type::to_int_type(*gptr());
+    }
+
+    // No seekoff/seekpos override: seeking a live socket stream is meaningless;
+    // the std::streambuf defaults return -1 and set failbit.
+
+  private:
+    std::shared_ptr<S3StreamRing> ring_;
+    std::vector<char> buf_;
+    std::string error_msg_;
+};
+
+// istream wrapper that owns the ring, the read buf, and the worker future.
+class S3StreamingIstream : public std::istream
+{
+  public:
+    S3StreamingIstream(std::shared_ptr<Aws::S3::S3Client> client,
+                       const StoragePath &path,
+                       const std::string &range)
+        : std::istream(nullptr),
+          ring_(std::make_shared<S3StreamRing>(S3_STREAM_RING_CAP)),
+          readbuf_(ring_)
+    {
+        this->rdbuf(&readbuf_);
+
+        Aws::S3::Model::GetObjectRequest req;
+        req.SetBucket(path.bucket());
+        req.SetKey(path.key());
+        if (!range.empty())
+            req.SetRange(range);
+
+        auto ring = ring_;
+        req.SetResponseStreamFactory([ring]() {
+            auto pb = Aws::MakeUnique<S3ProducerStreamBuf>(
+                "S3ProducerStreamBuf", ring);
+            return Aws::New<Aws::Utils::Stream::DefaultUnderlyingStream>(
+                "S3ProducerStreamBuf", std::move(pb));
+        });
+
+        // Record HTTP status as soon as headers arrive so the producer can
+        // discard error-response bodies before they reach the caller.
+        req.SetHeadersReceivedEventHandler(
+            [ring](const Aws::Http::HttpRequest *, Aws::Http::HttpResponse *resp) {
+                bool ok = resp &&
+                          static_cast<int>(resp->GetResponseCode()) / 100 == 2;
+                std::lock_guard<std::mutex> lk(ring->mtx);
+                ring->status_known = true;
+                ring->status_ok = ok;
+            });
+
+        // Run the (synchronous, blocking) GetObject on a worker thread; curl
+        // streams chunks into the ring via the producer streambuf.
+        fut_ = std::async(std::launch::async,
+            [client, req, ring]() mutable {
+                auto outcome = client->GetObject(req);
+                bool ok = outcome.IsSuccess();
+                std::string err = ok ? std::string()
+                                     : outcome.GetError().GetMessage();
+                ring->close(ok, std::move(err));
+                // outcome destroyed here -> ResponseStream -> DefaultUnderlyingStream
+                // -> S3ProducerStreamBuf freed (data already copied into ring).
+            });
+    }
+
+    ~S3StreamingIstream() override
+    {
+        // If the caller did not drain the stream, cancel so the worker's
+        // producer unblocks and GetObject aborts; then join the worker.
+        ring_->cancel();
+        try { if (fut_.valid()) fut_.wait(); } catch (...) {}
+    }
+
+    S3StreamingIstream(const S3StreamingIstream &) = delete;
+    S3StreamingIstream &operator=(const S3StreamingIstream &) = delete;
+
+  private:
+    std::shared_ptr<S3StreamRing> ring_;
+    S3StreamingReadBuf readbuf_;
+    std::future<void> fut_;
 };
 
 // ---------------------------------------------------------------------------
@@ -1214,51 +1512,27 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// open_read  –  full-object GET, returns a zero-copy streaming istream
+// open_read  –  full-object GET.  Returns a truly streaming istream: GetObject
+//               runs on a worker thread and curl's body callback feeds a bounded
+//               ring buffer; the caller reads from it with full backpressure.
+//               The entire object is never held in RAM.
 // ---------------------------------------------------------------------------
 std::unique_ptr<std::istream> S3StorageBackend::open_read(const StoragePath &path)
 {
-    Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(path.bucket());
-    req.SetKey(path.key());
-
-    auto outcome = impl_->client->GetObject(req);
-    if (!outcome.IsSuccess())
-    {
-        throw diskann::ANNException(
-            "S3StorageBackend::open_read: " +
-                outcome.GetError().GetMessage(),
-            -1);
-    }
-
-    // Take ownership of the result; its ResponseStream keeps the socket
-    // connection alive.  Data streams directly from the socket — no copy.
-    return std::make_unique<S3GetObjectStream>(std::move(outcome).GetResultWithOwnership());
+    return std::make_unique<S3StreamingIstream>(
+        impl_->client, path, /*range=*/"");
 }
 
 // ---------------------------------------------------------------------------
-// open_read_with_range  –  byte-range GET, zero-copy streaming
+// open_read_with_range  –  byte-range GET, truly streaming (see open_read).
 // ---------------------------------------------------------------------------
 std::unique_ptr<std::istream> S3StorageBackend::open_read_with_range(
     const StoragePath &path, size_t start, size_t end)
 {
-    Aws::S3::Model::GetObjectRequest req;
-    req.SetBucket(path.bucket());
-    req.SetKey(path.key());
-
-    std::string range = "bytes=" + std::to_string(start) + "-" + std::to_string(end);
-    req.SetRange(range);
-
-    auto outcome = impl_->client->GetObject(req);
-    if (!outcome.IsSuccess())
-    {
-        throw diskann::ANNException(
-            "S3StorageBackend::open_read_with_range: " +
-                outcome.GetError().GetMessage(),
-            -1);
-    }
-
-    return std::make_unique<S3GetObjectStream>(std::move(outcome).GetResultWithOwnership());
+    std::string range =
+        "bytes=" + std::to_string(start) + "-" + std::to_string(end);
+    return std::make_unique<S3StreamingIstream>(
+        impl_->client, path, range);
 }
 
 // ---------------------------------------------------------------------------
