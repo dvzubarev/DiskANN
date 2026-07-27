@@ -3,7 +3,12 @@
 
 #pragma once
 
+#include <cstdlib>
 #include <string.h>
+#include <string>
+#include <vector>
+
+#include <boost/program_options.hpp>
 
 namespace program_options_utils
 {
@@ -77,5 +82,66 @@ const char *UNIVERSAL_LABEL =
     "in the labels file instead of listing all labels for a node.  DiskANN will not automatically assign a "
     "universal label to a node.";
 const char *FILTERED_LBUILD = "Build complexity for filtered points, higher value results in better graphs";
+
+// ===========================================================================
+// Shared S3 / storage configuration for CLI tools.
+// ===========================================================================
+
+/// Read an environment variable, returning \p fallback if unset or empty.
+inline const char *getenv_or(const char *env_name, const char *fallback = "")
+{
+    const char *v = std::getenv(env_name);
+    return (v && v[0] != '\0') ? v : fallback;
+}
+
+/// Common S3 / remote-storage options shared across CLI tools.
+struct s3_options_t
+{
+    std::vector<std::string> roots;
+    std::string s3_endpoint;
+    std::string s3_region = "us-east-1";
+    std::string s3_access_key;
+    std::string s3_secret_key;
+    std::string local_cache_dir;
+    std::string local_tmp_dir;
+};
+
+/// Add S3 / remote-storage options to \p opts.
+///
+/// Sensitive arguments (s3_access_key, s3_secret_key) automatically fall back
+/// to the corresponding environment variables (S3_ACCESS_KEY, S3_SECRET_KEY)
+/// when not provided on the command line.
+inline void add_s3_options(boost::program_options::options_description &opts, s3_options_t &s3_opts)
+{
+    namespace po = boost::program_options;
+    opts.add_options()
+        ("roots",
+         po::value<std::vector<std::string>>(&s3_opts.roots)->multitoken(),
+         "Mount table entries, format: [^<prefix>=]<uri>. "
+         "Repeatable. An empty <prefix> (no ^...= prefix) is the catch-all. "
+         "URIs: s3://<bucket> (S3 mount), file://<dir> or <dir> (local mount). "
+         "Examples: --roots s3://ann-data  (catch-all S3); "
+         "--roots ^data/=s3://ann-data ^work_dir/=file:///tmp/work (mixed). "
+         "When omitted, absolute paths fall back to local FS and relative paths error.")
+        ("s3_endpoint",
+         po::value<std::string>(&s3_opts.s3_endpoint)->default_value(getenv_or("S3_ENDPOINT")),
+         "S3-compatible endpoint URL (e.g., http://localhost:9000 for MinIO). "
+         "Env: S3_ENDPOINT")
+        ("s3_region",
+         po::value<std::string>(&s3_opts.s3_region)->default_value(getenv_or("S3_REGION", "us-east-1")),
+         "S3 region. Env: S3_REGION")
+        ("s3_access_key",
+         po::value<std::string>(&s3_opts.s3_access_key)->default_value(getenv_or("S3_ACCESS_KEY")),
+         "S3 access key (empty = use default credentials chain). Env: S3_ACCESS_KEY")
+        ("s3_secret_key",
+         po::value<std::string>(&s3_opts.s3_secret_key)->default_value(getenv_or("S3_SECRET_KEY")),
+         "S3 secret key (empty = use default credentials chain). Env: S3_SECRET_KEY")
+        ("local_cache_dir",
+         po::value<std::string>(&s3_opts.local_cache_dir)->default_value(s3_opts.local_cache_dir),
+         "Directory for S3 object cache (default: system temp)")
+        ("local_tmp_dir",
+         po::value<std::string>(&s3_opts.local_tmp_dir)->default_value(s3_opts.local_tmp_dir),
+         "Directory for temporary files (default: system temp)");
+}
 
 } // namespace program_options_utils

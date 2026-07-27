@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -405,6 +406,52 @@ BOOST_DATA_TEST_CASE_F(FbinTestFixture, test_fbin_limit_equals_total, backend_da
     auto vecs = diskann::load_vecs_from_data_file(fbin);
     for (size_t i = 0; i < npts * dim; ++i)
         BOOST_TEST(vecs[i] == data[i]);
+}
+
+// ---------------------------------------------------------------------------
+// 9. ensure_local_fbin works with ibin (int32) format — same header layout.
+// ---------------------------------------------------------------------------
+BOOST_DATA_TEST_CASE_F(FbinTestFixture, test_ensure_local_ibin, backend_dataset, bk)
+{
+    setup(bk);
+    if (should_skip()) { BOOST_TEST_MESSAGE("skipped (no MinIO)"); return; }
+
+    std::string path = test_path("test.gt_ibin");
+
+    const size_t total_npts = 50, dim = 100;
+    std::vector<int32_t> data(total_npts * dim);
+    fill_random(data.data(), data.size());
+    diskann::save_bin<int32_t>(path, data.data(), total_npts, dim);
+
+    // ensure_local_fbin should work for ibin files too (same header format).
+    std::string local = diskann::ensure_local_fbin(path, std::numeric_limits<size_t>::max());
+    BOOST_TEST(!local.empty());
+    BOOST_TEST(std::filesystem::exists(local));
+
+    // The file header still shows the original total_npts.
+    uint32_t rows, cols;
+    {
+        std::ifstream ifs(local, std::ios::binary);
+        BOOST_REQUIRE(ifs.is_open());
+        ifs.read(reinterpret_cast<char*>(&rows), sizeof(uint32_t));
+        ifs.read(reinterpret_cast<char*>(&cols), sizeof(uint32_t));
+    }
+    BOOST_TEST(static_cast<size_t>(rows) == total_npts);
+    BOOST_TEST(static_cast<size_t>(cols) == dim);
+
+    // File should contain the full data: 8 + npts * dim * sizeof(int32_t)
+    size_t expected_size = 8 + total_npts * dim * sizeof(int32_t);
+    std::error_code ec;
+    BOOST_TEST(std::filesystem::file_size(local, ec) == expected_size);
+
+    // Verify the data itself matches what we wrote.
+    std::vector<int32_t> read_back(total_npts * dim);
+    {
+        std::ifstream ifs(local, std::ios::binary);
+        ifs.seekg(8); // skip header
+        ifs.read(reinterpret_cast<char*>(read_back.data()), read_back.size() * sizeof(int32_t));
+    }
+    BOOST_TEST(read_back == data, boost::test_tools::per_element());
 }
 
 BOOST_AUTO_TEST_SUITE_END()
