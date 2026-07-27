@@ -109,6 +109,18 @@ struct DiskIndexE2EFixture
             std::error_code ec;
             fs::remove_all(scratch_dir, ec);
         }
+        // generate_synthetic_dataset uses fs::create_directories() which
+        // always operates on the local filesystem.  For S3/Mixed backends
+        // the key_prefix is a relative path (e.g. "e2e_1234_1/") that
+        // becomes a local directory tree in the CWD — clean it up.
+        if (!key_prefix.empty())
+        {
+            std::string local_dir = key_prefix;
+            if (local_dir.back() == '/')
+                local_dir.pop_back();
+            std::error_code ec;
+            fs::remove_all(local_dir, ec);
+        }
     }
 
     void setup(BackendKind k)
@@ -294,7 +306,11 @@ struct SyntheticDatasetConfig
 /// uint8 data is cast on the fly).
 void generate_synthetic_dataset(const std::string &dir, const SyntheticDatasetConfig &cfg = {})
 {
-    fs::create_directories(dir);
+    // NOTE: no fs::create_directories() here — save_bin() goes through the
+    // storage backend which already ensures parent directories exist.  Using
+    // fs::create_directories() on a logical path like "e2e_<pid>_N/data"
+    // would create an empty local-directory tree in the CWD that is never
+    // cleaned up.
 
     std::mt19937_64 rng(cfg.seed);
     std::uniform_int_distribution<int> byte_dis(0, 255);
