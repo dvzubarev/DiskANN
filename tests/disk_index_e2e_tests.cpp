@@ -382,7 +382,7 @@ struct BuildConfig
 {
     float B = 0.003f;
     float M = 540.0f;
-    uint32_t T = 8;
+    uint32_t T = 4;
 
     size_t train_limit = 100000; ///< PQ codec training sample size.
     size_t base_limit = 100000;  ///< Number of base points to index (0 = all).
@@ -675,7 +675,7 @@ struct SearchConfig
 {
     uint32_t K = 10;
     uint32_t beamwidth = 2;
-    uint32_t num_threads = 8;
+    uint32_t num_threads = 4;
     std::vector<uint32_t> Lvec = {10, 20, 30, 40, 50};
     uint32_t num_nodes_to_cache = 0; ///< matches --num_nodes_to_cache.
     uint32_t batch_size = 1;        ///< batched search (BatchedSearch path; >1 needs faiss index)
