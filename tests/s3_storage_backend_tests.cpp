@@ -27,295 +27,19 @@
 #include <thread>
 #include <vector>
 
-#include <netinet/in.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <boost/test/unit_test.hpp>
 
-#include <boost/asio/io_context.hpp>
-#include <boost/process.hpp>
-#include <boost/process/v1/search_path.hpp>
+#include "minio_test_fixture.h"
 
-#include <aws/core/auth/AWSCredentialsProvider.h>
-#include <aws/core/client/ClientConfiguration.h>
-#include <aws/s3/S3Client.h>
-#include <aws/s3/model/CreateBucketRequest.h>
+namespace utf = boost::unit_test;
 
-#include "storage_backend.h"
+using minio_helpers::ensure_bucket;
+using minio_helpers::get_env;
 
 // ===========================================================================
-// Helpers
+// Register the global MinIO fixture (exactly once per binary)
 // ===========================================================================
-namespace
-{
-
-// Set AWS env vars to avoid SDK trying to reach metadata endpoints.
-void ensure_aws_sdk_sane()
-{
-    setenv("AWS_EC2_METADATA_DISABLED", "true", 0);
-}
-
-// Find a free TCP port on 127.0.0.1 above 45100.
-int find_free_port()
-{
-    int fd = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (fd < 0) return 0;
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0; // kernel picks
-
-    if (::bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) < 0)
-    {
-        ::close(fd);
-        return 0;
-    }
-
-    socklen_t len = sizeof(addr);
-    if (::getsockname(fd, reinterpret_cast<sockaddr*>(&addr), &len) < 0)
-    {
-        ::close(fd);
-        return 0;
-    }
-
-    int port = ntohs(addr.sin_port);
-    ::close(fd);
-    return port;
-}
-
-// Create the test bucket via the AWS S3 SDK (supports MinIO's SigV4).
-// Requires the SDK to be initialised first, which is done by the
-// S3StorageBackend constructor (AwsSdkLifecycle refcount).
-void ensure_bucket(const std::string &bucket, const std::string &endpoint)
-{
-    // Create a throw-away S3StorageBackend to initialise the AWS SDK.
-    diskann::StorageConfig tmp_cfg;
-    tmp_cfg.s3_bucket = bucket;
-    tmp_cfg.s3_endpoint = endpoint;
-    tmp_cfg.s3_region = "us-east-1";
-    tmp_cfg.s3_access_key = "minioadmin";
-    tmp_cfg.s3_secret_key = "minioadmin";
-    auto tmp = std::make_unique<diskann::S3StorageBackend>(tmp_cfg);
-
-    Aws::S3::S3ClientConfiguration s3cfg;
-    s3cfg.region = "us-east-1";
-    s3cfg.endpointOverride = endpoint;
-    s3cfg.scheme = Aws::Http::Scheme::HTTP;
-    s3cfg.verifySSL = false;
-    s3cfg.useVirtualAddressing = false;
-
-    auto creds = std::make_shared<Aws::Auth::SimpleAWSCredentialsProvider>(
-                                                                           "minioadmin", "minioadmin");
-    Aws::S3::S3Client client(creds, nullptr, s3cfg);
-
-    Aws::S3::Model::CreateBucketRequest req;
-    req.SetBucket(bucket);
-    auto outcome = client.CreateBucket(req);
-    if (!outcome.IsSuccess())
-    {
-        auto err = outcome.GetError();
-        // 409 / BucketAlreadyOwnedByYou is OK
-        if (err.GetResponseCode() != Aws::Http::HttpResponseCode::CONFLICT)
-        {
-            std::cout << "CreateBucket warning: " << err.GetMessage() << std::endl;
-        }
-    }
-}
-
-std::string get_env(const char *name, const char *fallback)
-{
-    const char *v = std::getenv(name);
-    return v ? std::string(v) : std::string(fallback);
-}
-
-// Check if MinIO endpoint responds with HTTP 2xx.
-bool endpoint_ready(const std::string &endpoint, int timeout_sec)
-{
-    using namespace std::chrono_literals;
-    auto deadline = std::chrono::steady_clock::now() +
-                    std::chrono::seconds(timeout_sec);
-
-    std::string health_url = endpoint + "/minio/health/live";
-    std::string cmd =
-        "unset http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; "
-        "curl -s -o /dev/null -w '%{http_code}' " + health_url +
-        " > /tmp/diskann_minio_health.txt 2>/dev/null";
-
-    while (std::chrono::steady_clock::now() < deadline)
-    {
-        auto ret = std::system(cmd.c_str());
-        (void)ret;
-
-        std::ifstream ifs("/tmp/diskann_minio_health.txt");
-        std::string code;
-        ifs >> code;
-        if (!code.empty() && code[0] == '2')
-            return true;
-        std::this_thread::sleep_for(500ms);
-    }
-    return false;
-}
-} // anonymous namespace
-
-// ===========================================================================
-// Global MinIO process  —  started once, killed on program exit.
-// ===========================================================================
-struct MinioProcess
-{
-    boost::asio::io_context ctx;
-    boost::process::process proc;
-    int port = 0;
-    bool ready = false;
-
-    MinioProcess()
-        : proc(ctx.get_executor())
-    {
-        // Locate minio binary
-        auto minio_path = boost::process::v1::search_path("minio");
-        if (minio_path.empty())
-        {
-            std::cout << "WARNING: 'minio' not found in PATH; S3 tests will skip" << std::endl;
-            return;
-        }
-
-        // Create data directory
-        std::error_code ec;
-        std::filesystem::create_directories("/tmp/diskann_minio_data", ec);
-
-        // Find a free port above 45100
-        port = find_free_port();
-        if (port == 0)
-        {
-            std::cout << "WARNING: could not find free port; S3 tests will skip" << std::endl;
-            return;
-        }
-
-        std::vector<std::string> args = {
-            "server",
-            "/tmp/diskann_minio_data",
-            "--address", "127.0.0.1:" + std::to_string(port),
-            "--console-address", ":0"
-        };
-
-        try
-        {
-            proc = boost::process::process(
-                ctx.get_executor(),
-                minio_path,
-                args,
-                boost::process::process_stdio{
-                    {},                                         // stdin — inherit
-                    boost::filesystem::path{"/tmp/diskann_minio.log"},  // stdout — file
-                    boost::filesystem::path{"/tmp/diskann_minio.log"}   // stderr — file
-                }
-            );
-
-            BOOST_TEST_MESSAGE("MinIO launched (PID " << proc.id()
-                                << ") on port " << port
-                                << ", waiting for readiness...");
-
-            // Wait for MinIO to respond
-            std::string endpoint = "http://127.0.0.1:" + std::to_string(port);
-            ready = endpoint_ready(endpoint, 15);
-
-            if (!ready)
-            {
-                proc = boost::process::process(ctx.get_executor()); // empty handle
-                std::cout << "WARNING: MinIO did not become ready; S3 tests will skip" << std::endl;
-            }
-        }
-        catch (const std::exception &e)
-        {
-            proc = boost::process::process(ctx.get_executor()); // empty handle
-            std::cout << "WARNING: Failed to launch MinIO: " << e.what()
-                      << "; S3 tests will skip" << std::endl;
-        }
-    }
-
-    ~MinioProcess()
-    {
-        if (proc.is_open())
-        {
-            // process destructor terminates the subprocess if still running.
-        }
-        std::error_code ec;
-        std::filesystem::remove_all("/tmp/diskann_minio_data", ec);
-        std::filesystem::remove("/tmp/diskann_minio.log", ec);
-        BOOST_TEST_MESSAGE("MinIO stopped");
-    }
-};
-
-// Global singleton  —  alive for the whole test suite.
-bool g_minio_ready = false;
-int g_minio_port = 0;
-std::unique_ptr<MinioProcess> g_minio;
-
-// ===========================================================================
-// Global test suite fixture  —  starts MinIO once for all S3 tests.
-// ===========================================================================
-struct GlobalMinioFixture
-{
-    GlobalMinioFixture()
-    {
-        ensure_aws_sdk_sane();
-        g_minio = std::make_unique<MinioProcess>();
-        g_minio_ready = g_minio->ready;
-        g_minio_port = g_minio->port;
-
-        if (!g_minio_ready)
-        {
-            g_minio.reset();
-            std::cout << "WARNING: MinIO not available; S3 tests will skip" << std::endl;
-        }
-        else
-        {
-            std::string endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
-            ensure_bucket(get_env("S3_BUCKET", "diskann-test"), endpoint);
-            std::cout << "MinIO is ready, PID=" << g_minio->proc.id()
-                      << " port=" << g_minio_port << std::endl;
-        }
-    }
-
-    ~GlobalMinioFixture()
-    {
-        g_minio.reset();
-    }
-};
-
 BOOST_TEST_GLOBAL_FIXTURE(GlobalMinioFixture);
-
-// ===========================================================================
-// Per-test fixture: assumes MinIO is already running.
-// ===========================================================================
-struct MinioFixture
-{
-    std::unique_ptr<diskann::S3StorageBackend> backend;
-    bool skip = false;
-
-    MinioFixture()
-    {
-        if (!g_minio_ready)
-        {
-            skip = true;
-            return;
-        }
-
-        std::string endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
-
-        diskann::StorageConfig cfg;
-        cfg.s3_bucket = get_env("S3_BUCKET", "diskann-test");
-        cfg.s3_endpoint = endpoint;
-        cfg.s3_region = "us-east-1";
-        cfg.s3_access_key = "minioadmin";
-        cfg.s3_secret_key = "minioadmin";
-        cfg.local_cache_dir = "/tmp/diskann_test_cache";
-        cfg.local_tmp_dir = "/tmp";
-
-        backend = std::make_unique<diskann::S3StorageBackend>(cfg);
-    }
-};
 
 // ===========================================================================
 // Helpers
@@ -330,29 +54,32 @@ static std::string make_random_content(size_t size)
     return std::string(data.data(), data.size());
 }
 
-#define CHECK_SKIP()                                                           \
-do                                                                         \
-{                                                                          \
-if (mf.skip)                                                           \
-{                                                                      \
-BOOST_TEST_MESSAGE("Skipped (MinIO not available)");               \
-return;                                                            \
-}                                                                      \
-} while (0)
+// ===========================================================================
+// Precondition predicate: skip test if MinIO is not available.
+// ===========================================================================
+struct RequireMinio
+{
+    boost::test_tools::assertion_result operator()(utf::test_unit_id)
+    {
+        if (g_minio_ready)
+            return true;
+        boost::test_tools::assertion_result res(false);
+        res.message() << "MinIO not available";
+        return res;
+    }
+};
 
 // ===========================================================================
-// Test suite
+// Test suite – MinioFixture is applied to every test case automatically.
 // ===========================================================================
-BOOST_AUTO_TEST_SUITE(S3StorageBackend_tests)
+BOOST_FIXTURE_TEST_SUITE(S3StorageBackend_tests, MinioFixture)
 
 // ---------------------------------------------------------------------------
 // 1. exists
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_exists)
+BOOST_AUTO_TEST_CASE(test_exists, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     BOOST_TEST(!b.exists(diskann::StoragePath("nonexistent/object.bin")));
 
@@ -364,11 +91,9 @@ BOOST_AUTO_TEST_CASE(test_exists)
 // ---------------------------------------------------------------------------
 // 2. head_object
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_head_object)
+BOOST_AUTO_TEST_CASE(test_head_object, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "head_test.bin";
     std::string content = "this is a test payload for head_object";
@@ -382,11 +107,9 @@ BOOST_AUTO_TEST_CASE(test_head_object)
 // ---------------------------------------------------------------------------
 // 3. put_buffer + open_read  (round-trip)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_put_buffer_and_read)
+BOOST_AUTO_TEST_CASE(test_put_buffer_and_read, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "roundtrip.bin";
     std::string content = "Round-trip test data!";
@@ -401,11 +124,9 @@ BOOST_AUTO_TEST_CASE(test_put_buffer_and_read)
 // ---------------------------------------------------------------------------
 // 4. open_read_with_range  (byte-range GET)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_open_read_with_range)
+BOOST_AUTO_TEST_CASE(test_open_read_with_range, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "range_test.bin";
     std::string content = "0123456789ABCDEF";
@@ -420,11 +141,9 @@ BOOST_AUTO_TEST_CASE(test_open_read_with_range)
 // ---------------------------------------------------------------------------
 // 5. copy_from_local
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_copy_from_local)
+BOOST_AUTO_TEST_CASE(test_copy_from_local, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     std::string tmp_path = "/tmp/diskann_test_copy_local.bin";
     std::string content = make_random_content(4096);
@@ -450,11 +169,9 @@ BOOST_AUTO_TEST_CASE(test_copy_from_local)
 // ---------------------------------------------------------------------------
 // 6. download_to_local
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_download_to_local)
+BOOST_AUTO_TEST_CASE(test_download_to_local, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "download_me.bin";
     std::string content = "data to download";
@@ -475,11 +192,9 @@ BOOST_AUTO_TEST_CASE(test_download_to_local)
 // ---------------------------------------------------------------------------
 // 7. remove
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_remove)
+BOOST_AUTO_TEST_CASE(test_remove, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "delete_me.bin";
     b.put_buffer(diskann::StoragePath(key), "delete me", 9);
@@ -495,11 +210,9 @@ BOOST_AUTO_TEST_CASE(test_remove)
 // ---------------------------------------------------------------------------
 // 8. rename  (copy + delete)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_rename)
+BOOST_AUTO_TEST_CASE(test_rename, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string src_key = "rename_src.bin";
     const std::string dst_key = "rename_dst.bin";
@@ -520,11 +233,9 @@ BOOST_AUTO_TEST_CASE(test_rename)
 // ---------------------------------------------------------------------------
 // 9. ensure_local  (download to cache + reuse)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_ensure_local)
+BOOST_AUTO_TEST_CASE(test_ensure_local, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "cache_me.bin";
     std::string content = "cached content";
@@ -551,11 +262,9 @@ BOOST_AUTO_TEST_CASE(test_ensure_local)
 // ---------------------------------------------------------------------------
 // 10. open_write  (temp file + manual upload)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_open_write)
+BOOST_AUTO_TEST_CASE(test_open_write, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "write_stream.bin";
     std::string content = "streamed content via open_write";
@@ -576,11 +285,9 @@ BOOST_AUTO_TEST_CASE(test_open_write)
 // ---------------------------------------------------------------------------
 // 11. cross-backend copy (S3 -> Local)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_copy)
+BOOST_AUTO_TEST_CASE(test_copy, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "copy_source.bin";
     std::string content = "copy test content";
@@ -603,11 +310,9 @@ BOOST_AUTO_TEST_CASE(test_copy)
 // ---------------------------------------------------------------------------
 // 12. Large object  (10 MiB)
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_large_object)
+BOOST_AUTO_TEST_CASE(test_large_object, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "large_object.bin";
     const size_t size = 10 * 1024 * 1024;
@@ -631,11 +336,9 @@ BOOST_AUTO_TEST_CASE(test_large_object)
 // 13. ensure_local cache staleness: if the S3 object is replaced, a second
 //     ensure_local should fetch the new content (not return stale cache).
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_ensure_local_cache_stale)
+BOOST_AUTO_TEST_CASE(test_ensure_local_cache_stale, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "stale_test.bin";
     std::string content_v1 = "version one content";
@@ -675,11 +378,9 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_stale)
 // 14. ensure_local cache meta file: verify .cache_meta is created and
 //     contains the correct size.
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_ensure_local_cache_meta)
+BOOST_AUTO_TEST_CASE(test_ensure_local_cache_meta, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "meta_test.bin";
     std::string content = "content for cache meta verification";
@@ -716,11 +417,9 @@ BOOST_AUTO_TEST_CASE(test_ensure_local_cache_meta)
 //     CopyObjectRequest when both backends are S3 with the same bucket,
 //     avoiding a download-to-temp-then-upload round-trip.
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy)
+BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string src_key = "s3copy_src.bin";
     const std::string dst_key = "s3copy_dst.bin";
@@ -750,11 +449,9 @@ BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy)
 //     MULTIPART_THRESHOLD (64 MiB) go through a direct PutObject call
 //     rather than TransferManager multipart.
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_small_file_upload)
+BOOST_AUTO_TEST_CASE(test_small_file_upload, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     const std::string key = "small_upload.bin";
     std::string content = "small file content for direct put";
@@ -786,11 +483,9 @@ BOOST_AUTO_TEST_CASE(test_small_file_upload)
 //     should be used when buckets match; cross-bucket falls back to
 //     download-temp-upload.
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy_cross_bucket)
+BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy_cross_bucket, * utf::precondition(RequireMinio()))
 {
-    MinioFixture mf;
-    CHECK_SKIP();
-    auto &b = *mf.backend;
+    auto &b = *backend;
 
     // Create a second backend with a different bucket name
     std::string endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);

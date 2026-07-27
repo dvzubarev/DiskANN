@@ -144,11 +144,7 @@ std::unique_ptr<float[]> load_vecs_from_data_file(const fbin_file_t& data_file)
     size_t num, dim;
     float* vecs;
     std::unique_ptr<float[]> vecs_guard;
-    std::string load_path = data_file.path;
-    if (global_backend().is_s3()) {
-        load_path = global_backend().ensure_local(StoragePath(data_file.path));
-    }
-    diskann::load_bin<float>(load_path, vecs, num, dim, 0, data_file.num_points);
+    diskann::load_bin<float>(data_file.path, vecs, num, dim, 0, data_file.num_points);
     vecs_guard.reset(vecs);
     assert (dim == data_file.dim);
 

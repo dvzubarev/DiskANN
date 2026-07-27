@@ -99,6 +99,16 @@ inline bool file_exists_impl(const std::string &name, bool dirCheck = false)
 
 inline bool file_exists(const std::string &name, bool dirCheck = false)
 {
+    // Check backend first for S3 paths
+    auto &backend = diskann::global_backend();
+    if (backend.is_s3() && !dirCheck) {
+        try {
+            return backend.exists(diskann::StoragePath(name));
+        } catch (...) {
+            return false;
+        }
+    }
+    
 #ifdef EXEC_ENV_OLS
     bool exists = file_exists_impl(name, dirCheck);
     if (exists)
@@ -502,9 +512,60 @@ inline void load_bin(const std::string &bin_file, T *&data, size_t &npts, size_t
         return;
     }
     
-    // S3: download to cache, then load from local file
-    std::string local = backend.ensure_local(diskann::StoragePath(bin_file));
-    load_bin<T>(local, data, npts, dim, offset, limit);
+    // S3: use byte-range downloads for efficiency when offset > 0 or limit > 0
+    if (offset > 0 || limit > 0) {
+        // offset is a byte offset to the section header (same as local backend)
+        // Read the header at the given byte offset
+        auto header_stream = backend.open_read_with_range(
+            diskann::StoragePath(bin_file), offset, offset + 7);
+        
+        uint32_t npts32, dim32;
+        header_stream->read((char*)&npts32, sizeof(uint32_t));
+        header_stream->read((char*)&dim32, sizeof(uint32_t));
+        
+        npts = npts32;
+        dim = dim32;
+        
+        if (limit > 0 && npts > limit) {
+            diskann::cout << "Metadata: #real_pts = " << npts << " limit to first " << limit << ", #dims = " << dim << std::endl;
+            npts = limit;
+        } else {
+            diskann::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << std::endl;
+        }
+        
+        // Download data portion: starts right after the 8-byte header
+        size_t data_start = offset + 8;
+        size_t data_size = npts * dim * sizeof(T);
+        auto data_stream = backend.open_read_with_range(
+            diskann::StoragePath(bin_file), data_start, data_start + data_size - 1);
+        
+        data = new T[npts * dim];
+        data_stream->read((char*)data, npts * dim * sizeof(T));
+        
+        diskann::cout << "done." << std::endl;
+        return;
+    }
+    
+    // S3 offset=0, limit=0: download header via range, then data
+    auto header_stream = backend.open_read_with_range(
+        diskann::StoragePath(bin_file), 0, 7);
+    
+    uint32_t npts32, dim32;
+    header_stream->read((char*)&npts32, sizeof(uint32_t));
+    header_stream->read((char*)&dim32, sizeof(uint32_t));
+    
+    npts = npts32;
+    dim = dim32;
+    diskann::cout << "Metadata: #pts = " << npts << ", #dims = " << dim << std::endl;
+    
+    size_t data_size = npts * dim * sizeof(T);
+    auto data_stream = backend.open_read_with_range(
+        diskann::StoragePath(bin_file), 8, 8 + data_size - 1);
+    
+    data = new T[npts * dim];
+    data_stream->read((char*)data, data_size);
+    
+    diskann::cout << "done." << std::endl;
 }
 
 inline void wait_for_keystroke()
@@ -754,35 +815,42 @@ template <typename T>
 inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims, size_t offset = 0)
 {
     auto &backend = diskann::global_backend();
-    
-    if (!backend.is_s3() || offset == 0) {
-        // Local path or S3 with offset==0 (simple sequential write)
-        std::ofstream writer;
-        open_file_to_write(writer, filename);
 
-        diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
-        writer.seekp(offset, writer.beg);
+    if (backend.is_s3()) {
+        //TODO S3 cant handle offset properly. Remove offset from signature. when we fix all call sites.
+        //THIS implementation is wrong!!
+        if(offset != 0){
+            throw diskann::ANNException("save_bin: Offset > 0 is unsupported for s3 backend", -1);
+        }
+        // S3 path: always write to buffer and upload (S3 can't seek)
+        size_t data_bytes = npts * ndims * sizeof(T);
+        size_t total = 2 * sizeof(uint32_t) + data_bytes;
+        std::vector<char> buf(total);
         int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
-        size_t bytes_written = npts * ndims * sizeof(T) + 2 * sizeof(uint32_t);
-        writer.write((char *)&npts_i32, sizeof(int));
-        writer.write((char *)&ndims_i32, sizeof(int));
-        diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
-                      << std::endl;
-
-        writer.write((char *)data, npts * ndims * sizeof(T));
-        writer.close();
-        diskann::cout << "Finished writing bin." << std::endl;
-        return bytes_written;
+        memcpy(buf.data(), &npts_i32, sizeof(int));
+        memcpy(buf.data() + sizeof(int), &ndims_i32, sizeof(int));
+        memcpy(buf.data() + 2 * sizeof(int), data, data_bytes);
+        backend.put_buffer(diskann::StoragePath(filename), buf.data(), total);
+        return total;
     }
-    
-    //TODO S3 cant handle offset properly
-    //THIS implementation is wrong!!
-    // S3 with offset>0: need seek-write, which S3 doesn't support.
-    // Write to local temp file, then upload.
-    diskann::TempFile tmp(backend.config().local_tmp_dir, "save_bin_" + filename);
-    size_t written = save_bin(tmp.path(), data, npts, ndims, offset);
-    backend.copy_from_local(tmp.path(), diskann::StoragePath(filename));
-    return written;
+
+    // Local path
+    std::ofstream writer;
+    open_file_to_write(writer, filename);
+
+    diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
+    writer.seekp(offset, writer.beg);
+    int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
+    size_t bytes_written = npts * ndims * sizeof(T) + 2 * sizeof(uint32_t);
+    writer.write((char *)&npts_i32, sizeof(int));
+    writer.write((char *)&ndims_i32, sizeof(int));
+    diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
+                  << std::endl;
+
+    writer.write((char *)data, npts * ndims * sizeof(T));
+    writer.close();
+    diskann::cout << "Finished writing bin." << std::endl;
+    return bytes_written;
 }
 
 inline void print_progress(double percentage)
@@ -992,7 +1060,26 @@ template <typename T>
 inline size_t save_data_in_base_dimensions(const std::string &filename, T *data, size_t npts, size_t ndims,
                                            size_t aligned_dim, size_t offset = 0)
 {
-    std::ofstream writer; //(filename, std::ios::binary | std::ios::out);
+    auto &backend = diskann::global_backend();
+    
+    if (backend.is_s3()) {
+        // S3 path: write to buffer and upload
+        size_t data_bytes = npts * ndims * sizeof(T);
+        size_t total = 2 * sizeof(uint32_t) + data_bytes;
+        std::vector<char> buf(total);
+        int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
+        memcpy(buf.data(), &npts_i32, sizeof(int));
+        memcpy(buf.data() + sizeof(int), &ndims_i32, sizeof(int));
+        for (size_t i = 0; i < npts; i++)
+        {
+            memcpy(buf.data() + 2 * sizeof(int) + i * ndims * sizeof(T),
+                   data + i * aligned_dim, ndims * sizeof(T));
+        }
+        backend.put_buffer(diskann::StoragePath(filename), buf.data(), total);
+        return total;
+    }
+    
+    std::ofstream writer;
     open_file_to_write(writer, filename);
     int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
     size_t bytes_written = 2 * sizeof(uint32_t) + npts * ndims * sizeof(T);

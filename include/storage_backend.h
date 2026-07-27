@@ -279,4 +279,8 @@ StorageBackend &global_backend();
 // default local-only backend with the configured one. Throws if called twice.
 void init_global_backend(const StorageConfig &cfg);
 
+// Reset global_backend() to the default local-only backend.
+// Intended for unit tests that need to switch backends between test cases.
+void reset_global_backend_for_testing();
+
 } // namespace diskann

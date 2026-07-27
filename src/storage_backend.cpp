@@ -895,4 +895,10 @@ void init_global_backend(const StorageConfig &cfg)
     backend_ptr() = configured_backend.get();
 }
 
+void reset_global_backend_for_testing()
+{
+    backend_initialized_flag() = false;
+    backend_ptr() = &default_local_backend();
+}
+
 } // namespace diskann
