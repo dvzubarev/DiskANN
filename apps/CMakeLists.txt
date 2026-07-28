@@ -29,8 +29,8 @@ target_link_libraries(test_streaming_scenario ${PROJECT_NAME} ${DISKANN_TOOLS_TC
 add_executable(test_insert_deletes_consolidate test_insert_deletes_consolidate.cpp)
 target_link_libraries(test_insert_deletes_consolidate ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
 
-add_executable(materialize_fbin materialize_fbin.cpp)
-target_link_libraries(materialize_fbin ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
+add_executable(diskann_storage_cli diskann_storage_cli.cpp)
+target_link_libraries(diskann_storage_cli ${PROJECT_NAME} ${DISKANN_TOOLS_TCMALLOC_LINK_OPTIONS} Boost::program_options)
 
 if (NOT MSVC)
     install(TARGETS build_memory_index
@@ -41,7 +41,7 @@ if (NOT MSVC)
             range_search_disk_index
             test_streaming_scenario
             test_insert_deletes_consolidate
-            materialize_fbin
+            diskann_storage_cli
             RUNTIME
     )
 endif()

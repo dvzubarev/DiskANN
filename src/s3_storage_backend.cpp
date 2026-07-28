@@ -39,6 +39,7 @@
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/GetObjectRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
+#include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/PutObjectRequest.h>
 #include <aws/s3/model/UploadPartRequest.h>
 #include <aws/transfer/TransferManager.h>
@@ -1824,6 +1825,66 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
 
     std::error_code ec;
     fs::remove(tmp_path, ec);
+}
+
+// ---------------------------------------------------------------------------
+// list  –  List objects under a prefix in S3
+// ---------------------------------------------------------------------------
+std::vector<ListEntry> S3StorageBackend::list(const StoragePath &path)
+{
+    std::vector<ListEntry> result;
+
+    Aws::S3::Model::ListObjectsV2Request req;
+    req.SetBucket(path.bucket());
+    // Ensure prefix ends with '/' for directory-like listing
+    std::string prefix = path.key();
+    if (!prefix.empty() && prefix.back() != '/')
+        prefix += '/';
+    req.SetPrefix(prefix);
+    req.SetDelimiter("/");
+
+    bool done = false;
+    while (!done)
+    {
+        auto outcome = impl_->client->ListObjectsV2(req);
+        if (!outcome.IsSuccess())
+        {
+            throw diskann::ANNException(
+                format_and_log_s3_error("S3StorageBackend::list", outcome.GetError()),
+                -1);
+        }
+
+        const auto &res = outcome.GetResult();
+
+        // Common prefixes (subdirectories)
+        for (const auto &cp : res.GetCommonPrefixes())
+        {
+            ListEntry le;
+            le.key = cp.GetPrefix();
+            // Remove trailing slash for display
+            if (!le.key.empty() && le.key.back() == '/')
+                le.key.pop_back();
+            le.is_dir = true;
+            le.size = 0;
+            result.push_back(std::move(le));
+        }
+
+        // Objects
+        for (const auto &obj : res.GetContents())
+        {
+            ListEntry le;
+            le.key = obj.GetKey();
+            le.size = static_cast<size_t>(obj.GetSize());
+            le.is_dir = false;
+            result.push_back(std::move(le));
+        }
+
+        done = !res.GetIsTruncated();
+        if (!done)
+            req.SetContinuationToken(res.GetNextContinuationToken());
+    }
+
+    return result;
 }
 
 } // namespace diskann

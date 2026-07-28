@@ -161,4 +161,41 @@ void LocalStorageBackend::copy(const StoragePath &src, StorageBackend &dst_backe
     dst_backend.copy_from_local(local_src, dst);
 }
 
+std::vector<ListEntry> LocalStorageBackend::list(const StoragePath &path)
+{
+    std::vector<ListEntry> result;
+    fs::path dir(path.local_path());
+
+    if (!fs::exists(dir))
+        throw diskann::ANNException(
+            "LocalStorageBackend::list: path does not exist: " + dir.string(), -1);
+
+    if (fs::is_regular_file(dir))
+    {
+        result.push_back({dir.string(), fs::file_size(dir), false});
+        return result;
+    }
+
+    if (!fs::is_directory(dir))
+        throw diskann::ANNException(
+            "LocalStorageBackend::list: not a file or directory: " + dir.string(), -1);
+
+    for (const auto &entry : fs::directory_iterator(dir))
+    {
+        ListEntry le;
+        le.key = entry.path().string();
+        if (entry.is_directory())
+        {
+            le.is_dir = true;
+            le.size = 0;
+        }
+        else if (entry.is_regular_file())
+        {
+            le.size = entry.file_size();
+        }
+        result.push_back(std::move(le));
+    }
+    return result;
+}
+
 } // namespace diskann

@@ -27,6 +27,16 @@ struct ObjectInfo
 };
 
 // ---------------------------------------------------------------------------
+// ListEntry: a single entry returned by StorageBackend::list()
+// ---------------------------------------------------------------------------
+struct ListEntry
+{
+    std::string key;      // full object key (or local path)
+    size_t size = 0;      // 0 for directories (local)
+    bool is_dir = false;  // true for directory prefixes (local or S3 delimiter)
+};
+
+// ---------------------------------------------------------------------------
 // TempFile: RAII guard for temporary local files used during S3 I/O
 // ---------------------------------------------------------------------------
 // Usage:
@@ -238,6 +248,12 @@ public:
     // --- Cross-backend copy (src and dst may be different backends) ---
     virtual void copy(const StoragePath &src, StorageBackend &dst_backend,
                       const StoragePath &dst) = 0;
+
+    // --- Listing ---
+    // List entries under the given prefix/directory.
+    // For local backends, lists directory contents.
+    // For S3, lists objects with the given prefix.
+    virtual std::vector<ListEntry> list(const StoragePath &path) = 0;
 };
 
 // ---------------------------------------------------------------------------
@@ -273,6 +289,8 @@ public:
 
     void copy(const StoragePath &src, StorageBackend &dst_backend,
               const StoragePath &dst) override;
+
+    std::vector<ListEntry> list(const StoragePath &path) override;
 
 private:
     StorageConfig config_;
@@ -312,6 +330,8 @@ public:
 
     void copy(const StoragePath &src, StorageBackend &dst_backend,
               const StoragePath &dst) override;
+
+    std::vector<ListEntry> list(const StoragePath &path) override;
 
     // Upload a local file to S3, choosing the most efficient mechanism
     // based on file size:
