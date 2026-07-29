@@ -177,7 +177,7 @@ Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
 constexpr size_t MULTIPART_THRESHOLD = 64ULL * 1024 * 1024; // 64 MiB
 
 // -----------------------------------------------------------------------
-// Cache meta helpers  –  persist {size, last_modified} alongside
+// Cache meta helpers  –  persist {size, last_modified, validator} alongside
 //                        locally cached S3 objects for staleness checks.
 // -----------------------------------------------------------------------
 std::string cache_meta_path(const std::string &local_path)
@@ -186,27 +186,34 @@ std::string cache_meta_path(const std::string &local_path)
 }
 
 void write_cache_meta(const std::string &local_path, size_t size,
-                        const std::string &last_modified)
+                      const std::string &last_modified,
+                      const std::string &md5sum = {})
 {
     std::string meta = cache_meta_path(local_path);
     std::ofstream f(meta, std::ios::trunc);
     if (f)
-        f << size << '\n' << last_modified << '\n';
+        f << size << '\n' << last_modified << '\n' << md5sum << '\n';
     // Silently ignore write failures (non-fatal; worst case re-download)
 }
 
-std::pair<size_t, std::string> read_cache_meta(const std::string &local_path)
+struct CacheMeta
 {
-    std::string meta = cache_meta_path(local_path);
-    std::ifstream f(meta);
     size_t size = 0;
-    std::string mtime;
-    if (f >> size)
+    std::string last_modified;
+    std::string md5sum;
+};
+
+CacheMeta read_cache_meta(const std::string &local_path)
+{
+    std::ifstream f(cache_meta_path(local_path));
+    CacheMeta meta;
+    if (f >> meta.size)
     {
-        f.ignore();          // skip newline after size
-        std::getline(f, mtime);
+        f.ignore();
+        std::getline(f, meta.last_modified);
+        std::getline(f, meta.md5sum); // Empty for metadata written by older versions.
     }
-    return {size, mtime};
+    return meta;
 }
 
 // =======================================================================
@@ -386,6 +393,7 @@ struct GetToFileResult
     std::string error;
     long long content_length = 0;
     std::string last_modified; // GMT string, RFC 1123
+    std::string etag;
 };
 
 GetToFileResult s3_get_to_file(
@@ -432,6 +440,7 @@ GetToFileResult s3_get_to_file(
     r.content_length = res.GetContentLength();
     r.last_modified =
         res.GetLastModified().ToGmtString("%a, %d %b %Y %H:%M:%S GMT");
+    r.etag = res.GetETag();
     return r; // outcome destroyed -> file flushed & closed
 }
 
@@ -475,12 +484,12 @@ S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
     else if (cfg.s3_use_anon_creds)
         cred_mode = "anonymous";
 
-    diskann::cout << "S3StorageBackend: endpoint=" << config_.s3_endpoint
-                  << " region=" << config_.s3_region
-                  << " creds=" << cred_mode
-                  << " connect_timeout=" << config_.s3_connect_timeout_ms << "ms"
-                  << " request_timeout=" << config_.s3_request_timeout_ms << "ms"
-                  << std::endl;
+    // diskann::cerr << "S3StorageBackend: endpoint=" << config_.s3_endpoint
+    //               << " region=" << config_.s3_region
+    //               << " creds=" << cred_mode
+    //               << " connect_timeout=" << config_.s3_connect_timeout_ms << "ms"
+    //               << " request_timeout=" << config_.s3_request_timeout_ms << "ms"
+    //               << std::endl;
 }
 
 S3StorageBackend::~S3StorageBackend() = default;
@@ -522,6 +531,7 @@ ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
     ObjectInfo info;
     info.size = static_cast<size_t>(result.GetContentLength());
     info.last_modified = result.GetLastModified().ToGmtString("%a, %d %b %Y %H:%M:%S GMT");
+    info.md5sum = result.GetETag();
     return info;
 }
 
@@ -544,7 +554,7 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
     // --- Cache hit: validate against S3 HEAD ---
     if (fs::exists(local_path, ec) && fs::exists(meta_path, ec))
     {
-        auto [cached_size, cached_mtime] = read_cache_meta(local_path);
+        auto cached = read_cache_meta(local_path);
 
         Aws::S3::Model::HeadObjectRequest head_req;
         head_req.SetBucket(path.bucket());
@@ -555,10 +565,8 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
         {
             const auto &head_result = head_outcome.GetResult();
             size_t remote_size = static_cast<size_t>(head_result.GetContentLength());
-            std::string remote_mtime = head_result.GetLastModified().ToGmtString(
-                "%a, %d %b %Y %H:%M:%S GMT");
 
-            if (remote_size == cached_size && remote_mtime == cached_mtime)
+            if (remote_size == cached.size && head_result.GetETag() == cached.md5sum)
                 return local_path; // cache is fresh
         }
         // HEAD failed or cache is stale — fall through to re-download
@@ -583,7 +591,7 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
     size_t remote_size = static_cast<size_t>(res.content_length);
     const std::string &remote_mtime = res.last_modified;
 
-    write_cache_meta(local_path, remote_size, remote_mtime);
+    write_cache_meta(local_path, remote_size, remote_mtime, res.etag);
     return local_path;
 }
 
@@ -625,7 +633,7 @@ std::string S3StorageBackend::ensure_local_prefix(
     // Check if this exact entry is cached and still fresh (avoids a redundant download on a second call).
     if (fs::exists(local_path, ec) && fs::exists(meta_path, ec))
     {
-        auto [cached_size, cached_mtime] = read_cache_meta(local_path);
+        auto cached = read_cache_meta(local_path);
 
         Aws::S3::Model::HeadObjectRequest head_req;
         head_req.SetBucket(path.bucket());
@@ -636,10 +644,8 @@ std::string S3StorageBackend::ensure_local_prefix(
         {
             const auto &head_result = head_outcome.GetResult();
             size_t remote_size = static_cast<size_t>(head_result.GetContentLength());
-            std::string remote_mtime = head_result.GetLastModified().ToGmtString(
-                "%a, %d %b %Y %H:%M:%S GMT");
 
-            if (remote_size == cached_size && remote_mtime == cached_mtime)
+            if (remote_size == cached.size && head_result.GetETag() == cached.md5sum)
                 return local_path;
         }
     }
@@ -667,7 +673,7 @@ std::string S3StorageBackend::ensure_local_prefix(
     }
 
     auto obj_info = head_object(path);
-    write_cache_meta(local_path, obj_info.size, obj_info.last_modified);
+    write_cache_meta(local_path, obj_info.size, obj_info.last_modified, obj_info.md5sum);
 
     return local_path;
 }
@@ -719,8 +725,8 @@ std::string S3StorageBackend::scan_prefix_cache(
             continue;
 
         // Check that this cache entry is still fresh.
-        auto [cached_remote_size, cached_mtime] = read_cache_meta(entry.path().string());
-        if (cached_remote_size != remote.size || cached_mtime != remote.last_modified)
+        auto cached = read_cache_meta(entry.path().string());
+        if (cached.size != remote.size || cached.md5sum != remote.md5sum)
             continue;
 
         // Prefer the smallest file that satisfies our requirement.

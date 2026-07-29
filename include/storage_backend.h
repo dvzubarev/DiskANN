@@ -23,7 +23,11 @@ namespace diskann
 struct ObjectInfo
 {
     size_t size = 0;
-    std::string last_modified; // RFC 822 format from S3
+    std::string last_modified; // RFC 7231 IMF-fixdate (HTTP-date, always GMT)
+    // S3 ETag. For single-part, unencrypted uploads this is usually the MD5
+    // digest (quoted); for multipart or some encrypted uploads it is an
+    // opaque validator and must not be interpreted as a whole-object MD5.
+    std::string md5sum;
 };
 
 // ---------------------------------------------------------------------------

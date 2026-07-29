@@ -164,6 +164,8 @@ int main(int argc, char **argv)
             std::cout << "size:            " << info.size << std::endl;
             if (!info.last_modified.empty())
                 std::cout << "last_modified:   " << info.last_modified << std::endl;
+            if (!info.md5sum.empty())
+                std::cout << "md5sum:   " << info.md5sum << std::endl;
             return 0;
         }
         else if (command == "list")
