@@ -23,6 +23,9 @@ std::string ensure_local_fbin(const std::string &path, size_t req_npts)
     auto rp = diskann::resolve_storage(path);
     auto &backend = rp.backend;
     auto &sp = rp.path;
+    if (rp.path.is_local()){
+        return rp.path.local_path();
+    }
 
     // Read the remote header (npts + dim).
     auto header_stream = backend.open_read_with_range(sp, 0, 7);
@@ -45,12 +48,13 @@ std::string ensure_local_fbin(const std::string &path, size_t req_npts)
 
     size_t data_bytes_total = total_size - 8;
     size_t elem_size = data_bytes_total / npts32 / dim32;
-    if (elem_size == 0 || (data_bytes_total % (npts32 * dim32) != 0))
+    size_t npts = npts32, dim = dim32;
+    if (elem_size == 0 || (data_bytes_total % (npts * dim) != 0))
         throw ANNException("ensure_local_fbin: cannot infer element size", -1);
 
     // Clamp requested npts to the actual number of points.
     req_npts = std::min(req_npts, static_cast<size_t>(npts32));
-    size_t num_bytes = 8 + req_npts * dim32 * elem_size;
+    size_t num_bytes = 8 + req_npts * dim * elem_size;
 
     // Cache through the format-agnostic backend API.
     // The returned path may have >= num_bytes (reused from a larger cache).
