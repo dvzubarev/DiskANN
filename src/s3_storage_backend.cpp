@@ -357,10 +357,14 @@ class StorageProgress
 // catch exceptions from underflow()/overflow() and only set failbit.
 // =======================================================================
 template <typename ErrorT>
-static std::string format_and_log_s3_error(const std::string &operation, const ErrorT &err)
+static std::string format_and_log_s3_error(const std::string &operation, const ErrorT &err,
+                                           const std::string &key = "")
 {
     std::ostringstream oss;
-    oss << operation << ": [" << static_cast<int>(err.GetResponseCode()) << "] ";
+    oss << operation;
+    if (!key.empty())
+        oss << " (key: " << key << ")";
+    oss << ": [" << static_cast<int>(err.GetResponseCode()) << "] ";
     auto excName = err.GetExceptionName();
     if (!excName.empty())
         oss << excName << ": ";
@@ -432,7 +436,7 @@ GetToFileResult s3_get_to_file(
     GetToFileResult r;
     if (!outcome.IsSuccess())
     {
-        r.error = format_and_log_s3_error("s3_get_to_file", outcome.GetError());
+        r.error = format_and_log_s3_error("s3_get_to_file", outcome.GetError(), path.key());
         return r; // outcome destroyed here -> FStream closed/flushed
     }
     auto &res = outcome.GetResult();
@@ -524,7 +528,7 @@ ObjectInfo S3StorageBackend::head_object(const StoragePath &path)
     {
         throw diskann::ANNException(
             format_and_log_s3_error("S3StorageBackend::head_object",
-                                   outcome.GetError()),
+                                   outcome.GetError(), path.key()),
             -1);
     }
     const auto &result = outcome.GetResult();
@@ -1176,7 +1180,7 @@ static Aws::S3::Model::CompletedPart upload_part(
         throw diskann::ANNException(
             format_and_log_s3_error(
                 "S3MultipartUpload: UploadPart " + std::to_string(part_number),
-                outcome.GetError()),
+                outcome.GetError(), key),
             -1);
     }
 
@@ -1209,7 +1213,7 @@ static void complete_multipart_upload(
         throw diskann::ANNException(
             format_and_log_s3_error(
                 "S3MultipartUpload: CompleteMultipartUpload",
-                outcome.GetError()),
+                outcome.GetError(), key),
             -1);
     }
 }
@@ -1229,7 +1233,7 @@ static std::string create_multipart_upload(
         throw diskann::ANNException(
             format_and_log_s3_error(
                 "S3MultipartUpload: CreateMultipartUpload",
-                outcome.GetError()),
+                outcome.GetError(), key),
             -1);
     }
     return outcome.GetResult().GetUploadId();
@@ -1594,7 +1598,7 @@ void S3StorageBackend::put_object(const std::string &local_path, const StoragePa
     {
         throw diskann::ANNException(
             format_and_log_s3_error("S3StorageBackend::put_object",
-                                   outcome.GetError()),
+                                   outcome.GetError(), path.key()),
             -1);
     }
 }
@@ -1675,7 +1679,7 @@ void S3StorageBackend::upload_file(const std::string &local_path, const StorageP
     {
         auto err = handle->GetLastError();
         throw diskann::ANNException(
-            format_and_log_s3_error("S3StorageBackend::upload_file", err),
+            format_and_log_s3_error("S3StorageBackend::upload_file", err, path.key()),
             -1);
     }
 }
@@ -1713,7 +1717,7 @@ void S3StorageBackend::put_buffer(const StoragePath &path, const char *data, siz
     {
         throw diskann::ANNException(
             format_and_log_s3_error("S3StorageBackend::put_buffer",
-                                   outcome.GetError()),
+                                   outcome.GetError(), path.key()),
             -1);
     }
 }
@@ -1758,7 +1762,7 @@ void S3StorageBackend::remove(const StoragePath &path)
         {
             throw diskann::ANNException(
                 format_and_log_s3_error("S3StorageBackend::remove",
-                                       outcome.GetError()),
+                                       outcome.GetError(), path.key()),
                 -1);
         }
     }
@@ -1780,7 +1784,7 @@ void S3StorageBackend::rename(const StoragePath &from, const StoragePath &to)
     {
         throw diskann::ANNException(
             format_and_log_s3_error("S3StorageBackend::rename (copy)",
-                                   copy_outcome.GetError()),
+                                   copy_outcome.GetError(), from.key()),
             -1);
     }
 
@@ -1813,7 +1817,7 @@ void S3StorageBackend::copy(const StoragePath &src, StorageBackend &dst_backend,
             {
                 throw diskann::ANNException(
                     format_and_log_s3_error("S3StorageBackend::copy (S3→S3)",
-                                           outcome.GetError()),
+                                           outcome.GetError(), src.key()),
                     -1);
             }
             return;
@@ -1856,7 +1860,7 @@ std::vector<ListEntry> S3StorageBackend::list(const StoragePath &path)
         if (!outcome.IsSuccess())
         {
             throw diskann::ANNException(
-                format_and_log_s3_error("S3StorageBackend::list", outcome.GetError()),
+                format_and_log_s3_error("S3StorageBackend::list", outcome.GetError(), path.key()),
                 -1);
         }
 
