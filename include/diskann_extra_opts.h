@@ -35,7 +35,6 @@ struct disk_builder_extra_opts_t{
     std::string faiss_index;
     //If 0 use train_points_limit
     size_t faiss_index_trainset_size = 0;
-    std::string faiss_index_train_file;
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;

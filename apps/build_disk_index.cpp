@@ -71,9 +71,6 @@ int main(int argc, char **argv)
                                        "Use this number of points when training PQ/RQ quantization."
                                        "Actual trainset_size is min(faiss_index_trainset_size, train_points_limit)."
                                        "If this value is zero use value from train_points_limit.");
-        optional_configs.add_options()("faiss_index_train_file",
-                                       po::value<std::string>(&extra_opts.faiss_index_train_file)->default_value(extra_opts.faiss_index_train_file),
-                                       "Path to a file to use for training faiss compression codec. By default use path passed in data_path.");
         optional_configs.add_options()("graph",
                                        po::value<std::string>(&extra_opts.graph),
                                        "Build this type of graph, supported: vamana, vamana_gpu,"
