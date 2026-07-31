@@ -55,7 +55,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         std::vector<search_result_t> run_results;
         for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
         {
-            prepare_index_page_cache(artifacts.resolve(diskann::Artifact::disk_index) + "_disk.index", extra_opts);
+            prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index", extra_opts);
 
             uint32_t L = Lvec[test_id];
             uint32_t SL = 0;
@@ -189,8 +189,8 @@ int main(int argc, char **argv)
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
-                                       "Artifacts: codebook, compressed, mem_index, disk_index, medoids, "
-                                       "centroids, starters, starters_graph. "
+                                       "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
+                                       "train_starters, assign_starters, partition_init, partition_build_index, partition_merge. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("result_path", po::value<std::string>(&result_path_prefix)->required(),
                                        program_options_utils::RESULT_PATH_DESCRIPTION);

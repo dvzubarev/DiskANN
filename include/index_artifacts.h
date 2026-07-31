@@ -38,24 +38,26 @@ namespace diskann
 /// Logical artifact kinds produced/consumed by the disk-index pipeline.
 ///
 /// Each maps to a well-known filename suffix (appended by the caller):
-///   codebook        -> "_pq_pivots.bin" (+ ".meta")  [train_codec]
-///   compressed      -> "_pq_compressed.bin"          [encode_base]
-///   mem_index       -> "_mem.index"                   [build_graph]
-///   disk_index      -> "_disk.index"                  [create_disc_layout]
-///   medoids         -> "_medoids.bin"                 [build_graph]
-///   centroids       -> "_centroids.bin"               [build_graph]
-///   starters        -> "_starters.bin"                [train_starters]
-///   starters_graph  -> "_starters.bin_graph.bin"      [assign_starters]
+///   train_codec           -> "_pq_pivots.bin" (+ ".meta")  [WM_TRAIN_CODEC]
+///   encode_base           -> "_pq_compressed.bin"          [WM_ENCODE_BASE]
+///   build_graph           -> "_mem.index"                   [WM_BUILD_GRAPH]
+///   create_disc_layout    -> "_disk.index", "_medoids.bin", "_centroids.bin" [WM_CREATE_DISC_LAYOUT]
+///   train_starters        -> "_starters.bin"                [WM_TRAIN_STARTERS]
+///   assign_starters       -> "_starters.bin_graph.bin"      [WM_ASSIGN_STARTERS]
+///   partition_init        -> "_tempFiles_centroids.bin"     [WM_PARTITION_INIT]
+///   partition_build_index -> "_tempFiles"                   [WM_PARTITION_BUILD_INDEX]
+///   partition_merge       -> "_merged_mem.index", "_medoids.bin", "_centroids.bin" [WM_PARTITION_MERGE]
 enum class Artifact : uint8_t
 {
-    codebook = 0,
-    compressed,
-    mem_index,
-    disk_index,
-    medoids,
-    centroids,
-    starters,
-    starters_graph,
+    train_codec = 0,
+    encode_base,
+    build_graph,
+    create_disc_layout,
+    train_starters,
+    assign_starters,
+    partition_init,
+    partition_build_index,
+    partition_merge,
     kCount
 };
 
@@ -65,22 +67,24 @@ inline constexpr size_t kArtifactCount = static_cast<size_t>(Artifact::kCount);
 /// into an `Artifact` enum value, or return `kCount` on unknown name.
 inline constexpr Artifact artifact_from_name(std::string_view name) noexcept
 {
-    if (name == "codebook")
-        return Artifact::codebook;
-    if (name == "compressed")
-        return Artifact::compressed;
-    if (name == "mem_index")
-        return Artifact::mem_index;
-    if (name == "disk_index")
-        return Artifact::disk_index;
-    if (name == "medoids")
-        return Artifact::medoids;
-    if (name == "centroids")
-        return Artifact::centroids;
-    if (name == "starters")
-        return Artifact::starters;
-    if (name == "starters_graph")
-        return Artifact::starters_graph;
+    if (name == "train_codec")
+        return Artifact::train_codec;
+    if (name == "encode_base")
+        return Artifact::encode_base;
+    if (name == "build_graph")
+        return Artifact::build_graph;
+    if (name == "create_disc_layout")
+        return Artifact::create_disc_layout;
+    if (name == "train_starters")
+        return Artifact::train_starters;
+    if (name == "assign_starters")
+        return Artifact::assign_starters;
+    if (name == "partition_init")
+        return Artifact::partition_init;
+    if (name == "partition_build_index")
+        return Artifact::partition_build_index;
+    if (name == "partition_merge")
+        return Artifact::partition_merge;
     return Artifact::kCount;
 }
 
@@ -88,22 +92,24 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
 {
     switch (a)
     {
-    case Artifact::codebook:
-        return "codebook";
-    case Artifact::compressed:
-        return "compressed";
-    case Artifact::mem_index:
-        return "mem_index";
-    case Artifact::disk_index:
-        return "disk_index";
-    case Artifact::medoids:
-        return "medoids";
-    case Artifact::centroids:
-        return "centroids";
-    case Artifact::starters:
-        return "starters";
-    case Artifact::starters_graph:
-        return "starters_graph";
+    case Artifact::train_codec:
+        return "train_codec";
+    case Artifact::encode_base:
+        return "encode_base";
+    case Artifact::build_graph:
+        return "build_graph";
+    case Artifact::create_disc_layout:
+        return "create_disc_layout";
+    case Artifact::train_starters:
+        return "train_starters";
+    case Artifact::assign_starters:
+        return "assign_starters";
+    case Artifact::partition_init:
+        return "partition_init";
+    case Artifact::partition_build_index:
+        return "partition_build_index";
+    case Artifact::partition_merge:
+        return "partition_merge";
     default:
         return "<unknown>";
     }
@@ -149,6 +155,22 @@ struct index_artifacts_t
 
     /// Whether an input prefix was explicitly set for artifact `a`.
     bool has_input(Artifact a) const { return !input_prefix[static_cast<size_t>(a)].empty(); }
+
+    /// Resolve the artifact that produces the in-memory Vamana index.
+    ///
+    /// In partitioned builds, `partition_merge` produces the merged mem index.
+    /// In non-partitioned builds, `build_graph` produces it.
+    /// This helper probes `partition_merge` first, falling back to `build_graph`.
+    Artifact mem_index_artifact() const
+    {
+        return has_input(Artifact::partition_merge) ? Artifact::partition_merge : Artifact::build_graph;
+    }
+
+    /// Resolve the full path (prefix + suffix) for the in-memory Vamana index.
+    std::string resolve_mem_index() const
+    {
+        return resolve(mem_index_artifact()) + "_mem.index";
+    }
 };
 
 } // namespace diskann

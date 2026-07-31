@@ -49,10 +49,10 @@ int main(int argc, char **argv)
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
-                                       "Artifacts: codebook, compressed, mem_index, disk_index, medoids, "
-                                       "centroids, starters, starters_graph. "
+                                       "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
+                                       "train_starters, assign_starters, partition_init, partition_build_index, partition_merge. "
                                        "When omitted, the artifact is read from --index_path_prefix. "
-                                       "--codebook_prefix is a legacy alias for --input_prefix codebook=...");
+                                       "--codebook_prefix is a legacy alias for --input_prefix train_codec=...");
         required_configs.add_options()("data_path", po::value<std::string>(&data_path)->required(),
                                        program_options_utils::INPUT_DATA_PATH);
         required_configs.add_options()("search_DRAM_budget,B", po::value<float>(&B)->required(),
@@ -391,9 +391,9 @@ int main(int argc, char **argv)
     diskann::index_artifacts_t artifacts;
     artifacts.output_prefix = index_path_prefix;
     artifacts.base_path = data_path;
-    // Legacy --codebook_prefix is sugar for --input_prefix codebook=...
+    // Legacy --codebook_prefix is sugar for --input_prefix train_codec=...
     if (!codebook_prefix.empty())
-        artifacts.set_input(diskann::Artifact::codebook, codebook_prefix);
+        artifacts.set_input(diskann::Artifact::train_codec, codebook_prefix);
     for (const auto &spec : input_prefix_args)
     {
         auto eq = spec.find('=');

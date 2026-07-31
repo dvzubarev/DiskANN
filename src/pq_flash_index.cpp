@@ -782,10 +782,10 @@ template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, Labe
 {
 #endif
     _artifacts = artifacts;
-    std::string pq_table_bin = artifacts.resolve(Artifact::codebook) + "_pq_pivots.bin";
-    std::string pq_compressed_vectors = artifacts.resolve(Artifact::compressed) + "_pq_compressed.bin";
-    std::string _disk_index_file = artifacts.resolve(Artifact::disk_index) + "_disk.index";
-    std::string ext_compressed_data = artifacts.resolve(Artifact::compressed) + "_ext_compressed.bin";
+    std::string pq_table_bin = artifacts.resolve(Artifact::train_codec) + "_pq_pivots.bin";
+    std::string pq_compressed_vectors = artifacts.resolve(Artifact::encode_base) + "_pq_compressed.bin";
+    std::string _disk_index_file = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
+    std::string ext_compressed_data = artifacts.resolve(Artifact::encode_base) + "_ext_compressed.bin";
 
     const std::string& base_path = artifacts.base_path;
     if(not base_path.empty()){
@@ -820,11 +820,6 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     std::string _disk_index_file = index_filepath;
     this->_disk_index_file = index_filepath;
     std::string ext_compressed_meta = std::string(ext_compressed_filepath) + ".meta";
-    // medoids / centroids are produced by build_graph but were historically
-    // read from the disk.index prefix; they are now first-class artifacts so
-    // they can be loaded from a different prefix than the disk index.
-    std::string medoids_file = _artifacts.resolve(Artifact::medoids) + "_medoids.bin";
-    std::string centroids_file = _artifacts.resolve(Artifact::centroids) + "_centroids.bin";
 
     std::string labels_file = std ::string(_disk_index_file) + "_labels.txt";
     std::string labels_to_medoids = std ::string(_disk_index_file) + "_labels_to_medoids.txt";
@@ -1191,7 +1186,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     if (this->_starters_num > 0){
         diskann::cout<< this->_starters_num << " starters points are indexed along with data."<< std::endl;
         _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
-        auto starters_graph_file = _artifacts.resolve(Artifact::starters_graph) + "_starters.bin_graph.bin";
+        auto starters_graph_file = _artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
         _pstarters_graph->load(starters_graph_file, _starters_num);
     }
 
@@ -1250,17 +1245,21 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 
 #endif
 
-#ifdef EXEC_ENV_OLS
-    if (files.fileExists(medoids_file))
-    {
-        size_t tmp_dim;
-        diskann::load_bin<uint32_t>(files, norm_file, medoids_file, _medoids, _num_medoids, tmp_dim);
-#else
+    // Medoids and centroids are produced by the partitioned build pipeline.
+    // The MERGE stage leaves both at the partition_merge prefix; the
+    // CREATE_DISC_LAYOUT stage then moves both to the create_disc_layout
+    // prefix (next to the disk index). Search therefore probes the
+    // create_disc_layout prefix directly for file existence — no need to know
+    // whether the build was partitioned. If the medoids file is not there
+    // (non-partitioned build_graph), fall through to the single-entry-point
+    // path using the medoid_id stored in the disk index header.
+    std::string medoids_file = _artifacts.resolve(Artifact::create_disc_layout) + "_medoids.bin";
+    std::string centroids_file = _artifacts.resolve(Artifact::create_disc_layout) + "_centroids.bin";
+
     if (file_exists(medoids_file))
     {
         size_t tmp_dim;
         diskann::load_bin<uint32_t>(medoids_file, _medoids, _num_medoids, tmp_dim);
-#endif
 
         if (tmp_dim != 1)
         {
@@ -1270,13 +1269,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
                    << std::endl;
             throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
         }
-#ifdef EXEC_ENV_OLS
-        if (!files.fileExists(centroids_file))
-        {
-#else
         if (!file_exists(centroids_file))
         {
-#endif
             diskann::cout << "Centroid data file not found. Using corresponding vectors "
                              "for the medoids "
                           << std::endl;
@@ -1285,12 +1279,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         else
         {
             size_t num_centroids, aligned_tmp_dim;
-#ifdef EXEC_ENV_OLS
-            diskann::load_aligned_bin<float>(files, centroids_file, _centroid_data, num_centroids, tmp_dim,
-                                             aligned_tmp_dim);
-#else
             diskann::load_aligned_bin<float>(centroids_file, _centroid_data, num_centroids, tmp_dim, aligned_tmp_dim);
-#endif
             if (aligned_tmp_dim != _aligned_dim || num_centroids != _num_medoids)
             {
                 std::stringstream stream;
@@ -1306,6 +1295,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     }
     else
     {
+        // Non-partitioned build (build_graph): use single medoid from the
+        // disk index header as the search entry point.
         _num_medoids = 1;
         _medoids = new uint32_t[1];
         _medoids[0] = (uint32_t)(medoid_id_on_file);
@@ -1389,7 +1380,7 @@ PQFlashIndex<T, CT, LabelT>::get_starter_vecs(size_t& num, size_t& dim){
         return vecs;
     }
 
-    auto starters_path = _artifacts.resolve(Artifact::starters) + "_starters.bin";
+    auto starters_path = _artifacts.resolve(Artifact::train_starters) + "_starters.bin";
     float* temp;
     diskann::load_bin<float>(starters_path, temp, num, dim);
     vecs.reset(temp);

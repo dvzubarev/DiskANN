@@ -671,8 +671,8 @@ void extract_shard_labels(const std::string &in_label_file, const std::string &s
 template <typename T, typename LabelT>
 int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                               const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R,
-                              double sampling_rate, double ram_budget, std::string mem_index_path,
-                              std::string medoids_file, std::string centroids_file, size_t build_pq_bytes, bool use_opq,
+                              double sampling_rate, double ram_budget, const index_artifacts_t &artifacts,
+                              size_t build_pq_bytes, bool use_opq,
                               uint32_t num_threads, bool use_filters, const std::string &label_file,
                               const std::string &labels_to_medoids_file, const std::string &universal_label,
                               const uint32_t Lf)
@@ -684,6 +684,38 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
     using wm_t = diskann::DiskannBuildWorkMode;
     bool has_partition_mode = work_mode_is_partitioned(extra_opts.work_mode);
+
+    // Derive all artifact paths from the routing table.
+    // The mem index is produced by partition_merge (partitioned) or build_graph (non-partitioned).
+    std::string mem_index_path = artifacts.resolve_mem_index();
+    std::string medoids_file = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
+    std::string centroids_file = artifacts.resolve(Artifact::partition_init) + "_centroids.bin";
+
+    // Partition stage prefixes, resolved from artifacts.
+    // For partitioned builds, each stage writes to its own prefix.
+    // For non-partitioned builds, has_partition_mode is false and these are unused.
+    // Note: mem_index_path already resolves to the partition_merge prefix (via
+    // resolve_mem_index()), so no separate part_merge_prefix is needed here.
+    std::string part_init_prefix = artifacts.resolve(Artifact::partition_init);
+    std::string part_build_prefix = artifacts.resolve(Artifact::partition_build_index);
+
+    // For partitioned builds, the shared temp location for INIT outputs.
+    // All partition stages agree on where shard data lives: part_init_prefix.
+    std::string merged_index_prefix;
+    if (has_partition_mode)
+    {
+        // INIT writes shard data + centroids to part_init_prefix
+        merged_index_prefix = part_init_prefix.empty() ? (mem_index_path + "_tempFiles") : part_init_prefix;
+    }
+    else
+    {
+        merged_index_prefix = mem_index_path + "_tempFiles";
+    }
+
+    // Prefix where BUILD_INDEX writes shard indices (may differ from merged_index_prefix)
+    std::string shard_index_prefix = (!has_partition_mode || part_build_prefix.empty())
+        ? merged_index_prefix
+        : part_build_prefix;
 
     // TODO: Make this honest when there is filter support
     // Skip one-shot path when any partition mode is active.
@@ -760,8 +792,6 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     // where the universal label is to be saved in the final graph
     std::string final_index_universal_label_file = mem_index_path + "_universal_label.txt";
 
-    std::string merged_index_prefix = mem_index_path + "_tempFiles";
-
     Timer timer;
     int num_parts = 0;
     bool did_partition = false;
@@ -773,8 +803,14 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
         diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
+        // partition_with_ram_budget writes centroids to
+        // <merged_index_prefix>_centroids.bin. When merged_index_prefix already
+        // IS the partition_init prefix (per-artifact routing), the file is
+        // already at its final location and no rename is needed. Otherwise,
+        // move it to the centroids artifact location.
         std::string cur_centroid_filepath = merged_index_prefix + "_centroids.bin";
-        rename_file(cur_centroid_filepath, centroids_file);
+        if (cur_centroid_filepath != centroids_file)
+            rename_file(cur_centroid_filepath, centroids_file);
         did_partition = true;
     }
 
@@ -819,7 +855,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
             retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
 
-            std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            // Write shard index to BUILD_INDEX prefix (may differ from INIT prefix).
+            std::string shard_index_file = shard_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
 
             diskann::IndexWriteParameters low_degree_params = diskann::IndexWriteParametersBuilder(L, 2 * R / 3)
                                                               .with_filter_list_size(Lf)
@@ -877,18 +914,21 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         }
 
         timer.reset();
-        diskann::merge_shards(merged_index_prefix + "_subshard-", "_mem.index", merged_index_prefix + "_subshard-",
+        // Read shard indices from BUILD_INDEX prefix, shard ids from INIT prefix.
+        diskann::merge_shards(shard_index_prefix + "_subshard-", "_mem.index", merged_index_prefix + "_subshard-",
                               "_ids_uint32.bin", num_parts, R, mem_index_path, medoids_file, use_filters,
                               labels_to_medoids_file);
         diskann::cout << timer.elapsed_seconds_for_step("merging indices") << std::endl;
 
-        // delete tempFiles
+        // delete tempFiles from both INIT and BUILD_INDEX prefixes
         for (int p = 0; p < num_parts; p++)
         {
+            // INIT outputs (shard data, shard ids, labels)
             std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
             std::string shard_id_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
             std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
-            std::string shard_index_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            // BUILD_INDEX outputs (shard indices)
+            std::string shard_index_file = shard_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
             std::string shard_index_file_data = shard_index_file + ".data";
 
             delete_file(shard_base_file);
@@ -907,6 +947,16 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             }
         }
     }
+
+    // The MERGE stage owns both medoids and centroids: move the centroids
+    // from the INIT prefix (where partition_with_ram_budget wrote them) to
+    // the partition_merge prefix so both files sit together. No-op when both
+    // resolve to the same prefix (single-prefix / non-partitioned builds).
+    std::string merge_prefix = artifacts.resolve(Artifact::partition_merge);
+    std::string merge_centroids = merge_prefix + "_centroids.bin";
+    if (centroids_file != merge_centroids && file_exists(centroids_file))
+        rename_file(centroids_file, merge_centroids);
+
     return 0;
 }
 
@@ -1368,20 +1418,17 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     std::string labels_file_original = label_file;
     const std::string &index_prefix_path = artifacts.output_prefix;
     std::string labels_file_to_use = index_prefix_path + "_label_formatted.txt";
-    std::string pq_pivots_path = artifacts.resolve(Artifact::codebook) + "_pq_pivots.bin";
-    std::string pq_compressed_vectors_path = artifacts.resolve(Artifact::compressed) + "_pq_compressed.bin";
-    std::string mem_index_path = artifacts.resolve(Artifact::mem_index) + "_mem.index";
-    std::string disk_index_path = artifacts.resolve(Artifact::disk_index) + "_disk.index";
-    // medoids/centroids/starters are produced by build_graph / train_starters
-    // but were historically named after `disk_index_path`. They are now
-    // first-class artifacts with their own prefix, decoupled from the
-    // create_disc_layout output. The on-disk suffixes are unchanged.
-    std::string medoids_path = artifacts.resolve(Artifact::medoids) + "_medoids.bin";
-    std::string centroids_path = artifacts.resolve(Artifact::centroids) + "_centroids.bin";
-    std::string center_vecs_path = artifacts.resolve(Artifact::starters) + "_starters.bin";
+    std::string pq_pivots_path = artifacts.resolve(Artifact::train_codec) + "_pq_pivots.bin";
+    std::string pq_compressed_vectors_path = artifacts.resolve(Artifact::encode_base) + "_pq_compressed.bin";
+    // The mem index is produced by partition_merge (partitioned) or build_graph (non-partitioned).
+    std::string mem_index_path = artifacts.resolve_mem_index();
+    std::string disk_index_path = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
+    std::string medoids_path = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
+    std::string centroids_path = artifacts.resolve(Artifact::partition_merge) + "_centroids.bin";
+    std::string center_vecs_path = artifacts.resolve(Artifact::train_starters) + "_starters.bin";
     // The starter->base graph is produced by assign_starters and read only at
-    // search; it lives under the starters_graph prefix.
-    std::string starters_graph_path = artifacts.resolve(Artifact::starters_graph) + "_starters.bin_graph.bin";
+    // search; it lives under the assign_starters prefix.
+    std::string starters_graph_path = artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
 
     std::string labels_to_medoids_path = disk_index_path + "_labels_to_medoids.txt";
     std::string mem_labels_file = mem_index_path + "_labels.txt";
@@ -1556,10 +1603,9 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
 
             double sampling_rate = 1'000'000 / data_file.num_points;
 
-
             diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
                                                           data_file, diskann::Metric::L2, L, R, sampling_rate,
-                                                          indexing_ram_budget, mem_index_path, medoids_path, centroids_path,
+                                                          indexing_ram_budget, artifacts,
                                                           build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
                                                           labels_to_medoids_path, universal_label, Lf);
         }else{
@@ -1620,6 +1666,18 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
                                                      data_file_to_use.c_str());
         }
         diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
+
+        // Move medoids and centroids from the partition_merge prefix (where
+        // the MERGE stage left them) to the create_disc_layout prefix so they
+        // sit next to the disk index. No-op when both resolve to the same
+        // prefix (single-prefix / non-partitioned builds).
+        std::string layout_prefix = artifacts.resolve(Artifact::create_disc_layout);
+        std::string dst_medoids = layout_prefix + "_medoids.bin";
+        std::string dst_centroids = layout_prefix + "_centroids.bin";
+        if (medoids_path != dst_medoids && file_exists(medoids_path))
+            rename_file(medoids_path, dst_medoids);
+        if (centroids_path != dst_centroids && file_exists(centroids_path))
+            rename_file(centroids_path, dst_centroids);
     }
 
     if (extra_opts.generate_sample_from_base) {
@@ -1746,38 +1804,38 @@ template DISKANN_DLLEXPORT int build_disk_index<diskann::float16_t, uint32_t>(co
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<float, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<uint8_t, uint32_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 // Label=16_t
 template DISKANN_DLLEXPORT int build_merged_vamana_index<int8_t, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<float, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 template DISKANN_DLLEXPORT int build_merged_vamana_index<uint8_t, uint16_t>(
     const disk_builder_extra_opts_t& extra_opts,
     const fbin_file_t& data_file, diskann::Metric compareMetric, uint32_t L, uint32_t R, double sampling_rate,
-    double ram_budget, std::string mem_index_path, std::string medoids_path, std::string centroids_file,
-    size_t build_pq_bytes, bool use_opq, uint32_t num_threads, bool use_filters, const std::string &label_file,
-    const std::string &labels_to_medoids_file, const std::string &universal_label, const uint32_t Lf);
+    double ram_budget, const index_artifacts_t &artifacts, size_t build_pq_bytes, bool use_opq, uint32_t num_threads,
+    bool use_filters, const std::string &label_file, const std::string &labels_to_medoids_file,
+    const std::string &universal_label, const uint32_t Lf);
 }; // namespace diskann
