@@ -135,6 +135,10 @@ struct StorageConfig
     size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB default part size for multipart uploads
     size_t s3_multipart_buffers = 5;          // number of async upload buffers
 
+    // S3 logging
+    std::string s3_log_level = "Off";  // AWS SDK log level: Off,Fatal,Error,Warn,Info,Debug,Trace
+    bool s3_log_stderr = false;         // true = log to stderr; false = log to file (default)
+
     // S3 timeouts (milliseconds).  0 = use SDK default.
     long s3_connect_timeout_ms = 10000;  // TCP connect timeout (10 s)
     long s3_request_timeout_ms = 60000;  // full request timeout (60 s)

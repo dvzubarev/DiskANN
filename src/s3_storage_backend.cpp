@@ -27,6 +27,7 @@
 #include <aws/core/auth/AWSCredentialsProvider.h>
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/core/client/DefaultRetryStrategy.h>
+#include <aws/core/utils/logging/FormattedLogSystem.h>
 #include <aws/core/utils/stream/PreallocatedStreamBuf.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/AbortMultipartUploadRequest.h>
@@ -77,9 +78,56 @@ static std::string mangle(const std::string &key)
 namespace
 {
 
+// Parse a log-level string (case-insensitive) into Aws::Utils::Logging::LogLevel.
+// Accepts: Off, Fatal, Error, Warn, Info, Debug, Trace.
+// Defaults to Off for unrecognized values.
+static Aws::Utils::Logging::LogLevel parse_aws_log_level(const std::string &level)
+{
+    if (level == "Fatal" || level == "fatal") return Aws::Utils::Logging::LogLevel::Fatal;
+    if (level == "Error" || level == "error") return Aws::Utils::Logging::LogLevel::Error;
+    if (level == "Warn"  || level == "warn")  return Aws::Utils::Logging::LogLevel::Warn;
+    if (level == "Info"  || level == "info")  return Aws::Utils::Logging::LogLevel::Info;
+    if (level == "Debug" || level == "debug") return Aws::Utils::Logging::LogLevel::Debug;
+    if (level == "Trace" || level == "trace") return Aws::Utils::Logging::LogLevel::Trace;
+    return Aws::Utils::Logging::LogLevel::Off;
+}
+
+// A simple log system that writes to stderr instead of files.
+// The AWS SDK's DefaultLogSystem writes to files (aws_sdk_<timestamp>.log),
+// which is not useful for interactive debugging.
+class StderrLogSystem : public Aws::Utils::Logging::FormattedLogSystem
+{
+public:
+    explicit StderrLogSystem(Aws::Utils::Logging::LogLevel logLevel)
+        : FormattedLogSystem(logLevel)
+    {
+    }
+
+    void Flush() override
+    {
+        std::cerr << std::flush;
+    }
+
+protected:
+    void ProcessFormattedStatement(Aws::String &&statement) override
+    {
+        std::cerr << statement << std::flush;
+    }
+};
+
 class AwsSdkLifecycle
 {
 public:
+    // Configure the SDK before initialization.  Must be called BEFORE
+    // ensure_initialized().  If not called, defaults apply (log=Off,
+    // log to file, IMDS enabled).
+    static void configure(const std::string &log_level, bool disable_imds, bool log_stderr = false)
+    {
+        pending_log_level() = log_level;
+        pending_disable_imds() = disable_imds;
+        pending_log_stderr() = log_stderr;
+    }
+
     // Meyer's singleton: function-local static is constructed on first call
     // and destroyed in reverse order of initialization.  The destructor
     // therefore runs AFTER all other static-storage objects that may have
@@ -106,10 +154,47 @@ public:
     AwsSdkLifecycle &operator=(const AwsSdkLifecycle &) = delete;
 
 private:
+    // Store pending configuration in function-local statics so they survive
+    // across translation units and are initialized before first use.
+    static std::string &pending_log_level()
+    {
+        static std::string level = "Off";
+        return level;
+    }
+
+    static bool &pending_disable_imds()
+    {
+        static bool val = false;
+        return val;
+    }
+
+    static bool &pending_log_stderr()
+    {
+        static bool val = false;
+        return val;
+    }
+
     AwsSdkLifecycle()
     {
+        // Disable IMDS before Aws::InitAPI so the default credential
+        // chain never probes the EC2 metadata endpoint.
+        if (pending_disable_imds())
+            setenv("AWS_EC2_METADATA_DISABLED", "true", 1);
+
+        auto level = parse_aws_log_level(pending_log_level());
         Aws::SDKOptions opts;
-        opts.loggingOptions.logLevel = Aws::Utils::Logging::LogLevel::Off;
+        opts.loggingOptions.logLevel = level;
+        // Only use stderr logging when explicitly requested; otherwise
+        // the AWS SDK DefaultLogSystem writes to files (aws_sdk_<timestamp>.log).
+        if (level != Aws::Utils::Logging::LogLevel::Off && pending_log_stderr())
+        {
+            opts.loggingOptions.logger_create_fn = [level]()
+                -> std::shared_ptr<Aws::Utils::Logging::LogSystemInterface>
+            {
+                return std::shared_ptr<Aws::Utils::Logging::LogSystemInterface>(
+                    new StderrLogSystem(level));
+            };
+        }
         Aws::InitAPI(opts);
     }
 };
@@ -461,13 +546,14 @@ struct S3StorageBackend::Impl
 S3StorageBackend::S3StorageBackend(const StorageConfig &cfg)
     : config_(cfg), impl_(std::make_unique<Impl>())
 {
-    AwsSdkLifecycle::ensure_initialized();
+    // Configure AWS SDK options before initialization.
+    // This must be called before ensure_initialized() to take effect.
+    // Always disable IMDS to prevent 6s+ hangs when not on EC2.
+    // Users on EC2 can set AWS_EC2_METADATA_DISABLED=false explicitly.
+    bool disable_imds = std::getenv("AWS_EC2_METADATA_DISABLED") == nullptr;
+    AwsSdkLifecycle::configure(cfg.s3_log_level, disable_imds, cfg.s3_log_stderr);
 
-    // Disable IMDS by default to prevent indefinite hangs when running
-    // outside AWS.  Users on EC2 who want instance-role credentials can
-    // set AWS_EC2_METADATA_DISABLED=false explicitly.
-    if (!cfg.s3_use_anon_creds && cfg.s3_access_key.empty())
-        setenv("AWS_EC2_METADATA_DISABLED", "true", 0);
+    AwsSdkLifecycle::ensure_initialized();
 
     auto s3cfg = make_s3_config(cfg);
     auto creds = make_credentials_provider(cfg);

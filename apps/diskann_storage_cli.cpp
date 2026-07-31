@@ -140,6 +140,8 @@ int main(int argc, char **argv)
         cfg.s3_request_timeout_ms = s3_opts.s3_request_timeout_ms;
         cfg.s3_max_retries = s3_opts.s3_max_retries;
         cfg.s3_use_anon_creds = s3_opts.s3_use_anon_creds;
+        cfg.s3_log_level = s3_opts.s3_log_level;
+        cfg.s3_log_stderr = s3_opts.s3_log_stderr;
         cfg.local_cache_dir = s3_opts.local_cache_dir;
         cfg.local_tmp_dir = s3_opts.local_tmp_dir;
         diskann::init_global_storage_backend(cfg);

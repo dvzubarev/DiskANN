@@ -104,6 +104,8 @@ struct s3_options_t
     std::string s3_secret_key;
     std::string local_cache_dir;
     std::string local_tmp_dir;
+    std::string s3_log_level;  // AWS SDK log level: Off,Fatal,Error,Warn,Info,Debug,Trace
+    bool s3_log_stderr = false;  // true = log to stderr; false = log to file (default)
     long s3_connect_timeout_ms = 10000;
     long s3_request_timeout_ms = 60000;
     int  s3_max_retries = 3;
@@ -160,6 +162,14 @@ inline void add_s3_options(boost::program_options::options_description &opts, s3
         ("s3_max_retries",
          po::value<int>(&s3_opts.s3_max_retries)->default_value(s3_opts.s3_max_retries),
          "Maximum number of retries for transient S3 errors.")
+        ("s3_log_level",
+         po::value<std::string>(&s3_opts.s3_log_level)->default_value(getenv_or("AWS_CPP_LOG_LEVEL", "Off")),
+         "AWS SDK log level: Off, Fatal, Error, Warn, Info, Debug, Trace. "
+         "By default, when enabled, logs are written to a file (aws_sdk_<timestamp>.log). "
+         "Use --s3_log_stderr to redirect to stderr. Env: AWS_CPP_LOG_LEVEL")
+        ("s3_log_stderr",
+         po::bool_switch(&s3_opts.s3_log_stderr)->default_value(false),
+         "Redirect AWS SDK log output to stderr instead of log file.")
         ("local_cache_dir",
          po::value<std::string>(&s3_opts.local_cache_dir)->default_value(s3_opts.local_cache_dir),
          "Directory for S3 object cache (default: system temp)")
