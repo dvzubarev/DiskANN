@@ -1368,10 +1368,6 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     std::string labels_file_original = label_file;
     const std::string &index_prefix_path = artifacts.output_prefix;
     std::string labels_file_to_use = index_prefix_path + "_label_formatted.txt";
-    // Codebook (pq pivots) is the one artifact commonly produced by an earlier
-    // train_codec step: read it from its input prefix when set, else from the
-    // output prefix. The old `file_exists(codebook_prefix)` full-path hack is
-    // gone — the resolver returns a prefix, the suffix is appended here.
     std::string pq_pivots_path = artifacts.resolve(Artifact::codebook) + "_pq_pivots.bin";
     std::string pq_compressed_vectors_path = artifacts.resolve(Artifact::compressed) + "_pq_compressed.bin";
     std::string mem_index_path = artifacts.resolve(Artifact::mem_index) + "_mem.index";

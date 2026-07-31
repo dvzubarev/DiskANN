@@ -27,6 +27,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <array>
 #include <string>
 #include <string_view>
