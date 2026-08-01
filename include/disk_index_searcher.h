@@ -145,7 +145,7 @@ class DiskIndexSearcher
     /// its own prefix; in single-prefix mode (no input prefixes) every file
     /// is read from `artifacts.output_prefix`, matching the legacy behaviour.
     /// `artifacts.base_path` (if non-empty) supplies the full-precision base
-    /// file for reorder data. `artifacts.query_prefix` and `artifacts.gt_path`
+    /// file for reorder data. `artifacts.query_path` and `artifacts.gt_path`
     /// supply the query set and ground truth.
     /// After construction, call `search()` once per (run, L) combination.
     DiskIndexSearcher(diskann::Metric metric, const diskann::index_artifacts_t &artifacts,

@@ -785,7 +785,7 @@ template <typename T, typename CT, typename LabelT> int PQFlashIndex<T, CT, Labe
     std::string pq_table_bin = artifacts.resolve(Artifact::train_codec) + "_pq_pivots.bin";
     std::string pq_compressed_vectors = artifacts.resolve(Artifact::encode_base) + "_pq_compressed.bin";
     std::string _disk_index_file = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
-    std::string ext_compressed_data = artifacts.resolve(Artifact::encode_base) + "_ext_compressed.bin";
+    std::string ext_compressed_data = artifacts.resolve(Artifact::encode_ext) + "_ext_compressed.bin";
 
     const std::string& base_path = artifacts.base_path;
     if(not base_path.empty()){

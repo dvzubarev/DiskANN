@@ -408,7 +408,7 @@ int main(int argc, char **argv)
 
     diskann::index_artifacts_t artifacts;
     artifacts.output_prefix = index_path_prefix;
-    artifacts.query_prefix = query_file;
+    artifacts.query_path = query_file;
     artifacts.gt_path = gt_file;
     artifacts.base_path = base_path;
     for (const auto &spec : input_prefix_args)

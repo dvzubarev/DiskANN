@@ -784,11 +784,7 @@ diskann::index_artifacts_t search_artifacts(const std::string &work_prefix, cons
     a.set_input(diskann::Artifact::create_disc_layout, work_prefix + "/create_disc_layout");
     a.base_path = paths.base_file;
     a.gt_path = paths.gt_file;
-    // DiskIndexSearcher appends ".u8bin", so strip it if present.
-    std::string query_prefix = paths.query_file;
-    if (query_prefix.size() >= 6 && query_prefix.substr(query_prefix.size() - 6) == ".u8bin")
-        query_prefix = query_prefix.substr(0, query_prefix.size() - 6);
-    a.query_prefix = query_prefix;
+    a.query_path = paths.query_file;
     return a;
 }
 
@@ -797,7 +793,7 @@ diskann::index_artifacts_t search_artifacts(const std::string &work_prefix, cons
 /// search_disk_index app uses) with batched search + starters enabled.
 /// `artifacts` routes each index artifact (train_codec, encode_base, create_disc_layout,
 /// train_starters, assign_starters, partition_init, partition_build_index, partition_merge) to the build step that
-/// produced it, and carries the query_prefix / gt_path / base_path data paths.
+/// produced it, and carries the query_path / gt_path / base_path data paths.
 SearchResult run_search(const diskann::index_artifacts_t &artifacts, const SearchConfig &cfg)
 {
     SearchResult result;

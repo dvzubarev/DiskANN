@@ -58,6 +58,7 @@ enum class Artifact : uint8_t
     partition_init,
     partition_build_index,
     partition_merge,
+    encode_ext,
     kCount
 };
 
@@ -85,6 +86,8 @@ inline constexpr Artifact artifact_from_name(std::string_view name) noexcept
         return Artifact::partition_build_index;
     if (name == "partition_merge")
         return Artifact::partition_merge;
+    if (name == "encode_ext")
+        return Artifact::encode_ext;
     return Artifact::kCount;
 }
 
@@ -110,6 +113,8 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
         return "partition_build_index";
     case Artifact::partition_merge:
         return "partition_merge";
+    case Artifact::encode_ext:
+        return "encode_ext";
     default:
         return "<unknown>";
     }
@@ -123,11 +128,11 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
 /// `output_prefix`. Callers append the well-known filename suffix to the
 /// returned prefix; the resolver never touches filenames.
 ///
-/// Three data artifacts — `base_path`, `query_prefix`, `gt_path` — are
+/// Three data artifacts — `base_path`, `query_path`, `gt_path` — are
 /// paths (not prefix+suffix), so they live as dedicated fields rather than
 /// entries in the `Artifact` enum:
 ///   - `base_path`     full path to the base/training data file (build input)
-///   - `query_prefix`  query file prefix; the caller appends the type extension
+///   - `query_path`    full path to the query file
 ///   - `gt_path`       full path to the ground-truth file ("null" = none)
 struct index_artifacts_t
 {
@@ -136,7 +141,7 @@ struct index_artifacts_t
 
     /// Data-artifact paths (full paths, not prefix+suffix).
     std::string base_path;    // base/training data file
-    std::string query_prefix; // query file prefix (extension appended by caller)
+    std::string query_path;   // full path to query file
     std::string gt_path;      // ground-truth file ("null" = no GT)
 
     /// Prefix for artifact `a`: its input prefix if set, else `output_prefix`.

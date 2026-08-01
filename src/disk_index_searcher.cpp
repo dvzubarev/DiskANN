@@ -491,24 +491,24 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     : opts_(extra_opts), num_threads_(num_threads), num_nodes_to_cache_(num_nodes_to_cache),
       artifacts_(artifacts)
 {
-    const std::string &query_file_prefix = artifacts.query_prefix;
+    const std::string &query_file = artifacts.query_path;
     const std::string &gt_file = artifacts.gt_path;
     // --- load query bin -------------------------------------------------
     if (opts_.batch_size > 1)
     {
-        diskann::load_bin<T>(query_file_prefix + type_to_ext<T>(), query_, query_num_, query_dim_);
+        diskann::load_bin<T>(query_file, query_, query_num_, query_dim_);
         query_aligned_dim_ = query_dim_;
         query_aligned_ = false;
     }
     else
     {
-        diskann::load_aligned_bin<T>(query_file_prefix + type_to_ext<T>(), query_, query_num_, query_dim_,
+        diskann::load_aligned_bin<T>(query_file, query_, query_num_, query_dim_,
                                      query_aligned_dim_);
         query_aligned_ = true;
     }
 
     // --- load compressed query vectors if they exist --------------------
-    auto compressed_query_file = query_file_prefix + "_compressed" + type_to_ext<CT>();
+    auto compressed_query_file = artifacts.resolve(diskann::Artifact::encode_ext) + "_query_compressed.bin";
     if (file_exists(compressed_query_file))
     {
         diskann::load_aligned_bin<CT>(compressed_query_file, compressed_query_, compressed_num_,
