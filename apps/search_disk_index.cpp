@@ -184,7 +184,7 @@ int main(int argc, char **argv)
                                        program_options_utils::DATA_TYPE_DESCRIPTION);
         required_configs.add_options()("dist_fn", po::value<std::string>(&dist_fn)->required(),
                                        program_options_utils::DISTANCE_FUNCTION_DESCRIPTION);
-        required_configs.add_options()("index_path_prefix", po::value<std::string>(&index_path_prefix)->required(),
+        required_configs.add_options()("index_path_prefix", po::value<std::string>(&index_path_prefix),
                                        program_options_utils::INDEX_PATH_PREFIX_DESCRIPTION);
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
