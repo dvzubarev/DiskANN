@@ -19,7 +19,7 @@ namespace po = boost::program_options;
 
 int main(int argc, char **argv)
 {
-    std::string data_type, dist_fn, data_path, index_path_prefix, codebook_prefix, label_file, universal_label,
+    std::string data_type, dist_fn, data_path, index_path_prefix, label_file, universal_label,
         label_type;
     std::string work_mode_str;
     std::vector<std::string> input_prefix_args;
@@ -51,8 +51,7 @@ int main(int argc, char **argv)
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
                                        "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
                                        "train_starters, assign_starters, partition_init, partition_build_index, partition_merge. "
-                                       "When omitted, the artifact is read from --index_path_prefix. "
-                                       "--codebook_prefix is a legacy alias for --input_prefix train_codec=...");
+                                       "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("data_path", po::value<std::string>(&data_path)->required(),
                                        program_options_utils::INPUT_DATA_PATH);
         required_configs.add_options()("search_DRAM_budget,B", po::value<float>(&B)->required(),
@@ -239,8 +238,6 @@ int main(int argc, char **argv)
                                        program_options_utils::GRAPH_BUILD_COMPLEXITY);
         optional_configs.add_options()("QD", po::value<uint32_t>(&QD)->default_value(0),
                                        " Quantized Dimension for compression");
-        optional_configs.add_options()("codebook_prefix", po::value<std::string>(&codebook_prefix)->default_value(""),
-                                       "Legacy alias for --input_prefix codebook=<prefix>.");
         optional_configs.add_options()("PQ_disk_bytes", po::value<uint32_t>(&disk_PQ)->default_value(0),
                                        "Number of bytes to which vectors should be compressed "
                                        "on SSD; 0 for no compression");
@@ -391,9 +388,6 @@ int main(int argc, char **argv)
     diskann::index_artifacts_t artifacts;
     artifacts.output_prefix = index_path_prefix;
     artifacts.base_path = data_path;
-    // Legacy --codebook_prefix is sugar for --input_prefix train_codec=...
-    if (!codebook_prefix.empty())
-        artifacts.set_input(diskann::Artifact::train_codec, codebook_prefix);
     for (const auto &spec : input_prefix_args)
     {
         auto eq = spec.find('=');
