@@ -218,8 +218,9 @@ public:
     virtual std::string ensure_local(const StoragePath &path) = 0;
 
     // Ensure at least the first `num_bytes` bytes of a remote object are
-    // cached locally.  Cache filenames encode the byte count, so different
-    // prefix lengths coexist without collision (e.g. `<mangled>_328`, `<mangled>_808`).
+    // cached locally.  Cache filenames insert the byte count before the
+    // file extension, so different prefix lengths coexist without collision
+    // (e.g. `<stem>_328.ext`, `<stem>_808.ext`).
     //
     // Before downloading, existing suffixes for the same base are scanned — if
     // a cached file with >= `num_bytes` bytes and matching remote metadata
@@ -363,10 +364,13 @@ private:
     void put_object(const std::string &local_path, const StoragePath &path);
 
     // Scan existing prefix-cache entries for this remote object.  Looks for
-    // files named `<base>_<N>` with N >= num_bytes whose cache metadata
-    // matches the remote HEAD.  Returns the path of the best match (largest
-    // N <= some cap, or smallest N >= num_bytes), or empty if no hit.
-    std::string scan_prefix_cache(const std::string &base,
+    // files named `<stem>_<N><ext>` (e.g. `data_bigann_base_12800008.u8bin`)
+    // with N >= num_bytes whose cache metadata matches the remote HEAD.
+    // Returns the path of the best match (smallest N >= num_bytes), or
+    // empty if no hit.
+    std::string scan_prefix_cache(const std::string &cache_dir,
+                                  const std::string &stem,
+                                  const std::string &ext,
                                   const StoragePath &path,
                                   size_t num_bytes);
 

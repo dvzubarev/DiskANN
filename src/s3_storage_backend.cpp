@@ -687,11 +687,11 @@ std::string S3StorageBackend::ensure_local(const StoragePath &path)
 
 // ---------------------------------------------------------------------------
 // ensure_local_prefix  –  cache at least the first `num_bytes` of a remote
-//                         object.  Cache filenames use `num_bytes` as tag
-//                         (e.g. `<mangled>_328`).  Existing cache files with
-//                         a numeric suffix >= num_bytes are scanned and
-//                         reused if their remote meta matches (staleness
-//                         check against the full S3 object).  When
+//                         object.  Cache filenames insert `num_bytes` before
+//                         the file extension (e.g. `<stem>_328.ext`).
+//                         Existing cache files with a numeric tag >= num_bytes
+//                         are scanned and reused if their remote meta matches
+//                         (staleness check against the full S3 object).  When
 //                         `force_exact_size` is true, the scan is skipped and
 //                         exactly `num_bytes` are fetched.
 // ---------------------------------------------------------------------------
@@ -706,18 +706,22 @@ std::string S3StorageBackend::ensure_local_prefix(
     std::error_code ec;
     fs::create_directories(cache_dir, ec);
 
-    std::string base = cache_dir + "/" + mangle(path.key());
+    std::string mangled = mangle(path.key());
+    std::string base_stem = fs::path(mangled).stem().string();
+    std::string base_ext  = fs::path(mangled).extension().string();
 
     // --- Scan existing suffix-based cache entries (unless force_exact_size) ---
     if (!force_exact_size)
     {
-        std::string best = scan_prefix_cache(base, path, num_bytes);
+        std::string best = scan_prefix_cache(cache_dir, base_stem, base_ext, path, num_bytes);
         if (!best.empty())
             return best;
     }
 
     // --- Download exactly num_bytes ---
-    std::string local_path = base + "_" + std::to_string(num_bytes);
+    //     Filename:  <stem>_<num_bytes><ext>
+    //     e.g.  data_bigann_base_12800008.u8bin
+    std::string local_path = cache_dir + "/" + base_stem + "_" + std::to_string(num_bytes) + base_ext;
     std::string meta_path = cache_meta_path(local_path);
 
     // Check if this exact entry is cached and still fresh (avoids a redundant download on a second call).
@@ -770,14 +774,17 @@ std::string S3StorageBackend::ensure_local_prefix(
 
 // ---------------------------------------------------------------------------
 // scan_prefix_cache  –  look for an existing prefix-cache entry for this
-//                        remote object with at least num_bytes cached.  Files
-//                        named `<base>_<N>` where N is the byte count are
-//                        scanned; the smallest N >= num_bytes whose cache
-//                        metadata matches the remote HEAD is returned (no
-//                        download needed).  Returns empty if no match.
+//                        remote object with at least num_bytes cached.
+//                        Files are named `<stem>_<N><ext>` where N is the
+//                        byte count (e.g. `data_bigann_base_12800008.u8bin`).
+//                        The smallest N >= num_bytes whose cache metadata
+//                        matches the remote HEAD is returned (no download
+//                        needed).  Returns empty if no match.
 // ---------------------------------------------------------------------------
 std::string S3StorageBackend::scan_prefix_cache(
-    const std::string &base,
+    const std::string &cache_dir,
+    const std::string &stem,
+    const std::string &ext,
     const StoragePath &path,
     size_t num_bytes)
 {
@@ -789,26 +796,41 @@ std::string S3StorageBackend::scan_prefix_cache(
     std::string best;
     size_t best_n = 0;
 
-    fs::path dir = fs::path(base).parent_path();
-    std::string prefix = fs::path(base).filename().string() + "_";
+    std::string prefix = stem + "_";
 
-    if (!fs::exists(dir, ec))
+    if (!fs::exists(cache_dir, ec))
         return {};
 
-    for (auto &entry : fs::directory_iterator(dir, ec))
+    for (auto &entry : fs::directory_iterator(cache_dir, ec))
     {
         if (!entry.is_regular_file(ec))
             continue;
 
         std::string name = entry.path().filename().string();
 
-        // Skip non-matching files (no prefix, no numeric suffix, or cache_meta files).
+        // Skip non-matching files (no prefix, wrong extension, or cache_meta files).
         if (name.find(prefix) != 0 || name.find(".cache_meta") != std::string::npos)
             continue;
 
-        std::string suffix = name.substr(prefix.size());
+        // Must end with the correct extension (if any).
+        if (!ext.empty())
+        {
+            if (name.size() < prefix.size() + ext.size())
+                continue;
+            if (name.substr(name.size() - ext.size()) != ext)
+                continue;
+        }
+
+        // Extract the numeric part between prefix and extension.
+        std::string num_part;
+        if (ext.empty())
+            num_part = name.substr(prefix.size());
+        else
+            num_part = name.substr(prefix.size(),
+                                   name.size() - prefix.size() - ext.size());
+
         size_t file_bytes = 0;
-        try { file_bytes = std::stoul(suffix); }
+        try { file_bytes = std::stoul(num_part); }
         catch (...) { continue; }
 
         if (file_bytes < num_bytes)
