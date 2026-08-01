@@ -12,12 +12,17 @@
 ///   - MinioFixture        (per-test S3 backend)
 ///   - g_minio_ready / g_minio_port  (check MinIO availability)
 ///
+/// Cleanup strategy (three layers):
+///   1. Normal exit: ~MinioProcess → boost::process destructor → SIGKILL + wait
+///   2. Signal (SIGABRT/SIGTERM/SIGINT/SIGHUP): signal handler kills minio
+///
 /// Usage:
 ///   1. In exactly ONE .cpp: #include "minio_test_fixture.h"
 ///      and add: BOOST_TEST_GLOBAL_FIXTURE(GlobalMinioFixture);
 ///   2. In every other .cpp that needs S3: #include "minio_test_fixture.h"
 ///      and check g_minio_ready before creating MinioFixture.
 
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +36,9 @@
 #include <vector>
 
 #include <netinet/in.h>
+#include <signal.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <boost/asio/io_context.hpp>
@@ -50,6 +57,38 @@
 #include <aws/s3/model/PutBucketLifecycleConfigurationRequest.h>
 
 #include "storage_backend.h"
+
+// ===========================================================================
+// Signal-safe minio cleanup  —  handles SIGABRT (ASAN), SIGTERM, SIGINT.
+// ===========================================================================
+inline std::atomic<pid_t> g_minio_child_pid{0};
+
+inline void kill_minio_on_signal()
+{
+    pid_t pid = g_minio_child_pid.exchange(0);
+    if (pid > 0)
+    {
+        ::kill(pid, SIGKILL);
+        // Best-effort reap; don't block in a signal handler too long.
+        for (int i = 0; i < 100; ++i)
+        {
+            if (::waitpid(pid, nullptr, WNOHANG) != 0)
+                break;
+            usleep(1000); // 1ms
+        }
+    }
+}
+
+inline void minio_signal_handler(int)
+{
+    kill_minio_on_signal();
+    _exit(1);
+}
+
+inline void minio_atexit_handler()
+{
+    kill_minio_on_signal();
+}
 
 // ===========================================================================
 // Helpers
@@ -238,18 +277,21 @@ struct MinioProcess
                     boost::filesystem::path{"/tmp/diskann_minio.log"}
                 }
             );
+            g_minio_child_pid.store(proc.id());
 
             std::string endpoint = "http://127.0.0.1:" + std::to_string(port);
             ready = minio_helpers::endpoint_ready(endpoint, 15);
 
             if (!ready)
             {
+                g_minio_child_pid.store(0);
                 proc = boost::process::process(ctx.get_executor());
                 std::cout << "WARNING: MinIO did not become ready; S3 tests will skip" << std::endl;
             }
         }
         catch (const std::exception &e)
         {
+            g_minio_child_pid.store(0);
             proc = boost::process::process(ctx.get_executor());
             std::cout << "WARNING: Failed to launch MinIO: " << e.what()
                       << "; S3 tests will skip" << std::endl;
@@ -258,10 +300,9 @@ struct MinioProcess
 
     ~MinioProcess()
     {
-        if (proc.is_open())
-        {
-            // process destructor terminates the subprocess
-        }
+        // Clear the signal-handler PID first so it won't race with us.
+        g_minio_child_pid.store(0);
+        // proc's destructor calls terminate_if_running() → SIGKILL + waitpid.
         std::error_code ec;
         std::filesystem::remove_all("/tmp/diskann_minio_data", ec);
         std::filesystem::remove("/tmp/diskann_minio.log", ec);
@@ -282,6 +323,21 @@ struct GlobalMinioFixture
 {
     GlobalMinioFixture()
     {
+        // Install signal handlers for ASAN abort, SIGTERM, SIGINT.
+        // These ensure minio is killed even when global destructors
+        // don't run (e.g. ASAN's abort() sends SIGABRT).
+        struct sigaction sa{};
+        sa.sa_handler = minio_signal_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        sigaction(SIGABRT, &sa, nullptr);
+        sigaction(SIGTERM, &sa, nullptr);
+        sigaction(SIGINT,  &sa, nullptr);
+        sigaction(SIGHUP,  &sa, nullptr);
+
+        // Backup: atexit handler for paths that skip destructors.
+        std::atexit(minio_atexit_handler);
+
         minio_helpers::ensure_aws_sdk_sane();
         g_minio = std::make_unique<MinioProcess>();
         g_minio_ready = g_minio->ready;
