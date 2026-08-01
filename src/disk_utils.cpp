@@ -1413,6 +1413,7 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         build_pq_bytes = atoi(param_list[7].c_str());
     }
 
+    log_artifacts(artifacts);
     std::string base_file(artifacts.base_path);
     std::string data_file_to_use = base_file;
     std::string labels_file_original = label_file;

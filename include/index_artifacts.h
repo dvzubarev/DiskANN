@@ -178,4 +178,6 @@ struct index_artifacts_t
     }
 };
 
+void log_artifacts(const index_artifacts_t &artifacts);
+
 } // namespace diskann

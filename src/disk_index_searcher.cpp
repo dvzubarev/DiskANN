@@ -15,6 +15,7 @@
 #include "memory_mapper.h"
 #include "mem_utils.h"
 #include "partition.h"
+#include "storage_backend.h"
 #include "timer.h"
 #include "percentile_stats.h"
 
@@ -480,6 +481,8 @@ class BatchedSearch
     }
 };
 
+
+
 // ===========================================================================
 // DiskIndexSearcher method definitions
 // ===========================================================================
@@ -491,6 +494,7 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     : opts_(extra_opts), num_threads_(num_threads), num_nodes_to_cache_(num_nodes_to_cache),
       artifacts_(artifacts)
 {
+    log_artifacts(artifacts);
     const std::string &query_file = artifacts.query_path;
     const std::string &gt_file = artifacts.gt_path;
     // --- load query bin -------------------------------------------------
