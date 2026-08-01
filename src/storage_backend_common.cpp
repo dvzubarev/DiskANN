@@ -141,11 +141,17 @@ ResolvedPath resolve_storage(const std::string &logical_path)
     }
 
     // Longest-prefix match against the mount table.
+    // Absolute paths skip catch-all mounts (empty logical_prefix) so they
+    // only match mounts with a specific prefix.  If none matches, the
+    // absolute-path fallback below returns a local backend.
+    const bool path_is_abs = fs::path(logical_path).is_absolute();
     const Mount *best = nullptr;
     size_t best_len = 0;
     for (const auto &m : s.mounts)
     {
         const std::string &pfx = m.logical_prefix;
+        if (path_is_abs && pfx.empty())
+            continue; // skip catch-all for absolute paths
         if (pfx.size() >= best_len &&
             logical_path.size() >= pfx.size() &&
             logical_path.compare(0, pfx.size(), pfx) == 0)

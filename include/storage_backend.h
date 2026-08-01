@@ -397,14 +397,15 @@ void reset_global_storage_backend_for_testing();
 
 // Resolve a logical path to (backend, StoragePath).
 //
-// Routing (longest logical_prefix wins):
-//   1. Longest-prefix match against the mount table (including the auto tmp
-//      mount). The matched mount's kind determines the backend; the logical
-//      path is composed into a StoragePath (Local: local_root / logical;
-//      S3: bucket + key=logical).
-//   2. No mount match and the path is absolute -> LocalStorageBackend with
-//      local_path = logical (the absolute-path fallback).
-//   3. No mount match and the path is relative -> throw.
+// Routing:
+//   1. Longest-prefix match against explicit mounts (non-empty
+//      logical_prefix), including the auto tmp mount.
+//   2. No explicit mount match and the path is absolute ->
+//      LocalStorageBackend with local_path = logical (the absolute-path
+//      fallback).  Catch-all mounts do not swallow absolute paths.
+//   3. No explicit mount match and the path is relative -> use the
+//      catch-all mount (empty logical_prefix), if one exists.
+//   4. No match at all -> throw.
 //
 // All path-taking free functions in utils.h (file_exists, get_bin_metadata,
 // load_bin, ...) route through this.

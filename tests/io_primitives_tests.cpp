@@ -682,4 +682,37 @@ BOOST_AUTO_TEST_CASE(test_copy_aligned_data_from_file_nullptr)
     );
 }
 
+BOOST_AUTO_TEST_CASE(test_resolve_storage_absolute_path_skips_catch_all_s3)
+{
+    // Scenario: only mount is a catch-all S3 (s3://bucket, no prefix).
+    // An absolute path like /data/foo should resolve to LocalStorageBackend,
+    // not S3, because catch-all mounts must not swallow absolute paths.
+    if (!g_minio_ready)
+    {
+        BOOST_TEST_MESSAGE("skipped (no MinIO)");
+        return;
+    }
+
+    diskann::reset_global_storage_backend_for_testing();
+
+    diskann::StorageConfig cfg;
+    cfg.mounts.push_back(diskann::parse_mount_spec(
+        "s3://" + minio_helpers::get_env("S3_BUCKET", "diskann-test")));
+    cfg.s3_endpoint = "http://127.0.0.1:" + std::to_string(g_minio_port);
+    cfg.s3_region = "us-east-1";
+    cfg.s3_access_key = "minioadmin";
+    cfg.s3_secret_key = "minioadmin";
+    cfg.local_cache_dir = "/tmp/diskann_io_test_cache";
+    cfg.local_tmp_dir = "/tmp";
+    diskann::init_global_storage_backend(cfg);
+
+    // Absolute path must resolve to local backend, not S3
+    auto rp = diskann::resolve_storage("/data/some_index");
+    BOOST_TEST(!rp.backend.is_s3());
+    BOOST_TEST(rp.path.is_local());
+    BOOST_TEST(rp.path.local_path() == "/data/some_index");
+
+    diskann::reset_global_storage_backend_for_testing();
+}
+
 BOOST_AUTO_TEST_SUITE_END()
