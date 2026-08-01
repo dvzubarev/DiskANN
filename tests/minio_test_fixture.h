@@ -43,6 +43,11 @@
 #include <aws/core/client/ClientConfiguration.h>
 #include <aws/s3/S3Client.h>
 #include <aws/s3/model/CreateBucketRequest.h>
+#include <aws/s3/model/AbortIncompleteMultipartUpload.h>
+#include <aws/s3/model/BucketLifecycleConfiguration.h>
+#include <aws/s3/model/LifecycleRule.h>
+#include <aws/s3/model/LifecycleRuleFilter.h>
+#include <aws/s3/model/PutBucketLifecycleConfigurationRequest.h>
 
 #include "storage_backend.h"
 
@@ -111,6 +116,36 @@ inline void ensure_bucket(const std::string &bucket, const std::string &endpoint
         if (err.GetResponseCode() != Aws::Http::HttpResponseCode::CONFLICT)
         {
             std::cout << "CreateBucket warning: " << err.GetMessage() << std::endl;
+        }
+    }
+
+    // Prevent MinIO from garbage-collecting incomplete multipart uploads
+    // during tests.  Set AbortIncompleteMultipartUpload to 100 years so
+    // the lifecycle scanner never considers them stale.
+    {
+        Aws::S3::Model::AbortIncompleteMultipartUpload abortCfg;
+        abortCfg.SetDaysAfterInitiation(36500);
+
+        Aws::S3::Model::LifecycleRuleFilter filter;
+        filter.SetPrefix("");
+
+        Aws::S3::Model::LifecycleRule rule;
+        rule.SetStatus(Aws::S3::Model::ExpirationStatus::Enabled);
+        rule.SetFilter(filter);
+        rule.SetAbortIncompleteMultipartUpload(abortCfg);
+
+        Aws::S3::Model::BucketLifecycleConfiguration lcConfig;
+        lcConfig.AddRules(rule);
+
+        Aws::S3::Model::PutBucketLifecycleConfigurationRequest lcReq;
+        lcReq.SetBucket(bucket);
+        lcReq.SetLifecycleConfiguration(lcConfig);
+
+        auto lcOutcome = client.PutBucketLifecycleConfiguration(lcReq);
+        if (!lcOutcome.IsSuccess())
+        {
+            std::cout << "PutBucketLifecycleConfiguration warning: "
+                      << lcOutcome.GetError().GetMessage() << std::endl;
         }
     }
 }
@@ -189,6 +224,10 @@ struct MinioProcess
 
         try
         {
+            // Slow down the lifecycle scanner to prevent it from
+            // garbage-collecting incomplete multipart uploads mid-test.
+            setenv("MINIO_SCANNER_SPEED", "slowest", 1);
+
             proc = boost::process::process(
                 ctx.get_executor(),
                 minio_path,
