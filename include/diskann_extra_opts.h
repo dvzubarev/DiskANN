@@ -3,6 +3,7 @@
 #include <string>
 #include <vector>
 #include <cstdint>
+#include <limits>
 
 #include "defaults.h"
 
@@ -101,7 +102,11 @@ struct disk_builder_extra_opts_t{
 
     float graph_vamana_gpu_max_fraction = 0.06;
 
-    uint32_t partition_num = 0; // number of partitions for WM_PARTITION_BUILD_INDEX
+    // Shard number handled by a WM_PARTITION_BUILD_INDEX invocation.
+    uint32_t partition_num = 0;
+    // Upper bound on the number of shards expected by the caller. Defaults to
+    // unlimited for backwards compatibility.
+    uint32_t max_partitions_count = std::numeric_limits<uint32_t>::max();
 
     // Storage configuration
     std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work

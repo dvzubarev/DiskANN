@@ -122,6 +122,15 @@ int main(int argc, char **argv)
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
 
+        //partitioned builds
+        optional_configs.add_options()("partition_num",
+                                       po::value<uint32_t>(&extra_opts.partition_num),
+                                       "Shard number handled by a WM_PARTITION_BUILD_INDEX invocation");
+        optional_configs.add_options()("max_partitions_count",
+                                       po::value<uint32_t>(&extra_opts.max_partitions_count)->default_value(extra_opts.max_partitions_count),
+                                       "Upper bound on the number of shards expected by the caller.");
+
+        //starters
         optional_configs.add_options()("create_n_starters",
                                        po::value<uint32_t>(&extra_opts.create_n_starters)->default_value(extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."

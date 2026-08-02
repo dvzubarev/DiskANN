@@ -795,12 +795,19 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     Timer timer;
     int num_parts = 0;
     bool did_partition = false;
+    const auto validate_partitions_count = [&]() {
+        if (static_cast<uint64_t>(num_parts) > extra_opts.max_partitions_count)
+            throw std::runtime_error("num_parts " + std::to_string(num_parts) +
+                                     " exceeds max_partitions_count " +
+                                     std::to_string(extra_opts.max_partitions_count));
+    };
 
     // --- Phase 1: Partition ---
     if (!has_partition_mode || (extra_opts.work_mode & wm_t::WM_PARTITION_INIT))
     {
         num_parts =
             partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
+        validate_partitions_count();
         diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
         // partition_with_ram_budget writes centroids to
@@ -824,17 +831,27 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         {
             // Re-derive num_parts from existing shard files
             num_parts = count_partitions(merged_index_prefix);
+            validate_partitions_count();
         }
 
         int shard_start = 0;
         int shard_end = num_parts;
         if (extra_opts.work_mode & wm_t::WM_PARTITION_BUILD_INDEX)
         {
+            if (static_cast<uint64_t>(extra_opts.partition_num) >=
+                static_cast<uint64_t>(num_parts))
+            {
+                // Callers may schedule up to max_partitions_count jobs before
+                // INIT determines the actual shard count. Jobs beyond the
+                // actual count are successful no-ops.
+                if (extra_opts.partition_num < extra_opts.max_partitions_count)
+                    return 0;
+                throw std::runtime_error("partition_num " + std::to_string(extra_opts.partition_num) +
+                                         " is outside max_partitions_count " +
+                                         std::to_string(extra_opts.max_partitions_count));
+            }
             shard_start = static_cast<int>(extra_opts.partition_num);
             shard_end = shard_start + 1;
-            if (shard_start >= num_parts)
-                throw std::runtime_error("partition_num " + std::to_string(extra_opts.partition_num) +
-                                         " >= num_parts " + std::to_string(num_parts));
         }
 
         timer.reset();
@@ -911,6 +928,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         {
             // Re-derive num_parts from existing shard files
             num_parts = count_partitions(merged_index_prefix);
+            validate_partitions_count();
         }
 
         timer.reset();
