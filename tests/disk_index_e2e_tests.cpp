@@ -652,7 +652,8 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             {
                 BOOST_TEST_MESSAGE("    [4/6] partition_build_index shard " << (p + 1) << "/" << num_parts);
                 diskann::index_artifacts_t build_a;
-                build_a.output_prefix = partition_build_index_dir;
+                // Each shard build writes to its own artifact prefix.
+                build_a.output_prefix = partition_build_index_dir + std::to_string(p);
                 build_a.base_path = paths.base_file;
                 // Read shard ids from INIT
                 build_a.set_input(diskann::Artifact::partition_init, partition_init_dir);
@@ -666,7 +667,9 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
                 merge_a.base_path = paths.base_file;
                 // Read shard indices from BUILD_INDEX and centroids from INIT
                 merge_a.set_input(diskann::Artifact::partition_init, partition_init_dir);
-                merge_a.set_input(diskann::Artifact::partition_build_index, partition_build_index_dir);
+                for (size_t p = 0; p < num_parts; ++p)
+                    merge_a.set_input(diskann::Artifact::partition_build_index, p,
+                                      partition_build_index_dir + std::to_string(p));
                 BOOST_TEST(run_partition_merge(merge_a, cfg) == 0);
                 check_graph_a.set_input(diskann::Artifact::partition_merge, partition_merge_dir);
             }
@@ -681,8 +684,8 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             {
                 BOOST_TEST(!diskann::file_exists(partition_init_dir + "_subshard-" + std::to_string(p) +
                                                  "_ids_uint32.bin"));
-                BOOST_TEST(!diskann::file_exists(partition_build_index_dir + "_subshard-" + std::to_string(p) +
-                                                 "_mem.index"));
+                BOOST_TEST(!diskann::file_exists(partition_build_index_dir + std::to_string(p) + "_subshard-" +
+                                                 std::to_string(p) + "_mem.index"));
             }
         }
         else

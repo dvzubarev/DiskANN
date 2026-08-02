@@ -28,9 +28,11 @@
 #pragma once
 
 #include <cstdint>
+#include <limits>
 #include <array>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 
 namespace diskann
 {
@@ -91,6 +93,27 @@ inline constexpr Artifact artifact_from_name(std::string_view name) noexcept
     return Artifact::kCount;
 }
 
+inline constexpr std::string_view artifact_name(Artifact a) noexcept;
+
+/// Parse a dynamically named partition-build artifact
+/// (`partition_build_index<p>`). Returns false for all other names.
+inline bool partition_build_index_from_name(std::string_view name, size_t &partition) noexcept
+{
+    constexpr std::string_view base = "partition_build_index";
+    if (!name.starts_with(base) || name.size() == base.size())
+        return false;
+
+    size_t value = 0;
+    for (char c : name.substr(base.size()))
+    {
+        if (c < '0' || c > '9' || value > (std::numeric_limits<size_t>::max() - (c - '0')) / 10)
+            return false;
+        value = value * 10 + static_cast<size_t>(c - '0');
+    }
+    partition = value;
+    return true;
+}
+
 inline constexpr std::string_view artifact_name(Artifact a) noexcept
 {
     switch (a)
@@ -138,6 +161,9 @@ struct index_artifacts_t
 {
     std::string output_prefix;
     std::array<std::string, kArtifactCount> input_prefix{};
+    // Prefix overrides for dynamically named artifacts, such as
+    // partition_build_index0, partition_build_index1, ... .
+    std::unordered_map<std::string, std::string> named_input_prefix;
 
     /// Data-artifact paths (full paths, not prefix+suffix).
     std::string base_path;    // base/training data file
@@ -151,10 +177,35 @@ struct index_artifacts_t
         return p.empty() ? output_prefix : p;
     }
 
+    /// Prefix for a dynamically named instance of an artifact.  This is used
+    /// for independently stored partition-build shard indices: instance p is
+    /// named `partition_build_index<p>`.
+    std::string resolve(Artifact a, size_t p) const
+    {
+        std::string name = std::string(artifact_name(a)) + std::to_string(p);
+        const auto it = named_input_prefix.find(name);
+        return it == named_input_prefix.end() ? resolve(a) : it->second;
+    }
+
     /// Set the input prefix for artifact `a` (builder style).
     index_artifacts_t &set_input(Artifact a, std::string prefix)
     {
         input_prefix[static_cast<size_t>(a)] = std::move(prefix);
+        return *this;
+    }
+
+    /// Set an override for a dynamically named artifact instance.
+    index_artifacts_t &set_input(Artifact a, size_t p, std::string prefix)
+    {
+        named_input_prefix[std::string(artifact_name(a)) + std::to_string(p)] = std::move(prefix);
+        return *this;
+    }
+
+    /// Set a parsed dynamic artifact name (for example,
+    /// `partition_build_index3`).
+    index_artifacts_t &set_named_input(std::string name, std::string prefix)
+    {
+        named_input_prefix[std::move(name)] = std::move(prefix);
         return *this;
     }
 

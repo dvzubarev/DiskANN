@@ -189,8 +189,8 @@ int main(int argc, char **argv)
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
-                                       "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
-                                       "train_starters, assign_starters, partition_init, partition_build_index, partition_merge. "
+                                       "Artifacts: train_codec, encode_base, create_disc_layout, "
+                                       "train_starters, assign_starters. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("result_path", po::value<std::string>(&result_path_prefix)->required(),
                                        program_options_utils::RESULT_PATH_DESCRIPTION);

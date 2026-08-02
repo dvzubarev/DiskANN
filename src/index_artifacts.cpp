@@ -36,6 +36,12 @@ void log_artifacts(const diskann::index_artifacts_t &artifacts)
             diskann::cout << std::endl;
         }
     }
+    for (const auto &[name, input] : artifacts.named_input_prefix)
+    {
+        diskann::cout << "  " << name << " path " << input;
+        log_resolved(input);
+        diskann::cout << std::endl;
+    }
     if (!artifacts.base_path.empty())
     {
         diskann::cout << "  base_path = " << artifacts.base_path;

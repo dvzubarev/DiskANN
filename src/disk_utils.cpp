@@ -268,19 +268,18 @@ void read_idmap(const std::string &fname, std::vector<uint32_t> &ivecs)
     ivecs.assign(ids.get(), ids.get() + npts);
 }
 
-int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suffix, const std::string &idmaps_prefix,
+int merge_shards(const std::vector<std::string> &vamana_names, const std::string &idmaps_prefix,
                  const std::string &idmaps_suffix, const uint64_t nshards, uint32_t max_degree,
                  const std::string &output_vamana, const std::string &medoids_file, bool use_filters,
                  const std::string &labels_to_medoids_file)
 {
+    if (vamana_names.size() != nshards)
+        throw std::invalid_argument("number of shard index files does not match nshards");
+
     // Read ID maps
-    std::vector<std::string> vamana_names(nshards);
     std::vector<std::vector<uint32_t>> idmaps(nshards);
     for (uint64_t shard = 0; shard < nshards; shard++)
-    {
-        vamana_names[shard] = vamana_prefix + std::to_string(shard) + vamana_suffix;
         read_idmap(idmaps_prefix + std::to_string(shard) + idmaps_suffix, idmaps[shard]);
-    }
 
     // find max node id
     size_t nnodes = 0;
@@ -512,6 +511,19 @@ int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suf
     return 0;
 }
 
+int merge_shards(const std::string &vamana_prefix, const std::string &vamana_suffix, const std::string &idmaps_prefix,
+                 const std::string &idmaps_suffix, const uint64_t nshards, uint32_t max_degree,
+                 const std::string &output_vamana, const std::string &medoids_file, bool use_filters,
+                 const std::string &labels_to_medoids_file)
+{
+    std::vector<std::string> vamana_names;
+    vamana_names.reserve(nshards);
+    for (uint64_t shard = 0; shard < nshards; ++shard)
+        vamana_names.push_back(vamana_prefix + std::to_string(shard) + vamana_suffix);
+    return merge_shards(vamana_names, idmaps_prefix, idmaps_suffix, nshards, max_degree, output_vamana, medoids_file,
+                        use_filters, labels_to_medoids_file);
+}
+
 // Re-derive the number of shards produced by a WM_PARTITION_INIT step by
 // probing for the sequential id-map files (<prefix>_subshard-<i>_ids_uint32.bin).
 // Backend-aware via file_exists(), so it works over the local FS and S3.
@@ -697,7 +709,6 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     // Note: mem_index_path already resolves to the partition_merge prefix (via
     // resolve_mem_index()), so no separate part_merge_prefix is needed here.
     std::string part_init_prefix = artifacts.resolve(Artifact::partition_init);
-    std::string part_build_prefix = artifacts.resolve(Artifact::partition_build_index);
 
     // For partitioned builds, the shared temp location for INIT outputs.
     // All partition stages agree on where shard data lives: part_init_prefix.
@@ -711,11 +722,6 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     {
         merged_index_prefix = mem_index_path + "_tempFiles";
     }
-
-    // Prefix where BUILD_INDEX writes shard indices (may differ from merged_index_prefix)
-    std::string shard_index_prefix = (!has_partition_mode || part_build_prefix.empty())
-        ? merged_index_prefix
-        : part_build_prefix;
 
     // TODO: Make this honest when there is filter support
     // Skip one-shot path when any partition mode is active.
@@ -872,8 +878,10 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
             retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
 
-            // Write shard index to BUILD_INDEX prefix (may differ from INIT prefix).
-            std::string shard_index_file = shard_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            // Each shard may have its own BUILD_INDEX artifact prefix.
+            std::string shard_index_file =
+                artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) + "_subshard-" +
+                std::to_string(p) + "_mem.index";
 
             diskann::IndexWriteParameters low_degree_params = diskann::IndexWriteParametersBuilder(L, 2 * R / 3)
                                                               .with_filter_list_size(Lf)
@@ -932,10 +940,15 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         }
 
         timer.reset();
-        // Read shard indices from BUILD_INDEX prefix, shard ids from INIT prefix.
-        diskann::merge_shards(shard_index_prefix + "_subshard-", "_mem.index", merged_index_prefix + "_subshard-",
-                              "_ids_uint32.bin", num_parts, R, mem_index_path, medoids_file, use_filters,
-                              labels_to_medoids_file);
+        // Read each shard index from its own BUILD_INDEX artifact prefix,
+        // and shard ids from the shared INIT prefix.
+        std::vector<std::string> shard_index_files;
+        shard_index_files.reserve(num_parts);
+        for (int p = 0; p < num_parts; ++p)
+            shard_index_files.push_back(artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) +
+                                        "_subshard-" + std::to_string(p) + "_mem.index");
+        diskann::merge_shards(shard_index_files, merged_index_prefix + "_subshard-", "_ids_uint32.bin", num_parts,
+                              R, mem_index_path, medoids_file, use_filters, labels_to_medoids_file);
         diskann::cout << timer.elapsed_seconds_for_step("merging indices") << std::endl;
 
         // delete tempFiles from both INIT and BUILD_INDEX prefixes
@@ -945,8 +958,10 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
             std::string shard_id_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
             std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
-            // BUILD_INDEX outputs (shard indices)
-            std::string shard_index_file = shard_index_prefix + "_subshard-" + std::to_string(p) + "_mem.index";
+            // BUILD_INDEX outputs (each may use a distinct prefix).
+            std::string shard_index_file =
+                artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) + "_subshard-" +
+                std::to_string(p) + "_mem.index";
             std::string shard_index_file_data = shard_index_file + ".data";
 
             delete_file(shard_base_file);

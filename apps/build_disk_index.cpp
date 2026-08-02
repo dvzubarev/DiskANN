@@ -51,6 +51,7 @@ int main(int argc, char **argv)
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
                                        "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
                                        "train_starters, assign_starters, partition_init, partition_build_index, partition_merge. "
+                                       "Use partition_build_index<N> to route an individual shard index. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("data_path", po::value<std::string>(&data_path)->required(),
                                        program_options_utils::INPUT_DATA_PATH);
@@ -407,12 +408,19 @@ int main(int argc, char **argv)
         }
         std::string name = spec.substr(0, eq), prefix = spec.substr(eq + 1);
         auto a = diskann::artifact_from_name(name);
-        if (a == diskann::Artifact::kCount)
+        if (a != diskann::Artifact::kCount)
         {
-            std::cerr << "Unknown artifact name in --input_prefix: '" << name << "'" << std::endl;
-            return -1;
+            artifacts.set_input(a, prefix);
+            continue;
         }
-        artifacts.set_input(a, prefix);
+        size_t partition = 0;
+        if (diskann::partition_build_index_from_name(name, partition))
+        {
+            artifacts.set_input(diskann::Artifact::partition_build_index, partition, prefix);
+            continue;
+        }
+        std::cerr << "Unknown artifact name in --input_prefix: '" << name << "'" << std::endl;
+        return -1;
     }
 
     std::string params = std::string(std::to_string(R)) + " " + std::string(std::to_string(L)) + " " +
