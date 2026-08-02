@@ -39,6 +39,7 @@
 #include <aws/s3/model/CreateMultipartUploadRequest.h>
 #include <aws/s3/model/DeleteObjectRequest.h>
 #include <aws/s3/model/GetObjectRequest.h>
+#include <aws/s3/model/HeadBucketRequest.h>
 #include <aws/s3/model/HeadObjectRequest.h>
 #include <aws/s3/model/ListObjectsV2Request.h>
 #include <aws/s3/model/PutObjectRequest.h>
@@ -1416,12 +1417,14 @@ protected:
         }
         catch (const std::exception &e)
         {
-            // std::ostream::write() swallows exceptions from overflow() and
-            // only sets failbit, so log here to avoid losing the error.
+            // Log before re-throwing: std::ostream::write() propagates
+            // exceptions from overflow(), so
+            // the caller will see this error.  We log here for diagnostics
+            // in case the caller doesn't log it.
             diskann::cerr << "S3 PUT s3://" << path_.bucket() << "/"
                           << path_.key() << " failed: " << e.what()
                           << std::endl;
-            throw; // re-throw so the ostream sets failbit
+            throw;
         }
 
         // Acquire a free buffer (blocks if all buffers are in flight).
@@ -1666,6 +1669,23 @@ std::unique_ptr<std::istream> S3StorageBackend::open_read_with_range(
 // ---------------------------------------------------------------------------
 std::unique_ptr<std::ostream> S3StorageBackend::open_write(const StoragePath &path)
 {
+    // Eagerly validate the bucket is reachable. Without this check, writes
+    // to a non-existent or inaccessible bucket silently succeed (data is
+    // buffered in memory) and only fail inside the stream destructor where
+    // the exception is caught and logged — the caller never learns about
+    // the failure.  HeadBucket catches common errors (404 NoSuchBucket,
+    // 403 AccessDenied) before any data is written, so the caller gets an
+    // immediate exception.
+    Aws::S3::Model::HeadBucketRequest req;
+    req.SetBucket(path.bucket());
+    auto outcome = impl_->client->HeadBucket(req);
+    if (!outcome.IsSuccess())
+    {
+        throw diskann::ANNException(
+            format_and_log_s3_error("S3StorageBackend::open_write",
+                                   outcome.GetError(), path.key()),
+            -1);
+    }
     return std::make_unique<S3MultipartOutputStream>(path, this);
 }
 
