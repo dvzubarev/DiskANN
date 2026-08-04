@@ -240,6 +240,16 @@ Aws::S3::S3ClientConfiguration make_s3_config(const StorageConfig &cfg)
     s3cfg.payloadSigningPolicy =
         Aws::Client::AWSAuthV4Signer::PayloadSigningPolicy::Never;
 
+    // Newer AWS SDKs add an optional checksum to PutObject by default.  That
+    // changes a file upload into aws-chunked transfer encoding, which older
+    // Ceph RGW installations reject with 411 MissingContentLength.  Calculate
+    // checksums only for operations for which S3 requires one, preserving a
+    // normal Content-Length upload for PutObject.
+    s3cfg.checksumConfig.requestChecksumCalculation =
+        Aws::Client::RequestChecksumCalculation::WHEN_REQUIRED;
+    s3cfg.checksumConfig.responseChecksumValidation =
+        Aws::Client::ResponseChecksumValidation::WHEN_REQUIRED;
+
     // Timeouts — prevent indefinite hangs on unreachable endpoints or
     // stalled connections.
     if (cfg.s3_connect_timeout_ms > 0)
@@ -1701,19 +1711,20 @@ void S3StorageBackend::put_object(const std::string &local_path, const StoragePa
         throw diskann::ANNException(
             "S3StorageBackend::put_object: cannot open " + local_path, -1);
 
+    std::error_code ec;
+    const auto file_size = fs::file_size(local_path, ec);
+    if (ec)
+        throw diskann::ANNException(
+            "S3StorageBackend::put_object: cannot stat " + local_path, -1);
+
     Aws::S3::Model::PutObjectRequest req;
     req.SetBucket(path.bucket());
     req.SetKey(path.key());
+    req.SetContentLength(static_cast<long long>(file_size));
     req.SetBody(body);
 
     // Progress reporting (throttled; quiet for small files).
-    size_t total = 0;
-    {
-        std::error_code sec;
-        auto sz = fs::file_size(local_path, sec);
-        if (!sec)
-            total = static_cast<size_t>(sz);
-    }
+    const size_t total = static_cast<size_t>(file_size);
     StorageProgress progress("S3 upload " + path.key(), total);
     req.SetDataSentEventHandler(
         [&progress](const Aws::Http::HttpRequest *, long long bytes) {

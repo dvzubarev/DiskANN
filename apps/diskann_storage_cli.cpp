@@ -238,7 +238,7 @@ int main(int argc, char **argv)
                 return 1;
             }
             backend.copy_from_local(local_path, sp);
-            std::cout << "uploaded: " << local_path << " -> " << path << std::endl;
+            std::cout << "uploaded: " << local_path << " -> " << sp.bucket() <<'/'<< sp.key() << std::endl;
             return 0;
         }
         else
