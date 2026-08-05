@@ -49,6 +49,10 @@ struct mmaped_fbin_file_t: fbin_file_t{
     mmaped_fbin_file_t& operator=(mmaped_fbin_file_t&& f);
 
 
+    // Disable kernel read-ahead for sparse/random access patterns. This is an
+    // advisory hint; failure is logged and does not invalidate the mapping.
+    void advise_random_access() const;
+
     template <typename T>
     T* buf_as() const {
         static_assert(std::is_same_v<T, float> || std::is_same_v<T, double> ||

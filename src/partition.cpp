@@ -535,8 +535,44 @@ template <typename T>
 uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                       diskann::Index<T, uint32_t, uint32_t> &index)
 {
-    const uint32_t num_written = retrieve_shard_data_from_ids_impl<T>(
-        data_file, idmap_filename, [&](uint32_t location, const T *vector) { index.set_vector(location, vector); });
+    uint32_t *raw_shard_ids = nullptr;
+    uint64_t shard_size = 0, id_dim = 0;
+    diskann::load_bin<uint32_t>(idmap_filename, raw_shard_ids, shard_size, id_dim);
+    std::unique_ptr<uint32_t[]> shard_ids(raw_shard_ids);
+    if (id_dim != 1)
+        throw diskann::ANNException("Shard id map must have dimension 1", -1, __FUNCSIG__, __FILE__, __LINE__);
+    if (shard_size > std::numeric_limits<uint32_t>::max())
+        throw diskann::ANNException("Shard is too large for uint32 locations", -1, __FUNCSIG__, __FILE__, __LINE__);
+
+    // Validate before entering the OpenMP region so errors are reported as
+    // normal exceptions rather than escaping a worker thread.
+    for (uint64_t i = 0; i < shard_size; ++i)
+    {
+        if (shard_ids[i] >= data_file.num_points)
+            throw diskann::ANNException("Shard id map contains ids outside the base-file range", -1, __FUNCSIG__,
+                                       __FILE__, __LINE__);
+        if (i != 0 && shard_ids[i] <= shard_ids[i - 1])
+            throw diskann::ANNException("Shard id map must contain strictly increasing ids", -1, __FUNCSIG__,
+                                       __FILE__, __LINE__);
+    }
+
+    // shard_data_into_clusters_only_ids emits ids while scanning the base in
+    // increasing point-id order. The check above also makes that performance
+    // assumption explicit for id maps supplied by other callers. Each worker
+    // therefore walks a monotonically increasing
+    // portion of the mmap. On a network-mounted filesystem this faults in only
+    // pages containing selected vectors instead of streaming the entire base
+    // file once per shard. Multiple workers also keep more network reads in
+    // flight.
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    mmaped_data_file.advise_random_access();
+    const T *base = mmaped_data_file.buf_as<T>();
+    const size_t dim = data_file.dim;
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < static_cast<int64_t>(shard_size); ++i)
+        index.set_vector(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids[i]) * dim);
+
+    const uint32_t num_written = static_cast<uint32_t>(shard_size);
     diskann::cout << "Populated index with " << num_written << " points" << std::endl;
     return num_written;
 }

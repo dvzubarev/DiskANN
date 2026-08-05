@@ -151,6 +151,12 @@ mmaped_fbin_file_t& mmaped_fbin_file_t::operator=(mmaped_fbin_file_t&& f){
     return *this;
 }
 
+void mmaped_fbin_file_t::advise_random_access() const
+{
+    const int ret = posix_madvise(buf_, fileSize_, POSIX_MADV_RANDOM);
+    if (ret != 0)
+        diskann::cerr << "posix_madvise(POSIX_MADV_RANDOM) failed with code " << ret << std::endl;
+}
 
 void mmaped_fbin_file_t::init_buf(){
     auto local_path = ensure_local_fbin(path, num_points);
