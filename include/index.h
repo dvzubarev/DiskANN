@@ -101,6 +101,13 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
     // Batch build from a data array, which must pad vectors to aligned_dim
     DISKANN_DLLEXPORT void build(const T *data, const size_t num_points_to_load, const std::vector<TagT> &tags);
 
+    // Populate vectors incrementally, then build without copying them again.
+    // These methods are intended for single-threaded bulk loading before the
+    // index is made visible to concurrent operations.
+    DISKANN_DLLEXPORT void set_vector(const location_t location, const T *vector);
+    DISKANN_DLLEXPORT void build(const size_t num_points_to_load,
+                                 const std::vector<TagT> &tags = std::vector<TagT>());
+
     // Based on filter params builds a filtered or unfiltered index
     DISKANN_DLLEXPORT void build(const std::string &data_file, const size_t num_points_to_load,
                                  IndexFilterParams &filter_params);

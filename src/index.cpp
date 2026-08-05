@@ -1608,6 +1608,33 @@ void Index<T, TagT, LabelT>::build(const T *data, const size_t num_points_to_loa
 }
 
 template <typename T, typename TagT, typename LabelT>
+void Index<T, TagT, LabelT>::set_vector(const location_t location, const T *vector)
+{
+    if (location >= _max_points)
+        throw ANNException("Vector location exceeds index capacity", -1, __FUNCSIG__, __FILE__, __LINE__);
+    _data_store->set_vector((location_t)location, vector);
+}
+
+template <typename T, typename TagT, typename LabelT>
+void Index<T, TagT, LabelT>::build(const size_t num_points_to_load, const std::vector<TagT> &tags)
+{
+    if (num_points_to_load == 0)
+        throw ANNException("Do not call build with 0 points", -1, __FUNCSIG__, __FILE__, __LINE__);
+    if (num_points_to_load > _max_points)
+        throw ANNException("Number of populated points exceeds index capacity", -1, __FUNCSIG__, __FILE__, __LINE__);
+    if (_pq_dist)
+        throw ANNException("Incrementally populated build does not support PQ distance", -1, __FUNCSIG__, __FILE__,
+                           __LINE__);
+
+    std::unique_lock<std::shared_timed_mutex> ul(_update_lock);
+    {
+        std::unique_lock<std::shared_timed_mutex> tl(_tag_lock);
+        _nd = num_points_to_load;
+    }
+    build_with_data_populated(tags);
+}
+
+template <typename T, typename TagT, typename LabelT>
 void Index<T, TagT, LabelT>::build(const char *filename, const size_t num_points_to_load, const std::vector<TagT> &tags)
 {
     // idealy this should call build_filtered_index based on params passed

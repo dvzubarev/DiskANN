@@ -456,68 +456,89 @@ int retrieve_shard_data_from_ids(const std::string data_file, std::string idmap_
 // over the first data_file.num_points vectors when matching shard ids. Since
 // shard ids are produced by shard_data_into_clusters_only_ids over the same
 // limited point set, every shard id is < data_file.num_points.
-template <typename T>
-int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename, std::string data_filename)
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_impl(const diskann::fbin_file_t &data_file, const std::string &idmap_filename,
+                                           Consumer &&consume)
 {
-    size_t read_blk_size = 64 * 1024 * 1024;
-    // open_cached_ifstream reads & skips the (npts, dim) header and positions
-    // the reader at the start of the data block.
+    constexpr size_t read_blk_size = 64 * 1024 * 1024;
+    // open_cached_ifstream reads and skips the (npts, dim) header.
     auto base_reader_ptr = diskann::open_cached_ifstream(data_file, read_blk_size);
     cached_ifstream &base_reader = *base_reader_ptr;
-    size_t num_points = data_file.num_points;
-    size_t dim = data_file.dim;
+    const size_t num_points = data_file.num_points;
+    const size_t dim = data_file.dim;
 
-    uint32_t dummy_size = 0;
-    uint32_t basedim32 = (uint32_t)data_file.dim;
+    uint32_t *raw_shard_ids = nullptr;
+    uint64_t shard_size = 0, id_dim = 0;
+    diskann::load_bin<uint32_t>(idmap_filename, raw_shard_ids, shard_size, id_dim);
+    std::unique_ptr<uint32_t[]> shard_ids(raw_shard_ids);
+    if (id_dim != 1)
+        throw diskann::ANNException("Shard id map must have dimension 1", -1, __FUNCSIG__, __FILE__, __LINE__);
 
-    std::ofstream shard_data_writer(data_filename.c_str(), std::ios::binary);
-    shard_data_writer.write((char *)&dummy_size, sizeof(uint32_t));
-    shard_data_writer.write((char *)&basedim32, sizeof(uint32_t));
-
-    uint32_t *shard_ids;
-    uint64_t shard_size, tmp;
-    diskann::load_bin<uint32_t>(idmap_filename, shard_ids, shard_size, tmp);
-
-    uint32_t cur_pos = 0;
+    uint64_t cur_pos = 0;
     uint32_t num_written = 0;
     std::cout << "Shard has " << shard_size << " points" << std::endl;
 
-    size_t block_size = num_points <= BLOCK_SIZE ? num_points : BLOCK_SIZE;
+    if (num_points == 0)
+        return 0;
+    const size_t block_size = num_points <= BLOCK_SIZE ? num_points : BLOCK_SIZE;
     std::unique_ptr<T[]> block_data_T = std::make_unique<T[]>(block_size * dim);
-
-    size_t num_blocks = DIV_ROUND_UP(num_points, block_size);
+    const size_t num_blocks = DIV_ROUND_UP(num_points, block_size);
 
     for (size_t block = 0; block < num_blocks; block++)
     {
-        size_t start_id = block * block_size;
-        size_t end_id = (std::min)((block + 1) * block_size, num_points);
-        size_t cur_blk_size = end_id - start_id;
+        const size_t start_id = block * block_size;
+        const size_t end_id = (std::min)((block + 1) * block_size, num_points);
+        const size_t cur_blk_size = end_id - start_id;
+        base_reader.read((char *)block_data_T.get(), sizeof(T) * cur_blk_size * dim);
 
-        base_reader.read((char *)block_data_T.get(), sizeof(T) * (cur_blk_size * dim));
-
-        for (size_t p = 0; p < cur_blk_size; p++)
+        for (size_t p = 0; p < cur_blk_size && cur_pos < shard_size; p++)
         {
-            uint32_t original_point_map_id = (uint32_t)(start_id + p);
-            if (cur_pos == shard_size)
-                break;
+            const uint32_t original_point_map_id = (uint32_t)(start_id + p);
             if (original_point_map_id == shard_ids[cur_pos])
             {
-                cur_pos++;
-                shard_data_writer.write((char *)(block_data_T.get() + p * dim), sizeof(T) * dim);
-                num_written++;
+                consume(num_written, block_data_T.get() + p * dim);
+                ++cur_pos;
+                ++num_written;
             }
         }
         if (cur_pos == shard_size)
             break;
     }
 
-    diskann::cout << "Written file with " << num_written << " points" << std::endl;
+    if (cur_pos != shard_size)
+        throw diskann::ANNException("Shard id map contains ids outside the base-file range", -1, __FUNCSIG__,
+                                   __FILE__, __LINE__);
+    return num_written;
+}
 
+template <typename T>
+int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                 std::string data_filename)
+{
+    uint32_t num_written = 0;
+    const uint32_t basedim32 = (uint32_t)data_file.dim;
+    std::ofstream shard_data_writer(data_filename.c_str(), std::ios::binary);
+    shard_data_writer.write((char *)&num_written, sizeof(uint32_t));
+    shard_data_writer.write((char *)&basedim32, sizeof(uint32_t));
+
+    num_written = retrieve_shard_data_from_ids_impl<T>(
+        data_file, idmap_filename,
+        [&](uint32_t, const T *vector) { shard_data_writer.write((const char *)vector, sizeof(T) * data_file.dim); });
+
+    diskann::cout << "Written file with " << num_written << " points" << std::endl;
     shard_data_writer.seekp(0);
     shard_data_writer.write((char *)&num_written, sizeof(uint32_t));
-    shard_data_writer.close();
-    delete[] shard_ids;
     return 0;
+}
+
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      diskann::Index<T, uint32_t, uint32_t> &index)
+{
+    const uint32_t num_written = retrieve_shard_data_from_ids_impl<T>(
+        data_file, idmap_filename, [&](uint32_t location, const T *vector) { index.set_vector(location, vector); });
+    diskann::cout << "Populated index with " << num_written << " points" << std::endl;
+    return num_written;
 }
 
 // partitions a large base file into many shards using k-means hueristic
@@ -750,6 +771,15 @@ template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<int8_t>(const diskan
 template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<diskann::float16_t>(const diskann::fbin_file_t &data_file,
                                                                     std::string idmap_filename,
                                                                     std::string data_filename);
+
+#define INSTANTIATE_INDEX_SHARD_RETRIEVAL(T)                                                                            \
+    template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
+        const diskann::fbin_file_t &, std::string, diskann::Index<T, uint32_t, uint32_t> &)
+INSTANTIATE_INDEX_SHARD_RETRIEVAL(float);
+INSTANTIATE_INDEX_SHARD_RETRIEVAL(uint8_t);
+INSTANTIATE_INDEX_SHARD_RETRIEVAL(int8_t);
+INSTANTIATE_INDEX_SHARD_RETRIEVAL(diskann::float16_t);
+#undef INSTANTIATE_INDEX_SHARD_RETRIEVAL
 
 template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<int8_t>(const diskann::fbin_file_t &data_file, float *pivots,
                                                                             const size_t num_centers, const size_t dim,

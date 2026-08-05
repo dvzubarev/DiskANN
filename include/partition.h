@@ -16,6 +16,11 @@
 
 #include "windows_customizations.h"
 
+namespace diskann
+{
+template <typename T, typename TagT, typename LabelT> class Index;
+}
+
 template <typename T>
 void gen_random_slice(const std::string base_file, const std::string output_prefix, double sampling_rate);
 
@@ -63,6 +68,12 @@ int retrieve_shard_data_from_ids(const std::string data_file, std::string idmap_
 template <typename T>
 int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                   std::string data_filename);
+
+// Streams the selected vectors directly into an Index's already allocated
+// data store and returns the number of vectors populated.
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      diskann::Index<T, uint32_t, uint32_t> &index);
 
 template <typename T>
 int partition(const std::string data_file, const float sampling_rate, size_t num_centers, size_t max_k_means_reps,

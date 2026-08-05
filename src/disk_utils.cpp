@@ -867,16 +867,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             MallocExtension::instance()->ReleaseFreeMemory();
 #endif
 
-            // Shard base file is a local temp file (written by raw ofstream in
-            // retrieve_shard_data_from_ids, read back through backend-aware
-            // functions). TempFile auto-removes it at scope exit.
-            diskann::TempFile shard_base_file(merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin");
-
             std::string shard_ids_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
-
             std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
-
-            retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
 
             // Each shard may have its own BUILD_INDEX artifact prefix.
             std::string shard_index_file =
@@ -889,19 +881,29 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                                                               .with_num_threads(num_threads)
                                                               .build();
 
-            uint64_t shard_base_dim, shard_base_pts;
-            get_bin_metadata(shard_base_file, shard_base_pts, shard_base_dim);
+            uint64_t shard_base_pts = 0, shard_id_dim = 0;
+            get_bin_metadata(shard_ids_file, shard_base_pts, shard_id_dim);
+            if (shard_id_dim != 1)
+                throw std::runtime_error("Invalid shard id-map dimension");
 
-            diskann::Index<T> _index(compareMetric, shard_base_dim, shard_base_pts,
+            diskann::Index<T> _index(compareMetric, base_dim, shard_base_pts,
                                      std::make_shared<diskann::IndexWriteParameters>(low_degree_params), nullptr,
                                      defaults::NUM_FROZEN_POINTS_STATIC, false, false, false, build_pq_bytes > 0,
                                      build_pq_bytes, use_opq);
             if (!use_filters)
             {
-                _index.build(shard_base_file.c_str(), shard_base_pts);
+                // Populate the Index-owned buffer while scanning the base file.
+                // This avoids materializing and then rereading a shard .bin file.
+                const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, _index);
+                if (populated != shard_base_pts)
+                    throw std::runtime_error("Populated shard size does not match its id map");
+                _index.build(shard_base_pts);
             }
             else
             {
+                // The filtered path still uses the path-based build API.
+                diskann::TempFile shard_base_file(merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin");
+                retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
                 diskann::extract_shard_labels(label_file, shard_ids_file, shard_labels_file);
                 if (universal_label != "")
                 { //  indicates no universal label
