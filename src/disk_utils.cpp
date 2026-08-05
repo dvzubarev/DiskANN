@@ -1635,7 +1635,11 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
             // buffer + in-memory build).
             timer.reset();
 
-            double sampling_rate = 1'000'000 / data_file.num_points;
+            if (data_file.num_points == 0)
+                throw std::runtime_error("Cannot build an index for an empty dataset");
+
+            const double sampling_rate =
+                std::min(1.0, 1'000'000.0 / static_cast<double>(data_file.num_points));
 
             diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
                                                           data_file, diskann::Metric::L2, L, R, sampling_rate,

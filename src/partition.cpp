@@ -137,18 +137,19 @@ void gen_random_slice(const std::string data_file, double p_val, float *&sampled
     }
 }
 
-// same as above, but samples from the matrix inputdata instead of a file of
-// npts*ndims to return sampled_data of size slice_size*ndims.
+// Samples from the matrix inputdata using the supplied deterministic seed.
+// Keeping the seed explicit here allows callers that need independent samples
+// to use different random streams.
 template <typename T>
-void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_val, float *&sampled_data,
-                      size_t &slice_size)
+static void gen_random_slice_with_seed(const T *inputdata, size_t npts, size_t ndims, double p_val,
+                                       float *&sampled_data, size_t &slice_size, uint32_t random_seed)
 {
     std::vector<std::vector<float>> sampled_vectors;
     const T *cur_vector_T;
 
     p_val = p_val < 1 ? p_val : 1;
 
-    std::mt19937 generator(42u); // Standard mersenne_twister_engine seeded with rd()
+    std::mt19937 generator(random_seed);
     std::uniform_real_distribution<float> distribution(0, 1);
 
     for (size_t i = 0; i < npts; i++)
@@ -174,18 +175,33 @@ void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_va
     }
 }
 
+// Same as above, but uses the historical seed for reproducibility.
+template <typename T>
+void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_val, float *&sampled_data,
+                      size_t &slice_size)
+{
+    gen_random_slice_with_seed<T>(inputdata, npts, ndims, p_val, sampled_data, slice_size, 42u);
+}
+
+// Samples the mmaped prefix represented by data_file with an explicit seed.
+template <typename T>
+static void gen_random_slice_with_seed(const diskann::fbin_file_t &data_file, double p_val, float *&sampled_data,
+                                       size_t &slice_size, size_t &ndims, uint32_t random_seed)
+{
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    gen_random_slice_with_seed<T>(mmaped_data_file.buf_as<T>(), data_file.num_points, data_file.dim, p_val,
+                                  sampled_data, slice_size, random_seed);
+    ndims = data_file.dim;
+}
+
 // Same as the file-path overload, but takes a high-level fbin_file_t and
 // honors data_file.num_points (which may be < num_points_total_). Uses the
-// mmaped buffer + the array-based gen_random_slice overload to avoid reading
-// more points than data_file.num_points.
+// historical seed for callers that require reproducible sampling.
 template <typename T>
 void gen_random_slice(const diskann::fbin_file_t &data_file, double p_val, float *&sampled_data, size_t &slice_size,
                       size_t &ndims)
 {
-    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    gen_random_slice<T>(mmaped_data_file.buf_as<T>(), data_file.num_points, data_file.dim, p_val, sampled_data,
-                        slice_size);
-    ndims = data_file.dim;
+    gen_random_slice_with_seed<T>(data_file, p_val, sampled_data, slice_size, ndims, 42u);
 }
 
 int estimate_cluster_sizes(float *test_data_float, size_t num_test, float *pivots, const size_t num_centers,
@@ -579,12 +595,14 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
     int num_parts = 3;
     bool fit_in_ram = false;
 
-    gen_random_slice<T>(data_file, sampling_rate, train_data_float, num_train, train_dim);
+    // Use independent deterministic streams: the test sample is used to
+    // estimate shard sizes and must not duplicate the k-means training set.
+    gen_random_slice_with_seed<T>(data_file, sampling_rate, train_data_float, num_train, train_dim, 42u);
 
     size_t test_dim;
     size_t num_test;
     float *test_data_float;
-    gen_random_slice<T>(data_file, sampling_rate, test_data_float, num_test, test_dim);
+    gen_random_slice_with_seed<T>(data_file, sampling_rate, test_data_float, num_test, test_dim, 43u);
 
     float *pivot_data = nullptr;
 

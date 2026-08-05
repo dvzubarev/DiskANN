@@ -3,6 +3,7 @@
 
 #include <limits>
 #include <malloc.h>
+#include <stdexcept>
 #include <math_utils.h>
 #include <mkl.h>
 #include "logger.h"
@@ -377,6 +378,13 @@ void selecting_pivots(float *data, size_t num_points, size_t dim, float *pivot_d
 
 void kmeanspp_selecting_pivots(float *data, size_t num_points, size_t dim, float *pivot_data, size_t num_centers)
 {
+    if (num_points == 0)
+        throw std::invalid_argument("k-means++ requires at least one point");
+    if (num_centers == 0)
+        throw std::invalid_argument("k-means++ requires at least one center");
+    if (num_centers > num_points)
+        throw std::invalid_argument("k-means++ requires num_centers <= num_points");
+
     if (num_points > 1 << 23)
     {
         diskann::cout << "ERROR: n_pts " << num_points
