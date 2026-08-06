@@ -543,6 +543,8 @@ uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std
         throw diskann::ANNException("Shard id map must have dimension 1", -1, __FUNCSIG__, __FILE__, __LINE__);
     if (shard_size > std::numeric_limits<uint32_t>::max())
         throw diskann::ANNException("Shard is too large for uint32 locations", -1, __FUNCSIG__, __FILE__, __LINE__);
+    if (shard_size == 0)
+        throw diskann::ANNException("Shard is empty", -1, __FUNCSIG__, __FILE__, __LINE__);
 
     // Validate before entering the OpenMP region so errors are reported as
     // normal exceptions rather than escaping a worker thread.
@@ -568,7 +570,24 @@ uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std
     mmaped_data_file.advise_random_access();
     const T *base = mmaped_data_file.buf_as<T>();
     const size_t dim = data_file.dim;
-#pragma omp parallel for schedule(static)
+
+    // This loop spends much of its time waiting for mmap page faults, so use
+    // more workers than the compute-oriented thread limit. Dynamic scheduling
+    // hands out a contiguous range at a time: its shared scheduler is touched
+    // only once per chunk, not once per vector. About 100 chunks per configured
+    // thread provides enough work to rebalance slow network reads while
+    // preserving locality within each chunk.
+    constexpr uint64_t chunks_per_configured_thread = 100;
+    constexpr uint64_t io_thread_multiplier = 8;
+    const int configured_threads = (std::max)(1, omp_get_max_threads());
+    const uint64_t requested_io_threads = static_cast<uint64_t>(configured_threads) * io_thread_multiplier;
+    const uint64_t io_thread_limit = std::min(requested_io_threads, 256ul);
+    const int io_threads = static_cast<int>(std::min(shard_size, io_thread_limit));
+    const uint64_t target_chunks = 100 * io_threads;
+    const int64_t chunk_size =
+        static_cast<int64_t>(1 + (shard_size - 1) / target_chunks);
+
+#pragma omp parallel for num_threads(io_threads) schedule(dynamic, chunk_size)
     for (int64_t i = 0; i < static_cast<int64_t>(shard_size); ++i)
         index.set_vector(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids[i]) * dim);
 
