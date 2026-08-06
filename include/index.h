@@ -71,8 +71,8 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
 
     DISKANN_DLLEXPORT ~Index();
 
-    // Saves graph, data, metadata and associated tags.
-    DISKANN_DLLEXPORT void save(const char *filename, bool compact_before_save = false);
+    // Saves graph, metadata and associated tags, and optionally skips data.
+    DISKANN_DLLEXPORT void save(const char *filename, bool compact_before_save = false, bool skip_data = false);
 
     // Load functions
 #ifdef EXEC_ENV_OLS

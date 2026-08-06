@@ -777,7 +777,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             }
             _index.build_filtered_index(data_file.path.c_str(), label_file, base_num);
         }
-        _index.save(mem_index_path.c_str());
+        _index.save(mem_index_path.c_str(), false, true);
 
         if (use_filters)
         {
@@ -912,7 +912,7 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                 }
                 _index.build_filtered_index(shard_base_file.c_str(), shard_labels_file, shard_base_pts);
             }
-            _index.save(shard_index_file.c_str());
+            _index.save(shard_index_file.c_str(), false, true);
             // copy universal label file from first shard to the final destination
             // index, since all shards anyway share the universal label
             if (p == 0)
@@ -964,12 +964,10 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             std::string shard_index_file =
                 artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) + "_subshard-" +
                 std::to_string(p) + "_mem.index";
-            std::string shard_index_file_data = shard_index_file + ".data";
 
             delete_file(shard_base_file);
             delete_file(shard_id_file);
             delete_file(shard_index_file);
-            delete_file(shard_index_file_data);
             if (use_filters)
             {
                 std::string shard_index_label_file = shard_index_file + "_labels.txt";
@@ -1745,7 +1743,6 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     if (created_temp_file_for_processed_data)
         delete_file(prepped_base);
 
-    delete_file(mem_index_path + ".data");
     delete_file(mem_index_path + ".tags");
     if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
         //Do not delete index.

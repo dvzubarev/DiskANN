@@ -658,6 +658,8 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
                 // Read shard ids from INIT
                 build_a.set_input(diskann::Artifact::partition_init, partition_init_dir);
                 BOOST_TEST(run_partition_build_index(build_a, cfg, (uint32_t)p) == 0);
+                BOOST_TEST(!diskann::file_exists(partition_build_index_dir + std::to_string(p) + "_subshard-" +
+                                                 std::to_string(p) + "_mem.index.data"));
             }
 
             // Step 4c: MERGE
@@ -694,6 +696,7 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             check_graph_a.set_input(diskann::Artifact::build_graph, build_graph_dir);
         }
         BOOST_TEST(diskann::file_exists(check_graph_a.resolve_mem_index()));
+        BOOST_TEST(!diskann::file_exists(check_graph_a.resolve_mem_index() + ".data"));
     }
 
     BOOST_TEST_MESSAGE("[5/6] assign_starters");
@@ -735,9 +738,8 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             BOOST_TEST(!diskann::file_exists(partition_merge_dir + "_centroids.bin"));
         }
 
-        // After create_disc_layout, the in-memory graph and its sidecar
-        // files (.data, .tags) should have been deleted — they're intermediates
-        // that are baked into the disk index layout and no longer needed.
+        // The in-memory graph data sidecar is never created for disk builds;
+        // the tags sidecar is removed after create_disc_layout.
         std::string mem_prefix = a.resolve_mem_index();
         // BOOST_TEST(!diskann::file_exists(mem_prefix));
         BOOST_TEST(!diskann::file_exists(mem_prefix + ".data"));

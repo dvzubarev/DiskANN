@@ -47,7 +47,7 @@ class AbstractIndex
     template <typename data_type, typename tag_type>
     void build(const data_type *data, const size_t num_points_to_load, const std::vector<tag_type> &tags);
 
-    virtual void save(const char *filename, bool compact_before_save = false) = 0;
+    virtual void save(const char *filename, bool compact_before_save = false, bool skip_data = false) = 0;
 
 #ifdef EXEC_ENV_OLS
     virtual void load(AlignedFileReader &reader, uint32_t num_threads, uint32_t search_l) = 0;
