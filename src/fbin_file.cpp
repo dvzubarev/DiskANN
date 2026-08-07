@@ -53,7 +53,10 @@ std::string ensure_local_fbin(const std::string &path, size_t req_npts)
         throw ANNException("ensure_local_fbin: cannot infer element size", -1);
 
     // Clamp requested npts to the actual number of points.
-    req_npts = std::min(req_npts, static_cast<size_t>(npts32));
+    if (req_npts == 0)
+        req_npts = npts32;
+    else
+        req_npts = std::min(req_npts, static_cast<size_t>(npts32));
     size_t num_bytes = 8 + req_npts * dim * elem_size;
 
     // Cache through the format-agnostic backend API.
