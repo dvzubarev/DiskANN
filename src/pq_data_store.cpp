@@ -63,7 +63,7 @@ template <typename data_t> void PQDataStore<data_t>::populate_data(const std::st
         aligned_free(_quantized_data);
     }
 
-    fbin_file_t data_file{filename, 0, MAX_PQ_TRAINING_SET_SIZE};
+    fbin_file_t data_file{filename};
     this->_capacity = (location_t)data_file.num_points;
     this->_dim = data_file.dim;
 

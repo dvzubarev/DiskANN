@@ -216,10 +216,9 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
     float *train_data;
 
     if (work_mode & WM_TRAIN_CODEC and !file_exists(mcq_path)) {
-        size_t requested_train_size = opts.faiss_index_trainset_size;
-        if (requested_train_size == 0)
-            requested_train_size = data_file.num_points;
-        double p_val = (double)requested_train_size / (double)data_file.num_points_total_;
+        size_t req_train_sz =  opts.trainset_size != 0 ? std::min(opts.trainset_size, size_t(MAX_PQ_TRAINING_SET_SIZE)): MAX_PQ_TRAINING_SET_SIZE;
+        req_train_sz = std::min(req_train_sz, data_file.num_points);
+        const double p_val = ((double)req_train_sz / (double)data_file.num_points);
         // instantiates train_data with random sample updates train_size
         gen_random_slice<T>(data_file, p_val, train_data, train_size, train_dim);
         std::unique_ptr<float[]> train_data_guard;

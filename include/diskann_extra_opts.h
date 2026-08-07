@@ -34,8 +34,8 @@ inline bool work_mode_is_partitioned(DiskannBuildWorkMode wm){
 struct disk_builder_extra_opts_t{
 
     std::string faiss_index;
-    //If 0 use train_points_limit
-    size_t faiss_index_trainset_size = 0;
+    //If 0 use up to MAX_PQ_TRAINING_SET_SIZE points
+    size_t trainset_size = 0;
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;
@@ -70,8 +70,6 @@ struct disk_builder_extra_opts_t{
     DiskannBuildWorkMode work_mode = DiskannBuildWorkMode::WM_NONE;
 
     bool generate_sample_from_base = false;
-
-    size_t train_points_limit = 1'000'000;
 
     size_t base_points_limit = 0;
 
@@ -121,10 +119,5 @@ struct disk_builder_extra_opts_t{
     int  s3_max_retries = 3;            // retry count for transient errors
     bool s3_use_anon_creds = false;   // true = anonymous (public buckets); false = AWS default chain
 };
-
-inline size_t real_points_limit(const disk_builder_extra_opts_t& opts){
-    //If skip_index_building is true, it is a train phase
-    return work_mode_contain_training(opts.work_mode) ? opts.train_points_limit : opts.base_points_limit;
-}
 
 } // namespace diskann

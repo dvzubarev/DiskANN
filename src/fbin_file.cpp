@@ -62,21 +62,15 @@ std::string ensure_local_fbin(const std::string &path, size_t req_npts)
 }
 
 
-fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, const size_t hard_limit, bool own_file)
-:path(path), points_limit_(points_limit), own_file_(own_file)
+fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, bool own_file)
+:path(path), own_file_(own_file)
 {
-    if(points_limit and hard_limit)
-        points_limit_ = std::min(points_limit, hard_limit);
-    else if (hard_limit)
-        points_limit_ = hard_limit;
-
-
     get_bin_metadata(path, num_points_total_, dim);
 
     num_points = num_points_total_;
-    if (points_limit_ and num_points_total_ > points_limit_){
-        diskann::cout << "Fbin file has "<<num_points_total_<<" points; encode first "<<points_limit_ << " of them." << std::endl;
-        num_points = points_limit_;
+    if (points_limit and num_points_total_ > points_limit){
+        diskann::cout << "Fbin file has "<<num_points_total_<<" points; limit="<<points_limit << std::endl;
+        num_points = points_limit;
 
     }
 
@@ -113,7 +107,6 @@ fbin_file_t& fbin_file_t::operator=(fbin_file_t&& f){
 
 void fbin_file_t::assign(const fbin_file_t& f){
     path = f.path;
-    points_limit_ = f.points_limit_;
     num_points_total_ = f.num_points_total_;
     dim = f.dim;
     num_points = f.num_points;
@@ -122,8 +115,8 @@ void fbin_file_t::assign(const fbin_file_t& f){
 
 
 mmaped_fbin_file_t::mmaped_fbin_file_t(const std::string& path, const size_t points_limit,
-                                       const size_t hard_limit, bool own_file)
-:fbin_file_t(path, points_limit, hard_limit, own_file)
+                                       bool own_file)
+:fbin_file_t(path, points_limit, own_file)
 {
     init_buf();
 }
@@ -244,7 +237,7 @@ fbin_file_t maybe_create_temp_compact_file(const fbin_file_t& data_file, const s
     }
     base_writer.close();
 
-    return fbin_file_t{new_file_path, 0, 0, true};
+    return fbin_file_t{new_file_path, 0, true};
 }
 
 }

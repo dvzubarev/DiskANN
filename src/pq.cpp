@@ -1098,7 +1098,10 @@ void generate_disk_quantized_data(const fbin_file_t& data_file, const std::strin
     size_t train_size, train_dim;
     float *train_data;
 
-    gen_random_slice<T>(data_file, data_file.p_val(), train_data, train_size, train_dim);
+    auto max_enc_training = 128'000ul;
+    const double p_val = ((double)max_enc_training / (double)data_file.num_points);
+
+    gen_random_slice<T>(data_file, p_val, train_data, train_size, train_dim);
     diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
     if (disk_pq_dims > train_dim)
@@ -1121,13 +1124,16 @@ template <typename T>
 void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq_pivots_path,
                              const std::string &pq_compressed_vectors_path, diskann::Metric compareMetric,
                              const size_t num_pq_chunks, const bool use_opq,
-                             const std::string &codebook_prefix, DiskannBuildWorkMode work_mode)
+                             size_t trainset_size, DiskannBuildWorkMode work_mode)
 {
     size_t train_size, train_dim;
     float *train_data;
     if (work_mode & WM_TRAIN_CODEC and  !file_exists(pq_pivots_path))
     {
-        gen_random_slice<T>(data_file, data_file.p_val(), train_data, train_size, train_dim);
+        size_t req_train_sz =  trainset_size != 0 ? std::min(trainset_size, size_t(MAX_PQ_TRAINING_SET_SIZE)): MAX_PQ_TRAINING_SET_SIZE;
+        req_train_sz = std::min(req_train_sz, data_file.num_points);
+        const double p_val = ((double)req_train_sz / (double)data_file.num_points);
+        gen_random_slice<T>(data_file, p_val, train_data, train_size, train_dim);
         diskann::cout << "Training data with " << train_size << " samples loaded." << std::endl;
 
         bool make_zero_mean = true;
@@ -1147,10 +1153,6 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
                                 pq_pivots_path, make_zero_mean);
         }
         delete[] train_data;
-    }
-    else
-    {
-        diskann::cout << "Skip Training with predefined pivots in: " << pq_pivots_path << std::endl;
     }
 
     if (work_mode & DiskannBuildWorkMode::WM_ENCODE_BASE) {
@@ -1200,27 +1202,27 @@ template DISKANN_DLLEXPORT void generate_quantized_data<int8_t>(const fbin_file_
                                                                 const std::string &pq_compressed_vectors_path,
                                                                 diskann::Metric compareMetric,
                                                                 const size_t num_pq_chunks, const bool use_opq,
-                                                                const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+                                                                size_t trainset_size, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<uint8_t>(const fbin_file_t& data_file,
                                                                  const std::string &pq_pivots_path,
                                                                  const std::string &pq_compressed_vectors_path,
                                                                  diskann::Metric compareMetric,
                                                                  const size_t num_pq_chunks, const bool use_opq,
-                                                                 const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+                                                                 size_t trainset_size, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<float>(const fbin_file_t& data_file,
                                                                const std::string &pq_pivots_path,
                                                                const std::string &pq_compressed_vectors_path,
                                                                diskann::Metric compareMetric,
                                                                const size_t num_pq_chunks, const bool use_opq,
-                                                               const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+                                                               size_t trainset_size, DiskannBuildWorkMode work_mode);
 
 template DISKANN_DLLEXPORT void generate_quantized_data<diskann::float16_t>(const fbin_file_t& data_file,
                                                                const std::string &pq_pivots_path,
                                                                const std::string &pq_compressed_vectors_path,
                                                                diskann::Metric compareMetric,
                                                                const size_t num_pq_chunks, const bool use_opq,
-                                                               const std::string &codebook_prefix, DiskannBuildWorkMode work_mode);
+                                                               size_t trainset_size, DiskannBuildWorkMode work_mode);
 
 } // namespace diskann

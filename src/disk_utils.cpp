@@ -1517,7 +1517,7 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
                      "apart from the interim indices created by DiskANN and the final index."
                   << std::endl;
         data_file_to_use = prepped_base;
-        diskann::normalize_data_file(base_file, prepped_base, real_points_limit(extra_opts));
+        diskann::normalize_data_file(base_file, prepped_base, extra_opts.base_points_limit);
         diskann::cout << timer.elapsed_seconds_for_step("preprocessing data for cosine") << std::endl;
         created_temp_file_for_processed_data = true;
     }
@@ -1601,7 +1601,7 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         diskann::cout << "Compressing " << data_file.dim << "-dimensional data into "
         << num_pq_chunks << " bytes per vector."<< std::endl;
         generate_quantized_data<T>(data_file, pq_pivots_path, pq_compressed_vectors_path, compareMetric,
-                                   num_pq_chunks, use_opq, /*codebook_prefix=*/"", extra_opts.work_mode);
+                                   num_pq_chunks, use_opq, extra_opts.trainset_size, extra_opts.work_mode);
 
 
     }else{

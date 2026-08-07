@@ -434,7 +434,7 @@ struct BuildConfig
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
 /// `artifacts.base_path` supplies the data file path.
 int build_step(const diskann::index_artifacts_t &artifacts, const std::string &params,
-               diskann::DiskannBuildWorkMode work_mode, size_t train_points_limit, size_t base_points_limit,
+               diskann::DiskannBuildWorkMode work_mode, size_t points_limit,
                uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
                uint32_t partition_num = 0)
 {
@@ -442,8 +442,7 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
 
     diskann::disk_builder_extra_opts_t opts;
     opts.work_mode = work_mode;
-    opts.train_points_limit = train_points_limit;
-    opts.base_points_limit = base_points_limit;
+    opts.base_points_limit = points_limit;
     opts.create_n_starters = create_n_starters;
     opts.faiss_index = faiss_index;
     opts.partition_num = partition_num;
@@ -461,7 +460,7 @@ int run_train_codec(const diskann::index_artifacts_t &artifacts, const BuildConf
 {
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, /*disk_PQ=*/0, false,
                                       /*build_PQ=*/0, cfg.codec_QD);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit, 0,
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_CODEC, cfg.train_limit,
                       cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
 }
 
@@ -474,7 +473,7 @@ int run_train_starters(const diskann::index_artifacts_t &artifacts, const BuildC
     // 9-token params string.
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_STARTERS, cfg.train_limit,
-                      0, cfg.T, cfg.create_n_starters);
+                      cfg.T, cfg.create_n_starters);
 }
 
 /// Step 3: encode `base_path` with the codebook from step 1, producing
@@ -483,7 +482,7 @@ int run_train_starters(const diskann::index_artifacts_t &artifacts, const BuildC
 int run_encode_base(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.codec_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, cfg.codec_QD);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, 0, cfg.base_limit,
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ENCODE_BASE, cfg.base_limit,
                       cfg.T, /*create_n_starters=*/0, cfg.faiss_index);
 }
 
@@ -492,7 +491,7 @@ int run_encode_base(const diskann::index_artifacts_t &artifacts, const BuildConf
 int run_build_graph(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, 0, cfg.base_limit,
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH, cfg.base_limit,
                       cfg.T);
 }
 
@@ -521,7 +520,7 @@ int run_partition_init(const diskann::index_artifacts_t &artifacts, const BuildC
     return build_step(artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_INIT),
-                      0, cfg.base_limit, cfg.T);
+                      cfg.base_limit, cfg.T);
 }
 
 /// Step 4b: build the Vamana index for a single shard `partition_num`.
@@ -532,7 +531,7 @@ int run_partition_build_index(const diskann::index_artifacts_t &artifacts,
     return build_step(artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_BUILD_INDEX),
-                      0, cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num);
+                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num);
 }
 
 /// Step 4c: merge the per-shard indices, producing `<out>/..._mem.index`.
@@ -542,7 +541,7 @@ int run_partition_merge(const diskann::index_artifacts_t &artifacts, const Build
     return build_step(artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_MERGE),
-                      0, cfg.base_limit, cfg.T);
+                      cfg.base_limit, cfg.T);
 }
 
 /// Step 5: assign base points to starter centroids, producing the starter
@@ -552,7 +551,7 @@ int run_assign_starters(const diskann::index_artifacts_t &artifacts, const Build
 {
     // R must match the graph R so starter graph degree is consistent.
     std::string params = build_params(cfg.graph_R, cfg.codec_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_STARTERS, 0,
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_STARTERS,
                       cfg.base_limit, cfg.T, cfg.create_n_starters);
 }
 
@@ -562,8 +561,7 @@ int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
                            const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, 0,
-                      cfg.base_limit, cfg.T);
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T);
 }
 
 /// Run all six build steps in sequence, asserting each succeeds and produces

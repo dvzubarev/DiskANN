@@ -12,7 +12,7 @@
 namespace diskann{
 
 struct fbin_file_t{
-    fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
+    fbin_file_t(const std::string& path, const size_t points_limit = 0, bool own_file=false);
     fbin_file_t(const fbin_file_t& f);
     fbin_file_t(fbin_file_t&& f);
     ~fbin_file_t();
@@ -21,15 +21,10 @@ struct fbin_file_t{
     fbin_file_t& operator=(fbin_file_t&& f);
 
 
-    double p_val()const{
-        return std::min(1.0, (double)points_limit_ / (double)num_points_total_);
-    }
-
     std::string path;
     size_t num_points;
     size_t dim;
 
-    size_t points_limit_;
     size_t num_points_total_;
     bool own_file_ = false;
 
@@ -38,7 +33,7 @@ private:
 };
 
 struct mmaped_fbin_file_t: fbin_file_t{
-    mmaped_fbin_file_t(const std::string& path, const size_t points_limit = 0, const size_t hard_limit = 0, bool own_file=false);
+    mmaped_fbin_file_t(const std::string& path, const size_t points_limit = 0, bool own_file=false);
     mmaped_fbin_file_t(const fbin_file_t& f);
     mmaped_fbin_file_t(fbin_file_t&& f);
     ~mmaped_fbin_file_t();
@@ -73,10 +68,9 @@ private:
 
 inline fbin_file_t create_data_file(const std::string& path, const disk_builder_extra_opts_t& opts){
 
-    size_t points_limit = real_points_limit(opts);
-    size_t hard_limit = work_mode_contain_training(opts.work_mode) ? (size_t)MAX_PQ_TRAINING_SET_SIZE : 0;
+    size_t points_limit = opts.base_points_limit;
 
-    return fbin_file_t {path, points_limit, hard_limit};
+    return fbin_file_t {path, points_limit};
 }
 
 

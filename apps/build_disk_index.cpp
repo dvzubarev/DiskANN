@@ -66,11 +66,11 @@ int main(int argc, char **argv)
         optional_configs.add_options()("faiss_index",
                                        po::value<std::string>(&extra_opts.faiss_index),
                                        "Faiss index factory string");
-        optional_configs.add_options()("faiss_index_trainset_size",
-                                       po::value<size_t>(&extra_opts.faiss_index_trainset_size)->default_value(extra_opts.faiss_index_trainset_size),
+        optional_configs.add_options()("trainset_size",
+                                       po::value<size_t>(&extra_opts.trainset_size)->default_value(extra_opts.trainset_size),
                                        "Use this number of points when training PQ/RQ quantization."
-                                       "Actual trainset_size is min(faiss_index_trainset_size, train_points_limit)."
-                                       "If this value is zero use value from train_points_limit.");
+                                       "Actual trainset_size is min(trainset_size, num_points)."
+                                       "If this value is zero use all points.");
         optional_configs.add_options()("graph",
                                        po::value<std::string>(&extra_opts.graph),
                                        "Build this type of graph, supported: vamana, vamana_gpu,"
@@ -221,10 +221,6 @@ int main(int argc, char **argv)
                                        "Block is an access unit of the graph stored on the disc."
                                        "It contains original vector and neighbors of the nodes."
                                        "Nodes are assigned to the block either sequentially or by the algorithm specified in block_assigning_algo.");
-
-        optional_configs.add_options()("limit_train_size",
-                                       po::value<size_t>(&extra_opts.train_points_limit)->default_value(extra_opts.train_points_limit),
-                                       "Load only train_points_limit from training data.");
 
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
