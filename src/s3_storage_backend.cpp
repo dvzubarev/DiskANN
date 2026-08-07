@@ -330,14 +330,14 @@ class StorageProgress
     public:
     explicit StorageProgress(std::string label)
         : label_(std::move(label)),
-            tty_(::isatty(::fileno(stdout))),
+            tty_(::isatty(::fileno(stderr))),
             last_report_(Clock::now())
     {
     }
 
     StorageProgress(std::string label, size_t total)
         : label_(std::move(label)), total_(total),
-            tty_(::isatty(::fileno(stdout))),
+            tty_(::isatty(::fileno(stderr))),
             last_report_(Clock::now())
     {
     }
@@ -366,7 +366,7 @@ class StorageProgress
             if (!(ever_printed_ && last_printed_bytes_ == cur))
                 print_locked(cur);
             if (tty_)
-                diskann::cout << "\n" << std::flush;
+                diskann::cerr << "\n" << std::flush;
         }
     }
 
@@ -426,7 +426,7 @@ class StorageProgress
         }
         if (!tty_)
             os << "\n";
-        diskann::cout << os.str() << std::flush;
+        diskann::cerr << os.str() << std::flush;
         last_printed_bytes_ = bytes;
     }
 
