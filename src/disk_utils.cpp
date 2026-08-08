@@ -949,46 +949,50 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
         for (int p = 0; p < num_parts; ++p)
             shard_index_files.push_back(artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) +
                                         "_subshard-" + std::to_string(p) + "_mem.index");
-        diskann::merge_shards(shard_index_files, merged_index_prefix + "_subshard-", "_ids_uint32.bin", num_parts,
-                              R, mem_index_path, medoids_file, use_filters, labels_to_medoids_file);
+        const int merge_result =
+            diskann::merge_shards(shard_index_files, merged_index_prefix + "_subshard-", "_ids_uint32.bin", num_parts,
+                                  R, mem_index_path, medoids_file, use_filters, labels_to_medoids_file);
+        if (merge_result != 0)
+            throw std::runtime_error("Failed to merge shard indices (error " + std::to_string(merge_result) + ")");
         diskann::cout << timer.elapsed_seconds_for_step("merging indices") << std::endl;
 
-        // delete tempFiles from both INIT and BUILD_INDEX prefixes
+        // Finish every operation that can make the MERGE stage fail before
+        // deleting any shard index. These files are prohibitively expensive to
+        // rebuild for large datasets and must remain available for a retry.
+        // The MERGE stage owns both medoids and centroids: move the centroids
+        // from the INIT prefix to the partition_merge prefix.
+        std::string merge_prefix = artifacts.resolve(Artifact::partition_merge);
+        std::string merge_centroids = merge_prefix + "_centroids.bin";
+        if (centroids_file != merge_centroids && file_exists(centroids_file))
+            rename_file(centroids_file, merge_centroids);
+
+        // Delete auxiliary temporary files first. In particular, do not delete
+        // a shard index and then discover an error while cleaning up one of its
+        // associated files.
         for (int p = 0; p < num_parts; p++)
         {
-            // INIT outputs (shard data, shard ids, labels)
             std::string shard_base_file = merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin";
             std::string shard_id_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_ids_uint32.bin";
-            std::string shard_labels_file = merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
-            // BUILD_INDEX outputs (each may use a distinct prefix).
-            std::string shard_index_file =
-                artifacts.resolve(Artifact::partition_build_index, static_cast<size_t>(p)) + "_subshard-" +
-                std::to_string(p) + "_mem.index";
-
             delete_file(shard_base_file);
             delete_file(shard_id_file);
-            delete_file(shard_index_file);
+
             if (use_filters)
             {
-                std::string shard_index_label_file = shard_index_file + "_labels.txt";
-                std::string shard_index_univ_label_file = shard_index_file + "_universal_label.txt";
-                std::string shard_index_label_map_file = shard_index_file + "_labels_to_medoids.txt";
+                std::string shard_labels_file =
+                    merged_index_prefix + "_subshard-" + std::to_string(p) + "_labels.txt";
+                const std::string &shard_index_file = shard_index_files[static_cast<size_t>(p)];
                 delete_file(shard_labels_file);
-                delete_file(shard_index_label_file);
-                delete_file(shard_index_label_map_file);
-                delete_file(shard_index_univ_label_file);
+                delete_file(shard_index_file + "_labels.txt");
+                delete_file(shard_index_file + "_labels_to_medoids.txt");
+                delete_file(shard_index_file + "_universal_label.txt");
             }
         }
-    }
 
-    // The MERGE stage owns both medoids and centroids: move the centroids
-    // from the INIT prefix (where partition_with_ram_budget wrote them) to
-    // the partition_merge prefix so both files sit together. No-op when both
-    // resolve to the same prefix (single-prefix / non-partitioned builds).
-    std::string merge_prefix = artifacts.resolve(Artifact::partition_merge);
-    std::string merge_centroids = merge_prefix + "_centroids.bin";
-    if (centroids_file != merge_centroids && file_exists(centroids_file))
-        rename_file(centroids_file, merge_centroids);
+        // Shard indices are the final artifacts removed: no subsequent merge
+        // or finalization operation can fail after this point.
+        for (const std::string &shard_index_file : shard_index_files)
+            delete_file(shard_index_file);
+    }
 
     return 0;
 }
