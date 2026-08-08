@@ -1156,8 +1156,12 @@ void generate_quantized_data(const fbin_file_t& data_file, const std::string &pq
     }
 
     if (work_mode & DiskannBuildWorkMode::WM_ENCODE_BASE) {
+        bool enc_use_opq = use_opq;
+        if ((work_mode & WM_TRAIN_CODEC) == 0)
+            enc_use_opq = file_exists(pq_pivots_path + "_rotation_matrix.bin");
+
         generate_pq_data_from_pivots<T>(data_file, NUM_PQ_CENTROIDS, (uint32_t)num_pq_chunks, pq_pivots_path,
-                                        pq_compressed_vectors_path, use_opq);
+                                        pq_compressed_vectors_path, enc_use_opq);
     }
 
 }
