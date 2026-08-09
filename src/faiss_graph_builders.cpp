@@ -9,21 +9,372 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
+#include <raft/core/device_resources_snmg.hpp>
+#include <raft/core/resource/multi_gpu.hpp>
 
 
 
 #include "faiss_gpu_utils.h"
 #include "utils.h"
 #include "timer.h"
+#include "locking.h"
 
 
 
 
+#include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace diskann{
+namespace {
+
+constexpr double kDiskannRamOverheadFactor = 1.1;
+constexpr double kCagraIvfPqHeadroomFraction = 0.20;
+constexpr double kCagraNnDescentHeadroomFraction = 0.30;
+
+// Kept here, next to the generalized graph-builder estimator, so users of
+// index_memory_usage_t do not have to include the full Index implementation.
+double estimate_diskann_ram_usage(size_t size, uint32_t dim, uint32_t data_size, uint32_t degree)
+{
+    const double size_of_data = static_cast<double>(size) * ROUND_UP(dim, 8) * data_size;
+    const double size_of_graph = static_cast<double>(size) * degree * sizeof(uint32_t) *
+                                 defaults::GRAPH_SLACK_FACTOR;
+    const double size_of_locks = static_cast<double>(size) * sizeof(non_recursive_mutex);
+    const double size_of_outer_vector = static_cast<double>(size) * sizeof(ptrdiff_t);
+    return kDiskannRamOverheadFactor * (size_of_data + size_of_graph + size_of_locks + size_of_outer_vector);
+}
+
+struct cagra_memory_plan_t {
+    size_t local_num_points = 0;
+    size_t intermediate_graph_degree = 0;
+    double host_ram_bytes = 0;
+    std::vector<int> device_ids;
+    std::vector<size_t> device_ram_bytes;
+    std::vector<size_t> available_device_ram_bytes;
+    std::vector<std::pair<std::string, size_t>> device_memory_components;
+    double device_headroom_fraction = 0;
+};
+
+struct cagra_device_memory_t {
+    size_t ivfpq_index = 0;
+    size_t knn_build = 0;
+    size_t knn_search = 0;
+    size_t optimize = 0;
+    size_t peak = 0;
+};
+
+size_t cagra_resolved_intermediate_degree(const disk_builder_extra_opts_t& opts, uint32_t graph_degree)
+{
+    const size_t requested = opts.graph_cagra_intermediate_graph_degree > 0
+                                 ? opts.graph_cagra_intermediate_graph_degree
+                                 : std::max<size_t>(128, (3 * static_cast<size_t>(graph_degree) + 1) / 2);
+    const size_t minimum = ROUND_UP(std::max<size_t>(8, graph_degree), 8);
+    const size_t resolved = ROUND_DOWN(requested, 8);
+    if (resolved < minimum)
+        throw std::runtime_error("FaissIndexBuilding:cagra: intermediate_graph_degree must be at least graph_degree");
+    return resolved;
+}
+
+cuvs::neighbors::cagra::index_params resolve_cagra_index_params(
+    const disk_builder_extra_opts_t& opts, size_t local_num_points, uint32_t dim,
+    uint32_t graph_degree, size_t intermediate_degree)
+{
+    auto params = cuvs::neighbors::cagra::index_params();
+    params.attach_dataset_on_build = false;
+    params.guarantee_connectivity = opts.graph_cagra_ensure_conn;
+    params.graph_degree = graph_degree;
+    params.intermediate_graph_degree = intermediate_degree;
+
+    if (opts.graph_cagra_build_type == "ivfpq") {
+        auto build = cuvs::neighbors::cagra::graph_build_params::ivf_pq_params(
+            raft::matrix_extent<int64_t>(local_num_points, dim));
+        if (opts.graph_cagra_ivfpq_nprobes != 0)
+            build.search_params.n_probes = opts.graph_cagra_ivfpq_nprobes;
+        if (opts.graph_cagra_ivfpq_nlists != 0)
+            build.build_params.n_lists = opts.graph_cagra_ivfpq_nlists;
+        if (opts.graph_cagra_ivfpq_pq_dim != 0)
+            build.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
+        if (opts.graph_cagra_ivfpq_training_fraction > 0)
+            build.build_params.kmeans_trainset_fraction = opts.graph_cagra_ivfpq_training_fraction;
+        params.graph_build_params = build;
+    } else if (opts.graph_cagra_build_type == "nndescent") {
+        auto build = cuvs::neighbors::cagra::graph_build_params::nn_descent_params(intermediate_degree);
+        build.max_iterations = opts.graph_cagra_nndescent_iters;
+        params.graph_build_params = build;
+    } else {
+        throw std::runtime_error("FaissIndexBuilding: Unknown cagra build method: " + opts.graph_cagra_build_type);
+    }
+    return params;
+}
+
+void log_resolved_cagra_index_params(const cuvs::neighbors::cagra::index_params& params)
+{
+    diskann::cout << "Cagra resolved params: graph_degree=" << params.graph_degree
+                  << ", intermediate_graph_degree=" << params.intermediate_graph_degree
+                  << ", attach_dataset_on_build=" << params.attach_dataset_on_build
+                  << ", guarantee_connectivity=" << params.guarantee_connectivity
+                  << ", metric=" << static_cast<int>(params.metric) << std::endl;
+
+    if (std::holds_alternative<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            params.graph_build_params)) {
+        const auto& ivfpq = std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            params.graph_build_params);
+        const auto& build = ivfpq.build_params;
+        const auto& search = ivfpq.search_params;
+        diskann::cout << "Cagra resolved IVF-PQ build params: n_lists=" << build.n_lists
+                      << ", kmeans_n_iters=" << build.kmeans_n_iters
+                      << ", kmeans_trainset_fraction=" << build.kmeans_trainset_fraction
+                      << ", pq_bits=" << build.pq_bits
+                      << ", pq_dim=" << build.pq_dim
+                      << ", codebook_kind=" << static_cast<int>(build.codebook_kind)
+                      << ", codes_layout=" << static_cast<int>(build.codes_layout)
+                      << ", force_random_rotation=" << build.force_random_rotation
+                      << ", conservative_memory_allocation=" << build.conservative_memory_allocation
+                      << ", add_data_on_build=" << build.add_data_on_build
+                      << ", max_train_points_per_pq_code=" << build.max_train_points_per_pq_code
+                      << ", metric=" << static_cast<int>(build.metric) << std::endl;
+        diskann::cout << "Cagra resolved IVF-PQ search params: n_probes=" << search.n_probes
+                      << ", lut_dtype=" << static_cast<int>(search.lut_dtype)
+                      << ", internal_distance_dtype=" << static_cast<int>(search.internal_distance_dtype)
+                      << ", preferred_shmem_carveout=" << search.preferred_shmem_carveout
+                      << ", coarse_search_dtype=" << static_cast<int>(search.coarse_search_dtype)
+                      << ", max_internal_batch_size=" << search.max_internal_batch_size
+                      << ", refinement_rate=" << ivfpq.refinement_rate << std::endl;
+    } else {
+        const auto& build = std::get<cuvs::neighbors::cagra::graph_build_params::nn_descent_params>(
+            params.graph_build_params);
+        diskann::cout << "Cagra resolved NN-descent params: graph_degree=" << build.graph_degree
+                      << ", intermediate_graph_degree=" << build.intermediate_graph_degree
+                      << ", max_iterations=" << build.max_iterations
+                      << ", termination_threshold=" << build.termination_threshold
+                      << ", return_distances=" << build.return_distances
+                      << ", dist_comp_dtype=" << static_cast<int>(build.dist_comp_dtype)
+                      << ", metric=" << static_cast<int>(build.metric) << std::endl;
+    }
+}
+
+size_t round_up_to_multiple(size_t value, size_t multiple)
+{
+    return ((value + multiple - 1) / multiple) * multiple;
+}
+
+size_t gib_to_bytes(double gib)
+{
+    return static_cast<size_t>(gib * static_cast<double>(1ull << 30));
+}
+
+std::vector<size_t> current_free_device_memory(const std::vector<int>& device_ids)
+{
+    int device_count = 0;
+    if (const cudaError_t err = cudaGetDeviceCount(&device_count); err != cudaSuccess)
+        throw std::runtime_error("FaissIndexBuilding:cagra: cannot query CUDA device count: " +
+                                 std::string(cudaGetErrorString(err)));
+    if (device_count < static_cast<int>(device_ids.size()))
+        throw std::runtime_error("FaissIndexBuilding:cagra: build requires " +
+                                 std::to_string(device_ids.size()) + " GPUs, but this server has " +
+                                 std::to_string(device_count));
+
+    int original_device = 0;
+    if (const cudaError_t err = cudaGetDevice(&original_device); err != cudaSuccess)
+        throw std::runtime_error("FaissIndexBuilding:cagra: cannot get current CUDA device: " +
+                                 std::string(cudaGetErrorString(err)));
+
+    std::vector<size_t> free_bytes(device_ids.size());
+    try {
+        for (size_t rank = 0; rank < device_ids.size(); ++rank) {
+            if (const cudaError_t err = cudaSetDevice(device_ids[rank]); err != cudaSuccess)
+                throw std::runtime_error("FaissIndexBuilding:cagra: cannot select CUDA device " +
+                                         std::to_string(device_ids[rank]) + ": " +
+                                         cudaGetErrorString(err));
+            size_t total_bytes = 0;
+            if (const cudaError_t err = cudaMemGetInfo(&free_bytes[rank], &total_bytes); err != cudaSuccess)
+                throw std::runtime_error("FaissIndexBuilding:cagra: cannot query CUDA device " +
+                                         std::to_string(device_ids[rank]) + " memory: " +
+                                         cudaGetErrorString(err));
+        }
+    } catch (...) {
+        cudaSetDevice(original_device);
+        throw;
+    }
+    if (const cudaError_t err = cudaSetDevice(original_device); err != cudaSuccess)
+        throw std::runtime_error("FaissIndexBuilding:cagra: cannot restore CUDA device: " +
+                                 std::string(cudaGetErrorString(err)));
+    return free_bytes;
+}
+
+cagra_device_memory_t cagra_device_memory(const cuvs::neighbors::cagra::index_params& params,
+                                          size_t num_points, uint32_t dim, uint32_t data_size)
+{
+    cagra_device_memory_t memory;
+    const size_t intermediate_degree = params.intermediate_graph_degree;
+    memory.optimize = num_points * (sizeof(uint32_t) +
+                                    (sizeof(uint32_t) + sizeof(uint8_t)) * intermediate_degree);
+
+    if (std::holds_alternative<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            params.graph_build_params)) {
+        const auto& ivfpq = std::get<cuvs::neighbors::cagra::graph_build_params::ivf_pq_params>(
+            params.graph_build_params);
+        const auto& build = ivfpq.build_params;
+        const size_t pq_dim = build.pq_dim;
+        const size_t n_lists = build.n_lists;
+        const size_t minimum_training_rows = std::max<size_t>(
+            static_cast<size_t>(build.kmeans_trainset_fraction * num_points), n_lists);
+        const size_t trainset_ratio = std::max<size_t>(1, num_points / minimum_training_rows);
+        const size_t training_rows = num_points / trainset_ratio;
+        const size_t conversion_bytes = data_size == sizeof(float) ? 0 : data_size;
+        memory.knn_build = training_rows * static_cast<size_t>(dim) *
+                               (sizeof(float) + conversion_bytes) +
+                           n_lists * static_cast<size_t>(dim) * sizeof(float) +
+                           training_rows * sizeof(uint32_t);
+
+        // Host input is sampled and searched in batches; it is never copied in
+        // full to the GPU. The persistent object is the compressed IVF-PQ index.
+        const size_t rot_dim = round_up_to_multiple(dim, pq_dim);
+        const size_t pq_len = rot_dim / pq_dim;
+        const size_t codebook_size = pq_dim * pq_len * (size_t{1} << build.pq_bits) * sizeof(float);
+        const size_t code_bytes_per_row = (pq_dim * build.pq_bits + 7) / 8;
+        const size_t codes = round_up_to_multiple(num_points, 32) * code_bytes_per_row;
+        const size_t ids = num_points * sizeof(int64_t);
+        const size_t rotation = rot_dim * static_cast<size_t>(dim) * sizeof(float);
+        const size_t centers = n_lists * (static_cast<size_t>(dim) + rot_dim) * sizeof(float);
+        const size_t metadata = (2 * n_lists + 1) * sizeof(int64_t);
+        memory.ivfpq_index = codebook_size + codes + ids + rotation + centers + metadata;
+
+        const size_t query_rows = std::min<size_t>(
+            num_points, ivfpq.search_params.max_internal_batch_size);
+        const size_t top_k = std::min(num_points, intermediate_degree + 1);
+        const size_t search_io = query_rows *
+                                 (static_cast<size_t>(dim) * data_size +
+                                  2 * (sizeof(float) + sizeof(int64_t)) * top_k);
+        memory.knn_search = memory.ivfpq_index + search_io;
+        memory.peak = std::max({memory.knn_build, memory.knn_search, memory.optimize});
+    } else {
+        constexpr size_t nnd_workspace_per_vector = 276 + sizeof(float); // includes L2 norms
+        memory.knn_build = num_points * (static_cast<size_t>(dim) * sizeof(half) +
+                                         nnd_workspace_per_vector);
+        memory.peak = std::max(memory.knn_build, memory.optimize);
+    }
+    return memory;
+}
+
+cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts, size_t num_points, uint32_t dim,
+                                           uint32_t data_size, uint32_t graph_degree)
+{
+    if (num_points == 0 || dim == 0 || data_size == 0 || graph_degree == 0)
+        throw std::runtime_error("FaissIndexBuilding:cagra: dataset dimensions and graph degree must be non-zero");
+    if (opts.graph_cagra_num_devices == 0 ||
+        opts.graph_cagra_device_memory_gb.size() != opts.graph_cagra_num_devices)
+        throw std::runtime_error("FaissIndexBuilding:cagra: provide one GPU memory budget for every CAGRA device");
+
+    cagra_memory_plan_t plan;
+    const size_t used_devices = std::min<size_t>(num_points, opts.graph_cagra_num_devices);
+    plan.device_ids.resize(used_devices);
+    plan.available_device_ram_bytes.resize(used_devices);
+    for (size_t rank = 0; rank < used_devices; ++rank) {
+        if (opts.graph_cagra_device_memory_gb[rank] <= 0)
+            throw std::runtime_error("FaissIndexBuilding:cagra: GPU memory budgets must be positive");
+        plan.device_ids[rank] = static_cast<int>(rank);
+        plan.available_device_ram_bytes[rank] = gib_to_bytes(opts.graph_cagra_device_memory_gb[rank]);
+    }
+    plan.local_num_points = (num_points + used_devices - 1) / used_devices;
+    plan.device_headroom_fraction = opts.graph_cagra_build_type == "ivfpq"
+                                        ? kCagraIvfPqHeadroomFraction
+                                        : kCagraNnDescentHeadroomFraction;
+
+    // Resolve quality and algorithm parameters independently of memory. A shard
+    // that cannot fit must be repartitioned; silently lowering the intermediate
+    // degree would change graph quality between planning and build invocations.
+    plan.intermediate_graph_degree = cagra_resolved_intermediate_degree(opts, graph_degree);
+    const auto resolved_params = resolve_cagra_index_params(
+        opts, plan.local_num_points, dim, graph_degree, plan.intermediate_graph_degree);
+    const auto memory = cagra_device_memory(resolved_params, plan.local_num_points, dim, data_size);
+    plan.device_ram_bytes.assign(used_devices, memory.peak);
+    plan.device_memory_components = {{opts.graph_cagra_build_type == "ivfpq"
+                                          ? "compressed IVF-PQ index"
+                                          : "resident dataset",
+                                      memory.ivfpq_index},
+                                     {opts.graph_cagra_build_type == "ivfpq"
+                                          ? "IVF-PQ training/build phase"
+                                          : "NN-descent KNN-build phase",
+                                      memory.knn_build},
+                                     {"IVF-PQ index + batched-search phase", memory.knn_search},
+                                     {"CAGRA pruning/optimization phase", memory.optimize}};
+
+    const double host_dataset = static_cast<double>(num_points) * dim * data_size;
+    const double final_graph = static_cast<double>(num_points) * graph_degree * sizeof(uint32_t) *
+                               defaults::GRAPH_SLACK_FACTOR;
+    const double knn_host = opts.graph_cagra_build_type == "nndescent"
+                                ? static_cast<double>(num_points) *
+                                      (13 * plan.intermediate_graph_degree + 912)
+                                : static_cast<double>(num_points) * plan.intermediate_graph_degree *
+                                      sizeof(uint32_t);
+    plan.host_ram_bytes = host_dataset + final_graph + knn_host;
+    return plan;
+}
+
+} // namespace
+
+bool index_memory_usage_t::fits_in_device_memory() const
+{
+    if (device_ram_bytes.size() != free_device_ram_bytes.size())
+        return false;
+    for (size_t i = 0; i < device_ram_bytes.size(); ++i) {
+        const size_t usable = static_cast<size_t>(free_device_ram_bytes[i] *
+                                                  (1.0 - device_headroom_fraction));
+        if (device_ram_bytes[i] > usable)
+            return false;
+    }
+    return true;
+}
+
+void index_memory_usage_t::log_device_memory_plan(const std::string& prefix,
+                                                  const std::string& available_memory_label) const
+{
+    constexpr double gib = static_cast<double>(1ull << 30);
+    if (device_ram_bytes.empty())
+        return;
+    const double peak = static_cast<double>(device_ram_bytes.front());
+    diskann::cout << prefix << " CAGRA resolved intermediate_graph_degree="
+                  << cagra_intermediate_graph_degree << std::endl;
+    diskann::cout << prefix << " CAGRA per-GPU phase estimates (sequential phases are not added):" << std::endl;
+    size_t largest_phase_bytes = 0;
+    std::string largest_phase;
+    for (const auto& [name, bytes] : device_memory_components) {
+        diskann::cout << prefix << "   " << name << ": " << bytes / gib << " GiB ("
+                      << (peak == 0 ? 0 : 100.0 * bytes / peak) << "% of estimated peak)" << std::endl;
+        if (name.find("phase") != std::string::npos && bytes > largest_phase_bytes) {
+            largest_phase_bytes = bytes;
+            largest_phase = name;
+        }
+    }
+    diskann::cout << prefix << "   peak phase: " << largest_phase << " = "
+                  << largest_phase_bytes / gib << " GiB" << std::endl;
+    for (size_t rank = 0; rank < device_ram_bytes.size(); ++rank) {
+        const double usable = free_device_ram_bytes[rank] * (1.0 - device_headroom_fraction);
+        diskann::cout << prefix << "   GPU rank " << rank << ": estimated peak="
+                      << device_ram_bytes[rank] / gib << " GiB, " << available_memory_label << "="
+                      << free_device_ram_bytes[rank] / gib << " GiB, usable after "
+                      << device_headroom_fraction * 100.0 << "% headroom=" << usable / gib
+                      << " GiB -> " << (device_ram_bytes[rank] <= usable ? "fits" : "DOES NOT FIT")
+                      << std::endl;
+    }
+}
+
+index_memory_usage_t estimate_index_memory_usage(const disk_builder_extra_opts_t& opts, size_t num_points,
+                                                 uint32_t dim, uint32_t data_size, uint32_t graph_degree)
+{
+    if (opts.graph != "cagra")
+        return {estimate_diskann_ram_usage(num_points, dim, data_size, graph_degree), {}, {}, {}, 0, 0};
+
+    const auto plan = make_cagra_memory_plan(opts, num_points, dim, data_size, graph_degree);
+    return {plan.host_ram_bytes, plan.device_ram_bytes, plan.available_device_ram_bytes,
+            plan.device_memory_components, plan.device_headroom_fraction,
+            plan.intermediate_graph_degree};
+}
 
 // CUVS fp16 <-> half helper (cuvs_ptr) and the layout static_asserts live in
 // faiss_gpu_utils.h so they can be shared with other translation units.
@@ -99,127 +450,109 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
                   std::is_same_v<T, uint8_t> || std::is_same_v<T, diskann::float16_t>,
                   "build_cagra_index only supports float, int8_t, uint8_t, or float16_t");
 
-    auto gpu_res = get_faiss_gpu_res(0);
-    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
+    const auto memory_plan =
+        make_cagra_memory_plan(opts, num_vecs, dim, sizeof(T), params.max_degree);
+    // const index_memory_usage_t memory_usage{memory_plan.host_ram_bytes, memory_plan.device_ram_bytes,
+    //                                         memory_plan.available_device_ram_bytes,
+    //                                         memory_plan.device_memory_components,
+    //                                         memory_plan.device_headroom_fraction,
+    //                                         memory_plan.intermediate_graph_degree};
+    // if (!memory_usage.fits_in_device_memory()) {
+    //     memory_usage.log_device_memory_plan("Cagra:");
+    //     throw std::runtime_error("FaissIndexBuilding:cagra: selected shard exceeds the configured GPU memory budget");
+    // }
 
-    faiss::gpu::GpuIndexCagraConfig cfg;
-    auto index_params = cuvs::neighbors::cagra::index_params();
-    index_params.attach_dataset_on_build = false;
-    index_params.guarantee_connectivity = opts.graph_cagra_ensure_conn;
-    index_params.graph_degree = params.max_degree;
-    size_t mf, mt;
-    cudaMemGetInfo(&mf, &mt);
-    double peak_usage_mem_b = mf - ( 2ul << 30 );
-    //see https://docs.rapids.ai/api/cuvs/stable/indexes/cagra/#build-peak-memory-usage
-    size_t max_intermediate_degree =(peak_usage_mem_b / (double) num_vecs - 4) / (sizeof(uint32_t) + 1);
-    // intermediate_graph_degree controls nn-descent's internal candidate set
-    // during KNN-graph construction. cuvs's own default is 128 and the
-    // nn-descent docs recommend intermediate_graph_degree >= 1.5 *
-    // graph_degree. Prefer an explicit override if provided, otherwise a
-    // cagra-aware default.
-    //
-    // ceil(1.5 * max_degree) via integer math: (3*R + 1) / 2.
-    size_t temp_inter = opts.graph_cagra_intermediate_graph_degree > 0
-        ? opts.graph_cagra_intermediate_graph_degree
-        : std::max<size_t>(128, (3 * (size_t)params.max_degree + 1) / 2);
-    // Clamp to at least 8 so a tight-GPU-memory situation cannot drive the
-    // intermediate graph degree to 0 (which would break nn-descent / ivf-pq
-    // graph building). 8 is the smallest multiple-of-8 ROUND_DOWN can produce.
-    size_t chosen_inter = ROUND_DOWN(std::min(max_intermediate_degree, temp_inter), 8);
-    if (chosen_inter < 8) {
+    // Planning remains based on caller-supplied, stable budgets. At execution
+    // time additionally reject a server whose selected GPUs do not currently
+    // have enough free memory for that same plan.
+    const auto current_free_bytes = current_free_device_memory(memory_plan.device_ids);
+    const index_memory_usage_t runtime_memory_usage{
+        memory_plan.host_ram_bytes, memory_plan.device_ram_bytes, current_free_bytes,
+        memory_plan.device_memory_components, memory_plan.device_headroom_fraction,
+        memory_plan.intermediate_graph_degree};
+    if (!runtime_memory_usage.fits_in_device_memory()) {
+        runtime_memory_usage.log_device_memory_plan("Cagra runtime:", "currently free");
         throw std::runtime_error(
-            "FaissIndexBuilding:cagra: too little free GPU memory ("
-            + std::to_string(mf / (1024 * 1024)) + " MiB free) to choose a valid "
-            "intermediate_graph_degree (max_intermediate_degree="
-            + std::to_string(max_intermediate_degree) + ").");
+            "FaissIndexBuilding:cagra: selected shard fits the configured plan but not the GPUs currently available on this server");
     }
-    index_params.intermediate_graph_degree = chosen_inter;
+    raft::device_resources_snmg clique(memory_plan.device_ids);
 
-    diskann::cout << "Cagra: free mem MiB"<<mf/1024/1024<<"  guarantee_connectivity="<<index_params.guarantee_connectivity
-    <<", graph_degree="<<params.max_degree<<std::endl;
-    diskann::cout << "Cagra: intermediate_degree="<<index_params.intermediate_graph_degree<<
-    ", max_intermediate_degree="<<max_intermediate_degree
-    <<", requested_intermediate_degree="<<temp_inter<< std::endl;
+    auto index_params = resolve_cagra_index_params(opts, memory_plan.local_num_points, dim,
+                                                   params.max_degree,
+                                                   memory_plan.intermediate_graph_degree);
 
-    if (opts.graph_cagra_build_type == "nndescent") {
-        if (not cuvs::neighbors::nn_descent::has_enough_device_memory(raft_handle, raft::matrix_extent<int64_t>(num_vecs, dim))) {
-            throw std::runtime_error("Not enough GPU memory for nndescent.");
-        }
-        cuvs::neighbors::cagra::graph_build_params::nn_descent_params
-        graph_build_params(index_params.intermediate_graph_degree);
-
-        graph_build_params.max_iterations = opts.graph_cagra_nndescent_iters;
-        index_params.graph_build_params = graph_build_params;
-        diskann::cout << "Cagra: knn-build algo=nndescent, max_iters="<<graph_build_params.max_iterations<<std::endl;
-    }else if(opts.graph_cagra_build_type == "ivfpq"){
-        cuvs::neighbors::cagra::graph_build_params::ivf_pq_params graph_build_params(raft::matrix_extent<int64_t>(num_vecs, dim));
-        if (opts.graph_cagra_ivfpq_nprobes) {
-            graph_build_params.search_params.n_probes = opts.graph_cagra_ivfpq_nprobes;
-        }
-        if (opts.graph_cagra_ivfpq_nlists) {
-            graph_build_params.build_params.n_lists = opts.graph_cagra_ivfpq_nlists;
-        }
-        graph_build_params.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
-        graph_build_params.build_params.pq_bits = 8;
-        graph_build_params.build_params.kmeans_trainset_fraction = 0.25;
-
-        index_params.graph_build_params = graph_build_params;
-
-        diskann::cout << "Cagra: knn-build algo=ivf-pq, nlist="<<graph_build_params.build_params.n_lists
-        <<", pqdim="<<graph_build_params.build_params.pq_dim<<", pqbits="<<graph_build_params.build_params.pq_bits
-        <<", n_probes="<<graph_build_params.search_params.n_probes<<std::endl;
-    }else{
-        throw std::runtime_error("FaissIndexBuilding: Unknown cagra build method: " + opts.graph_cagra_build_type);
+    diskann::cout << "Cagra: GPUs=" << memory_plan.device_ids.size()
+                  << ", graph_degree=" << params.max_degree
+                  << ", resolved_intermediate_degree=" << index_params.intermediate_graph_degree
+                  << ", local_points_per_GPU=" << memory_plan.local_num_points << std::endl;
+    runtime_memory_usage.log_device_memory_plan("Cagra plan:");
+    constexpr double gib = static_cast<double>(1ull << 30);
+    for (size_t rank = 0; rank < current_free_bytes.size(); ++rank) {
+        diskann::cout << "Cagra runtime: GPU rank " << rank
+                      << " configured=" << memory_plan.available_device_ram_bytes[rank] / gib
+                      << " GiB, currently_free=" << current_free_bytes[rank] / gib << " GiB"
+                      << std::endl;
     }
+
+    log_resolved_cagra_index_params(index_params);
 
     try{
         Timer timer;
 
         auto cuvs_vecs = detail::cuvs_ptr(vecs);
         using cuvs_t = std::remove_const_t<typename std::remove_pointer_t<decltype(cuvs_vecs)>>;
-
         auto dataset = raft::make_host_matrix_view<const cuvs_t, int64_t>(cuvs_vecs, num_vecs, (size_t)dim);
-        auto index = cuvs::neighbors::cagra::index<cuvs_t, uint32_t>{
-            cuvs::neighbors::cagra::build(raft_handle, index_params, dataset)};
+
+        // CUVS's SNMG implementation shards consecutive vector ranges across
+        // all ranks. Keep the same layout when exporting the per-rank graphs
+        // into DiskANN's single host graph.
+        auto multi_gpu_params =
+            cuvs::neighbors::mg_index_params<cuvs::neighbors::cagra::index_params>(index_params);
+        multi_gpu_params.mode = cuvs::neighbors::SHARDED;
+        auto multi_gpu_index = cuvs::neighbors::cagra::build(clique, multi_gpu_params, dataset);
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
-        auto device_graph = index.graph();
+        if (multi_gpu_index.ann_interfaces_.size() != memory_plan.device_ids.size())
+            throw std::runtime_error("FaissIndexBuilding:cagra: CUVS returned an unexpected number of GPU ranks");
 
-        auto graph = raft::make_host_matrix<uint32_t, int64_t, raft::row_major>(device_graph.extent(0), device_graph.extent(1));
-        raft::copy(graph.data_handle(),
-                   device_graph.data_handle(),
-                   device_graph.size(),
-                   raft::resource::get_cuda_stream(raft_handle));
-        raft::resource::sync_stream(raft_handle);
+        size_t graph_offset = 0;
+        for (size_t rank = 0; rank < multi_gpu_index.ann_interfaces_.size(); ++rank) {
+            const auto& raft_handle = raft::resource::set_current_device_to_rank(clique, static_cast<int>(rank));
+            const auto& interface = multi_gpu_index.ann_interfaces_[rank];
+            if (!interface.index_.has_value())
+                throw std::runtime_error("FaissIndexBuilding:cagra: CUVS did not build a graph for GPU rank " +
+                                         std::to_string(rank));
+            const auto& index = interface.index_.value();
+            if (params.max_degree != index.graph_degree())
+                throw std::runtime_error("FaissIndexBuilding:cagra: built graph degree does not match params.max_degree");
 
-        std::vector<location_t> nns;
-        nns.reserve(params.max_degree);
+            auto device_graph = index.graph();
+            auto graph = raft::make_host_matrix<uint32_t, int64_t, raft::row_major>(
+                device_graph.extent(0), device_graph.extent(1));
+            raft::copy(graph.data_handle(), device_graph.data_handle(), device_graph.size(),
+                       raft::resource::get_cuda_stream(raft_handle));
+            raft::resource::sync_stream(raft_handle);
+
+            std::vector<location_t> nns;
+            nns.reserve(params.max_degree);
+            for (size_t i = 0; i < static_cast<size_t>(index.size()); ++i) {
+                for (size_t j = 0; j < params.max_degree; ++j) {
+                    const auto nn = graph(i, j);
+                    if (nn == raft::upper_bound<uint32_t>())
+                        continue;
+                    if (nn >= index.size())
+                        throw std::runtime_error("FaissIndexBuilding:cagra: GPU graph contains an invalid neighbor");
+                    nns.push_back(static_cast<location_t>(graph_offset + nn));
+                }
+                out_graph.set_neighbours(graph_offset + i, nns);
+                nns.clear();
+            }
+            graph_offset += index.size();
+        }
+        if (graph_offset != num_vecs)
+            throw std::runtime_error("FaissIndexBuilding:cagra: built index size does not match input num_vecs");
 
         entry_point = calculate_medoid(vecs, num_vecs, dim);
-
-        if (num_vecs != index.size()) {
-            throw std::runtime_error(
-                "FaissIndexBuilding:cagra: built index size ("
-                + std::to_string(index.size())
-                + ") does not match input num_vecs ("
-                + std::to_string(num_vecs) + ")");
-        }
-        if (params.max_degree != index.graph_degree()) {
-            throw std::runtime_error(
-                "FaissIndexBuilding:cagra: built graph_degree ("
-                + std::to_string(index.graph_degree())
-                + ") does not match params.max_degree ("
-                + std::to_string(params.max_degree) + ")");
-        }
-        for (size_t i = 0; i < num_vecs; i++) {
-            for (size_t j = 0; j < params.max_degree; j++) {
-                auto nn = graph(i, j);
-                nns.push_back(nn);
-
-            }
-            out_graph.set_neighbours(i, nns);
-            nns.clear();
-        }
     } catch (std::bad_alloc& e) {
         std::cerr<<"Insufficient GPU memory to construct Cagra index with dataset on GPU.";
         throw std::runtime_error("FaissIndexBuilding:cagra GPU OOM !");
@@ -471,88 +804,93 @@ void print_graph_stat(const InMemGraphStore& graph, size_t num_points, const std
 }
 
 template <typename T>
-void dispatch_index_building (const disk_builder_extra_opts_t& opts,
-                              const fbin_file_t& data_file,
-                              const Metric compareMetric,
-                              const IndexWriteParameters& params,
-                              const std::string& index_out_path)
+void dispatch_index_building_impl(const disk_builder_extra_opts_t& opts, T* base_data, size_t num_points, size_t dim,
+                                  const std::string& data_description, const Metric compareMetric,
+                                  const IndexWriteParameters& params, const std::string& index_out_path)
 {
     if (compareMetric == diskann::Metric::INNER_PRODUCT){
         throw std::runtime_error("FaissIndexBuilding: Inner_product is not supported for now!");
     }
+    if (base_data == nullptr)
+        throw std::runtime_error("FaissIndexBuilding: base data must not be null");
 
-    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    T* base_data = mmaped_data_file.buf_as<T>();
-
-    InMemGraphStore graph(data_file.num_points, params.max_degree);
+    InMemGraphStore graph(num_points, params.max_degree);
 
     uint32_t entry_point;
     if (opts.graph == "hnsw") {
-        diskann::cout << "Build HNSW index from " << data_file.path << std::endl;
+        diskann::cout << "Build HNSW index from " << data_description << std::endl;
         if constexpr (std::is_same_v<T, float>) {
-            build_hnsw_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                             params, entry_point, graph);
+            build_hnsw_index(base_data, num_points, dim, compareMetric, opts, params, entry_point, graph);
         } else {
-            size_t n = data_file.num_points;
-            size_t d = data_file.dim;
             diskann::cout << "Warning: HNSW requires float data. Converting "
                           << typeid(T).name() << " to float. This doubles memory."
                           << std::endl;
-            auto float_data = std::make_unique<float[]>(n * d);
+            auto float_data = std::make_unique<float[]>(num_points * dim);
             #pragma omp parallel for
-            for (size_t i = 0; i < n * d; i++) {
+            for (size_t i = 0; i < num_points * dim; i++) {
                 float_data[i] = static_cast<float>(base_data[i]);
             }
-            build_hnsw_index(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+            build_hnsw_index(float_data.get(), num_points, dim, compareMetric, opts, params, entry_point, graph);
         }
     }else if(opts.graph == "nsg"){
-        diskann::cout << "Build NSG index from " << data_file.path << std::endl;
+        diskann::cout << "Build NSG index from " << data_description << std::endl;
         if constexpr (std::is_same_v<T, float>) {
-            build_nsg_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                            params, entry_point, graph);
+            build_nsg_index(base_data, num_points, dim, compareMetric, opts, params, entry_point, graph);
         } else {
-            size_t n = data_file.num_points;
-            size_t d = data_file.dim;
             diskann::cout << "Warning: NSG requires float data. Converting "
                           << typeid(T).name() << " to float. This doubles memory."
                           << std::endl;
-            auto float_data = std::make_unique<float[]>(n * d);
+            auto float_data = std::make_unique<float[]>(num_points * dim);
             #pragma omp parallel for
-            for (size_t i = 0; i < n * d; i++) {
+            for (size_t i = 0; i < num_points * dim; i++) {
                 float_data[i] = static_cast<float>(base_data[i]);
             }
-            build_nsg_index(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+            build_nsg_index(float_data.get(), num_points, dim, compareMetric, opts, params, entry_point, graph);
         }
     }else if(opts.graph == "cagra"){
-        diskann::cout << "Build CAGRA index from " << data_file.path << std::endl;
-        build_cagra_index(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                          params, entry_point, graph);
+        diskann::cout << "Build CAGRA index from " << data_description << std::endl;
+        build_cagra_index(base_data, num_points, dim, compareMetric, opts, params, entry_point, graph);
     }
     else if(opts.graph == "vamana_gpu"){
-        diskann::cout << "Build vamana with CUVs implementation from " << data_file.path << std::endl;
+        diskann::cout << "Build vamana with CUVs implementation from " << data_description << std::endl;
         if constexpr (std::is_same_v<T, diskann::float16_t>) {
             diskann::cout << "Warning: vamana_gpu does not support float16_t natively. Converting to float."
                           << std::endl;
-            size_t n = data_file.num_points;
-            size_t d = data_file.dim;
-            auto float_data = std::make_unique<float[]>(n * d);
+            auto float_data = std::make_unique<float[]>(num_points * dim);
             #pragma omp parallel for
-            for (size_t i = 0; i < n * d; i++) {
+            for (size_t i = 0; i < num_points * dim; i++) {
                 float_data[i] = static_cast<float>(base_data[i]);
             }
-            build_vamana_gpu(float_data.get(), n, d, compareMetric, opts, params, entry_point, graph);
+            build_vamana_gpu(float_data.get(), num_points, dim, compareMetric, opts, params, entry_point, graph);
         } else {
-            build_vamana_gpu(base_data, data_file.num_points, data_file.dim, compareMetric, opts,
-                             params, entry_point, graph);
+            build_vamana_gpu(base_data, num_points, dim, compareMetric, opts, params, entry_point, graph);
         }
     }else
     {
         throw std::runtime_error("FaissIndexBuilding: Graph type is not supported " + opts.graph);
     }
 
-    print_graph_stat(graph, data_file.num_points, "Index built with degree");
+    print_graph_stat(graph, num_points, "Index built with degree");
+    graph.store(index_out_path, num_points, 0, entry_point);
+}
 
-    graph.store(index_out_path, data_file.num_points, 0, entry_point);
+template <typename T>
+void dispatch_index_building(const disk_builder_extra_opts_t& opts, T* base_data, size_t num_points, size_t dim,
+                             const Metric compareMetric, const IndexWriteParameters& params,
+                             const std::string& index_out_path)
+{
+    dispatch_index_building_impl(opts, base_data, num_points, dim, "in-memory buffer", compareMetric, params,
+                                 index_out_path);
+}
+
+template <typename T>
+void dispatch_index_building(const disk_builder_extra_opts_t& opts, const fbin_file_t& data_file,
+                             const Metric compareMetric, const IndexWriteParameters& params,
+                             const std::string& index_out_path)
+{
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    dispatch_index_building_impl(opts, mmaped_data_file.buf_as<T>(), data_file.num_points, data_file.dim,
+                                 data_file.path, compareMetric, params, index_out_path);
 }
 
 // Explicit instantiations
@@ -574,5 +912,10 @@ template void dispatch_index_building<float>(const disk_builder_extra_opts_t&, c
 template void dispatch_index_building<int8_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
 template void dispatch_index_building<uint8_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
 template void dispatch_index_building<diskann::float16_t>(const disk_builder_extra_opts_t&, const fbin_file_t&, const Metric, const IndexWriteParameters&, const std::string&);
+
+template void dispatch_index_building<float>(const disk_builder_extra_opts_t&, float*, size_t, size_t, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<int8_t>(const disk_builder_extra_opts_t&, int8_t*, size_t, size_t, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<uint8_t>(const disk_builder_extra_opts_t&, uint8_t*, size_t, size_t, const Metric, const IndexWriteParameters&, const std::string&);
+template void dispatch_index_building<diskann::float16_t>(const disk_builder_extra_opts_t&, diskann::float16_t*, size_t, size_t, const Metric, const IndexWriteParameters&, const std::string&);
 
 }

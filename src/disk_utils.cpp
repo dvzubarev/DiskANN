@@ -706,10 +706,19 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     size_t base_num = data_file.num_points;
     size_t base_dim = data_file.dim;
 
-    double full_index_ram = estimate_ram_usage(base_num, (uint32_t)base_dim, sizeof(T), R);
+    const auto full_index_memory =
+        estimate_index_memory_usage(extra_opts, base_num, static_cast<uint32_t>(base_dim), sizeof(T), R);
+    const double full_index_ram = full_index_memory.host_ram_bytes;
 
     using wm_t = diskann::DiskannBuildWorkMode;
-    bool has_partition_mode = work_mode_is_partitioned(extra_opts.work_mode);
+    const bool has_partition_mode = work_mode_is_partitioned(extra_opts.work_mode);
+    const bool use_native_vamana = extra_opts.graph.empty() || extra_opts.graph == "vamana";
+
+    // Filtered construction is implemented only by the native Vamana builder.
+    // dispatch_index_building does not consume labels, so accepting another
+    // graph implementation here would silently build an unfiltered index.
+    if (use_filters && !use_native_vamana)
+        throw std::runtime_error("Filtered builds are supported only for the native Vamana graph");
 
     // Derive all artifact paths from the routing table.
     // The mem index is produced by partition_merge (partitioned) or build_graph (non-partitioned).
@@ -739,7 +748,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
 
     // TODO: Make this honest when there is filter support
     // Skip one-shot path when any partition mode is active.
-    if (!has_partition_mode && full_index_ram < ram_budget * 1024 * 1024 * 1024)
+    if (!has_partition_mode && full_index_ram < ram_budget * 1024 * 1024 * 1024 &&
+        full_index_memory.fits_in_device_memory())
     {
         diskann::cout << "Full index fits in RAM budget, should consume at most "
                       << full_index_ram / (1024 * 1024 * 1024) << "GiBs, so building in one shot" << std::endl;
@@ -751,56 +761,52 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                                                   .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
                                                   .with_num_threads(num_threads)
                                                   .build();
-        std::string starters_path;
-        if (extra_opts.graph_vamana_starters_as_init_topk > 0){
-            if(not mem_index_path.ends_with("_mem.index"))
-                throw std::runtime_error("Unexpected end of mem_index_path");
-            std::string_view tsp{mem_index_path};
-            tsp.remove_suffix(10);
-            starters_path = tsp;
-            starters_path += "_disk.index_starters.bin";
-        }
-
-        using TagT = uint32_t;
-        diskann::Index<T, TagT, LabelT> _index(compareMetric, base_dim, base_num,
-                                               std::make_shared<diskann::IndexWriteParameters>(paras), nullptr,
-                                               defaults::NUM_FROZEN_POINTS_STATIC, false, false, false,
-                                               build_pq_bytes > 0, build_pq_bytes, use_opq, use_filters,
-                                               starters_path, extra_opts.graph_vamana_starters_as_init_topk);
-        if (!use_filters)
+        if (use_native_vamana)
         {
-            // Build from the in-memory mmaped buffer so that we respect
-            // data_file.num_points (which may be < num_points_total_ when only
-            // a prefix of the base file is being used). No temp compact file is
-            // needed. NOTE: assumes build_pq_bytes == 0 (in-memory build overload
-            // does not support PQ distance build).
-            diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-            _index.build(mmaped_data_file.buf_as<T>(), base_num, std::vector<TagT>{});
+            using TagT = uint32_t;
+            diskann::Index<T, TagT, LabelT> _index(compareMetric, base_dim, base_num,
+                                                   std::make_shared<diskann::IndexWriteParameters>(paras), nullptr,
+                                                   defaults::NUM_FROZEN_POINTS_STATIC, false, false, false,
+                                                   build_pq_bytes > 0, build_pq_bytes, use_opq, use_filters);
+            if (!use_filters)
+            {
+                // Build from the in-memory mmaped buffer so that we respect
+                // data_file.num_points (which may be < num_points_total_ when only
+                // a prefix of the base file is being used). No temp compact file is
+                // needed. NOTE: assumes build_pq_bytes == 0 (in-memory build overload
+                // does not support PQ distance build).
+                diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+                _index.build(mmaped_data_file.buf_as<T>(), base_num, std::vector<TagT>{});
+            }
+            else
+            {
+                // TODO
+                // NOTE: the filtered path still relies on a path-based build which
+                // reads num_points_total_ from the file header. When
+                // data_file.num_points < num_points_total_ this is not yet supported
+                // here (filtered build is out of scope for this refactor).
+                if (universal_label != "")
+                { //  indicates no universal label
+                    LabelT unv_label_as_num = 0;
+                    _index.set_universal_label(unv_label_as_num);
+                }
+                _index.build_filtered_index(data_file.path.c_str(), label_file, base_num);
+            }
+            _index.save(mem_index_path.c_str(), false, true);
+
+            if (use_filters)
+            {
+                // need to copy the labels_to_medoids file to the specified input
+                // file
+                delete_file(labels_to_medoids_file);
+                std::string mem_labels_to_medoid_file = mem_index_path + "_labels_to_medoids.txt";
+                copy_file(mem_labels_to_medoid_file, labels_to_medoids_file);
+                delete_file(mem_labels_to_medoid_file);
+            }
         }
         else
         {
-            // TODO
-            // NOTE: the filtered path still relies on a path-based build which
-            // reads num_points_total_ from the file header. When
-            // data_file.num_points < num_points_total_ this is not yet supported
-            // here (filtered build is out of scope for this refactor).
-            if (universal_label != "")
-            { //  indicates no universal label
-                LabelT unv_label_as_num = 0;
-                _index.set_universal_label(unv_label_as_num);
-            }
-            _index.build_filtered_index(data_file.path.c_str(), label_file, base_num);
-        }
-        _index.save(mem_index_path.c_str(), false, true);
-
-        if (use_filters)
-        {
-            // need to copy the labels_to_medoids file to the specified input
-            // file
-            delete_file(labels_to_medoids_file);
-            std::string mem_labels_to_medoid_file = mem_index_path + "_labels_to_medoids.txt";
-            copy_file(mem_labels_to_medoid_file, labels_to_medoids_file);
-            delete_file(mem_labels_to_medoid_file);
+            dispatch_index_building<T>(extra_opts, data_file, compareMetric, paras, mem_index_path);
         }
 
         delete_file(medoids_file);
@@ -826,7 +832,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
     if (!has_partition_mode || (extra_opts.work_mode & wm_t::WM_PARTITION_INIT))
     {
         num_parts =
-            partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2);
+            partition_with_ram_budget<T>(data_file, sampling_rate, ram_budget, 2 * R / 3, merged_index_prefix, 2,
+                                         extra_opts);
         validate_partitions_count();
         diskann::cout << timer.elapsed_seconds_for_step("partitioning data ") << std::endl;
 
@@ -900,42 +907,59 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
             if (shard_id_dim != 1)
                 throw std::runtime_error("Invalid shard id-map dimension");
 
-            diskann::Index<T> _index(compareMetric, base_dim, shard_base_pts,
-                                     std::make_shared<diskann::IndexWriteParameters>(low_degree_params), nullptr,
-                                     defaults::NUM_FROZEN_POINTS_STATIC, false, false, false, build_pq_bytes > 0,
-                                     build_pq_bytes, use_opq);
-            if (!use_filters)
+            if (use_native_vamana)
             {
-                // Populate the Index-owned buffer while scanning the base file.
-                // This avoids materializing and then rereading a shard .bin file.
-                const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, _index);
-                if (populated != shard_base_pts)
-                    throw std::runtime_error("Populated shard size does not match its id map");
-                _index.build(shard_base_pts);
+                diskann::Index<T> _index(compareMetric, base_dim, shard_base_pts,
+                                         std::make_shared<diskann::IndexWriteParameters>(low_degree_params), nullptr,
+                                         defaults::NUM_FROZEN_POINTS_STATIC, false, false, false, build_pq_bytes > 0,
+                                         build_pq_bytes, use_opq);
+                if (!use_filters)
+                {
+                    // Populate the Index-owned buffer while scanning the base file.
+                    // This avoids materializing and then rereading a shard .bin file.
+                    const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, _index);
+                    if (populated != shard_base_pts)
+                        throw std::runtime_error("Populated shard size does not match its id map");
+                    _index.build(shard_base_pts);
+                }
+                else
+                {
+                    // The filtered path still uses the path-based build API.
+                    diskann::TempFile shard_base_file(merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin");
+                    retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
+                    diskann::extract_shard_labels(label_file, shard_ids_file, shard_labels_file);
+                    if (universal_label != "")
+                    { //  indicates no universal label
+                        LabelT unv_label_as_num = 0;
+                        _index.set_universal_label(unv_label_as_num);
+                    }
+                    _index.build_filtered_index(shard_base_file.c_str(), shard_labels_file, shard_base_pts);
+                }
+                _index.save(shard_index_file.c_str(), false, true);
+                // copy universal label file from first shard to the final destination
+                // index, since all shards anyway share the universal label
+                if (p == 0)
+                {
+                    std::string shard_universal_label_file = shard_index_file + "_universal_label.txt";
+                    if (universal_label != "")
+                    {
+                        copy_file(shard_universal_label_file, final_index_universal_label_file);
+                    }
+                }
             }
             else
             {
-                // The filtered path still uses the path-based build API.
-                diskann::TempFile shard_base_file(merged_index_prefix + "_subshard-" + std::to_string(p) + ".bin");
-                retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_base_file);
-                diskann::extract_shard_labels(label_file, shard_ids_file, shard_labels_file);
-                if (universal_label != "")
-                { //  indicates no universal label
-                    LabelT unv_label_as_num = 0;
-                    _index.set_universal_label(unv_label_as_num);
-                }
-                _index.build_filtered_index(shard_base_file.c_str(), shard_labels_file, shard_base_pts);
-            }
-            _index.save(shard_index_file.c_str(), false, true);
-            // copy universal label file from first shard to the final destination
-            // index, since all shards anyway share the universal label
-            if (p == 0)
-            {
-                std::string shard_universal_label_file = shard_index_file + "_universal_label.txt";
-                if (universal_label != "")
-                {
-                    copy_file(shard_universal_label_file, final_index_universal_label_file);
-                }
+                // Other graph builders consume contiguous vectors. Populate an
+                // in-memory shard directly so a partitioned build does not
+                // write and reread a temporary base file over network storage.
+                if (base_dim != 0 && shard_base_pts > std::numeric_limits<size_t>::max() / base_dim)
+                    throw std::runtime_error("Shard is too large to materialize in memory");
+                auto shard_data = std::make_unique<T[]>(static_cast<size_t>(shard_base_pts) * base_dim);
+                const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_data.get());
+                if (populated != shard_base_pts)
+                    throw std::runtime_error("Populated shard size does not match its id map");
+                dispatch_index_building<T>(extra_opts, shard_data.get(), populated, base_dim, compareMetric,
+                                           low_degree_params, shard_index_file);
             }
 
         }
@@ -1643,40 +1667,27 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
     MallocExtension::instance()->ReleaseFreeMemory();
 #endif
-    if(extra_opts.work_mode & WM_BUILD_GRAPH){
-        // Whether it is cosine or inner product, we still L2 metric due to the pre-processing.
+    // A partition stage is itself a graph-build request. It may be submitted
+    // without WM_BUILD_GRAPH when the three stages run as separate jobs.
+    if ((extra_opts.work_mode & WM_BUILD_GRAPH) || work_mode_is_partitioned(extra_opts.work_mode))
+    {
+        // Whether it is cosine or inner product, we still use L2 due to preprocessing.
         timer.reset();
-        if (extra_opts.graph.empty() or extra_opts.graph == "vamana") {
-            // build_merged_vamana_index now takes the high-level fbin_file_t and
-            // honors data_file.num_points internally, so no temp compact base
-            // file is needed anymore (a partial base is handled via mmaped
-            // buffer + in-memory build).
-            timer.reset();
 
-            if (data_file.num_points == 0)
-                throw std::runtime_error("Cannot build an index for an empty dataset");
+        if (data_file.num_points == 0)
+            throw std::runtime_error("Cannot build an index for an empty dataset");
 
-            const double sampling_rate =
-                std::min(1.0, 1'000'000.0 / static_cast<double>(data_file.num_points));
+        const double sampling_rate = std::min(1.0, 1'000'000.0 / static_cast<double>(data_file.num_points));
 
-            diskann::build_merged_vamana_index<T, LabelT>(extra_opts,
-                                                          data_file, diskann::Metric::L2, L, R, sampling_rate,
-                                                          indexing_ram_budget, artifacts,
-                                                          build_pq_bytes, use_opq, num_threads, use_filters, labels_file_to_use,
-                                                          labels_to_medoids_path, universal_label, Lf);
-        }else{
-            IndexWriteParameters params = diskann::IndexWriteParametersBuilder(L, R)
-                                                  .with_saturate_graph(!extra_opts.graph_vamana_unsaturate)
-                                                  .with_max_occlusion_size(extra_opts.graph_max_candidates_size)
-                                                  .with_alpha(extra_opts.graph_vamana_alpha)
-                                                  .with_num_threads(num_threads)
-                                                  .build();
-
-            dispatch_index_building<T>(extra_opts, data_file,
-                                       diskann::Metric::L2,
-                                       params, mem_index_path);
-        }
-        diskann::cout << timer.elapsed_seconds_for_step("building merged vamana index") << std::endl;
+        // This owns both the one-shot and partitioned orchestration. For a
+        // non-Vamana graph it delegates each materialized shard to
+        // dispatch_index_building, whose graph format is consumable by
+        // merge_shards.
+        diskann::build_merged_vamana_index<T, LabelT>(extra_opts, data_file, diskann::Metric::L2, L, R, sampling_rate,
+                                                      indexing_ram_budget, artifacts, build_pq_bytes, use_opq,
+                                                      num_threads, use_filters, labels_file_to_use,
+                                                      labels_to_medoids_path, universal_label, Lf);
+        diskann::cout << timer.elapsed_seconds_for_step("building merged graph index") << std::endl;
     }
 
 

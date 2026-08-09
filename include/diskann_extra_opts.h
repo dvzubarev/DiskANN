@@ -85,7 +85,6 @@ struct disk_builder_extra_opts_t{
     //vamana
     bool graph_vamana_unsaturate = false;
     float graph_vamana_alpha = defaults::ALPHA;
-    uint32_t graph_vamana_starters_as_init_topk = 0;
 
 
 
@@ -97,6 +96,12 @@ struct disk_builder_extra_opts_t{
     uint32_t graph_cagra_ivfpq_nprobes = 0;
     uint32_t graph_cagra_ivfpq_pq_dim = 0;
     uint32_t graph_cagra_ivfpq_nlists = 0;
+    // 0 uses the cuVS heuristic from ivf_pq_params(dataset_extents).
+    double graph_cagra_ivfpq_training_fraction = 0;
+    // Planning limits supplied by the caller. These deliberately do not query
+    // the machine running partition planning.
+    uint32_t graph_cagra_num_devices = 0;
+    std::vector<double> graph_cagra_device_memory_gb;
 
     float graph_vamana_gpu_max_fraction = 0.06;
 

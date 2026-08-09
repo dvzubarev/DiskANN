@@ -10,6 +10,7 @@
 
 #include "neighbor.h"
 #include "parameters.h"
+#include "diskann_extra_opts.h"
 #include "tsl/robin_set.h"
 #include "utils.h"
 #include "fbin_file.h"
@@ -69,6 +70,13 @@ template <typename T>
 int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                   std::string data_filename);
 
+// Copies the selected vectors into an already allocated contiguous buffer
+// and returns the number of vectors populated. The caller must allocate space
+// for the shard's vectors (shard_size * data_file.dim).
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      T *shard_data);
+
 // Streams the selected vectors directly into an Index's already allocated
 // data store and returns the number of vectors populated.
 template <typename T>
@@ -81,7 +89,8 @@ int partition(const std::string data_file, const float sampling_rate, size_t num
 
 template <typename T>
 int partition_with_ram_budget(const std::string data_file, const double sampling_rate, double ram_budget,
-                              size_t graph_degree, const std::string prefix_path, size_t k_base);
+                              size_t graph_degree, const std::string prefix_path, size_t k_base,
+                              const diskann::disk_builder_extra_opts_t& extra_opts = {});
 
 // Same as the file-path overload above, but takes the high-level fbin_file_t
 // abstraction and honors data_file.num_points (which may be <
@@ -90,4 +99,5 @@ int partition_with_ram_budget(const std::string data_file, const double sampling
 // partitioning must operate on the same limited point set.
 template <typename T>
 int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget,
-                              size_t graph_degree, const std::string prefix_path, size_t k_base);
+                              size_t graph_degree, const std::string prefix_path, size_t k_base,
+                              const diskann::disk_builder_extra_opts_t& extra_opts = {});

@@ -13,6 +13,7 @@
 #include "diskann_extra_opts.h"
 #include "faiss_gpu_utils.h"
 
+#include <algorithm>
 #include <ranges>
 
 namespace po = boost::program_options;
@@ -93,9 +94,6 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_vamana_alpha",
                                        po::value<float>(&extra_opts.graph_vamana_alpha)->default_value(extra_opts.graph_vamana_alpha),
                                        "Pruning parameter alpha.");
-        optional_configs.add_options()("graph_vamana_starters_as_init_topk",
-                                       po::value<uint32_t>(&extra_opts.graph_vamana_starters_as_init_topk)->default_value(extra_opts.graph_vamana_starters_as_init_topk),
-                                       "When value > 0 init search queue from starter centroids (if they were previously trained). Use starters from k centroids.");
         optional_configs.add_options()("graph_cagra_build_type",
                                        po::value<std::string>(&extra_opts.graph_cagra_build_type)->default_value(extra_opts.graph_cagra_build_type),
                                        "Cagra knn graph build type. Supported values: nndescent, ivfpq.");
@@ -111,14 +109,21 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_nlists)->default_value(extra_opts.graph_cagra_ivfpq_nlists),
                                        "This flag has effect when cagra build type == ivfpq. It is number of centroids in IVF indexing method. "
                                        "By default it will be determined based on the dataset size.");
+        optional_configs.add_options()("graph_cagra_ivfpq_training_fraction",
+                                       po::value<double>(&extra_opts.graph_cagra_ivfpq_training_fraction)->default_value(extra_opts.graph_cagra_ivfpq_training_fraction),
+                                       "Fraction of rows used to train IVF-PQ. 0 uses the cuVS dataset-size heuristic.");
         optional_configs.add_options()("graph_cagra_nndescent_iters",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_nndescent_iters)->default_value(extra_opts.graph_cagra_nndescent_iters),
                                        "This flag has effect when cagra build type == nndescent. Number of iterations of nndescent method."),
         optional_configs.add_options()("graph_cagra_intermediate_graph_degree",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_intermediate_graph_degree)->default_value(extra_opts.graph_cagra_intermediate_graph_degree),
-                                       "This flag has effect when cagra build type == nndescent. Overrides nn-descent intermediate_graph_degree. "
-                                       "If 0 (default), use a cagra-aware default of max(128, ceil(1.5*R)) which matches cuvs's default and "
-                                       "stays above the nn-descent recommended floor of 1.5 * graph_degree."),
+                                       "Overrides CAGRA intermediate_graph_degree. If 0 (default), use max(128, ceil(1.5*R))."),
+        optional_configs.add_options()("graph_cagra_num_devices",
+                                       po::value<uint32_t>(&extra_opts.graph_cagra_num_devices)->default_value(extra_opts.graph_cagra_num_devices),
+                                       "Number of GPUs available to each CAGRA shard build. Required when --graph=cagra."),
+        optional_configs.add_options()("graph_cagra_device_memory_gb",
+                                       po::value<std::vector<double>>(&extra_opts.graph_cagra_device_memory_gb)->multitoken(),
+                                       "Available memory in GiB for each CAGRA GPU, in rank order. The number of values must equal --graph_cagra_num_devices."),
         optional_configs.add_options()("graph_vamana_gpu_max_fraction",
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
@@ -277,6 +282,20 @@ int main(int argc, char **argv)
             return 0;
         }
         po::notify(vm);
+        if (extra_opts.graph == "cagra")
+        {
+            if (extra_opts.graph_cagra_num_devices == 0)
+                throw std::runtime_error("--graph_cagra_num_devices must be positive when --graph=cagra");
+            if (extra_opts.graph_cagra_device_memory_gb.size() != extra_opts.graph_cagra_num_devices)
+                throw std::runtime_error("--graph_cagra_device_memory_gb must contain exactly one value per CAGRA device");
+            if (std::any_of(extra_opts.graph_cagra_device_memory_gb.begin(),
+                            extra_opts.graph_cagra_device_memory_gb.end(),
+                            [](double gb) { return gb <= 0; }))
+                throw std::runtime_error("all --graph_cagra_device_memory_gb values must be positive");
+            if (extra_opts.graph_cagra_ivfpq_training_fraction < 0 ||
+                extra_opts.graph_cagra_ivfpq_training_fraction > 1)
+                throw std::runtime_error("--graph_cagra_ivfpq_training_fraction must be in [0, 1]");
+        }
         if (vm["append_reorder_data"].as<bool>())
             append_reorder_data = true;
         if (vm["use_opq"].as<bool>())

@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iostream>
 #include <sstream>
 #include <string>
@@ -21,6 +22,7 @@
 #include "parameters.h"
 #include "memory_mapper.h"
 #include "partition.h"
+#include "faiss_graph_builders.h"
 #ifdef _WINDOWS
 #include <xmmintrin.h>
 #endif
@@ -531,9 +533,13 @@ int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::str
     return 0;
 }
 
-template <typename T>
-uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
-                                      diskann::Index<T, uint32_t, uint32_t> &index)
+// Populate a caller-defined destination from a shard id map without scanning
+// the complete base file. This is shared by Index and contiguous-buffer
+// destinations so both retain the sparse mmap access pattern needed by remote
+// storage.
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data_file,
+                                                const std::string &idmap_filename, Consumer &&consume)
 {
     uint32_t *raw_shard_ids = nullptr;
     uint64_t shard_size = 0, id_dim = 0;
@@ -547,51 +553,64 @@ uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std
         throw diskann::ANNException("Shard is empty", -1, __FUNCSIG__, __FILE__, __LINE__);
 
     // Validate before entering the OpenMP region so errors are reported as
-    // normal exceptions rather than escaping a worker thread.
+    // normal exceptions rather than escaping a worker thread. Shards are
+    // emitted in increasing point-id order, which preserves mmap locality.
     for (uint64_t i = 0; i < shard_size; ++i)
     {
         if (shard_ids[i] >= data_file.num_points)
             throw diskann::ANNException("Shard id map contains ids outside the base-file range", -1, __FUNCSIG__,
-                                       __FILE__, __LINE__);
+                                        __FILE__, __LINE__);
         if (i != 0 && shard_ids[i] <= shard_ids[i - 1])
             throw diskann::ANNException("Shard id map must contain strictly increasing ids", -1, __FUNCSIG__,
-                                       __FILE__, __LINE__);
+                                        __FILE__, __LINE__);
     }
 
-    // shard_data_into_clusters_only_ids emits ids while scanning the base in
-    // increasing point-id order. The check above also makes that performance
-    // assumption explicit for id maps supplied by other callers. Each worker
-    // therefore walks a monotonically increasing
-    // portion of the mmap. On a network-mounted filesystem this faults in only
-    // pages containing selected vectors instead of streaming the entire base
-    // file once per shard. Multiple workers also keep more network reads in
-    // flight.
+    // Avoid sequentially reading the complete base file for each shard. On
+    // network-backed storage this faults only the pages containing selected
+    // vectors and permits several outstanding reads.
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
     mmaped_data_file.advise_random_access();
     const T *base = mmaped_data_file.buf_as<T>();
     const size_t dim = data_file.dim;
 
-    // This loop spends much of its time waiting for mmap page faults, so use
-    // more workers than the compute-oriented thread limit. Dynamic scheduling
-    // hands out a contiguous range at a time: its shared scheduler is touched
-    // only once per chunk, not once per vector. About 100 chunks per configured
-    // thread provides enough work to rebalance slow network reads while
-    // preserving locality within each chunk.
     constexpr uint64_t chunks_per_configured_thread = 100;
     constexpr uint64_t io_thread_multiplier = 8;
     const int configured_threads = (std::max)(1, omp_get_max_threads());
     const uint64_t requested_io_threads = static_cast<uint64_t>(configured_threads) * io_thread_multiplier;
     const uint64_t io_thread_limit = std::min(requested_io_threads, 256ul);
     const int io_threads = static_cast<int>(std::min(shard_size, io_thread_limit));
-    const uint64_t target_chunks = 100 * io_threads;
-    const int64_t chunk_size =
-        static_cast<int64_t>(1 + (shard_size - 1) / target_chunks);
+    const uint64_t target_chunks = chunks_per_configured_thread * io_threads;
+    const int64_t chunk_size = static_cast<int64_t>(1 + (shard_size - 1) / target_chunks);
 
 #pragma omp parallel for num_threads(io_threads) schedule(dynamic, chunk_size)
     for (int64_t i = 0; i < static_cast<int64_t>(shard_size); ++i)
-        index.set_vector(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids[i]) * dim);
+        consume(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids[i]) * dim);
 
-    const uint32_t num_written = static_cast<uint32_t>(shard_size);
+    return static_cast<uint32_t>(shard_size);
+}
+
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      T *shard_data)
+{
+    if (shard_data == nullptr)
+        throw diskann::ANNException("Shard data buffer must not be null", -1, __FUNCSIG__, __FILE__, __LINE__);
+
+    const uint32_t num_written = retrieve_shard_data_from_ids_mmap_impl<T>(
+        data_file, idmap_filename, [&](uint32_t i, const T *vector) {
+            std::memcpy(shard_data + static_cast<size_t>(i) * data_file.dim, vector, sizeof(T) * data_file.dim);
+        });
+    diskann::cout << "Populated shard buffer with " << num_written << " points" << std::endl;
+    return num_written;
+}
+
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      diskann::Index<T, uint32_t, uint32_t> &index)
+{
+    const uint32_t num_written = retrieve_shard_data_from_ids_mmap_impl<T>(
+        data_file, idmap_filename,
+        [&](uint32_t i, const T *vector) { index.set_vector(i, vector); });
     diskann::cout << "Populated index with " << num_written << " points" << std::endl;
     return num_written;
 }
@@ -645,13 +664,14 @@ int partition(const std::string data_file, const float sampling_rate, size_t num
 
 template <typename T>
 int partition_with_ram_budget(const std::string data_file, const double sampling_rate, double ram_budget,
-                              size_t graph_degree, const std::string prefix_path, size_t k_base)
+                              size_t graph_degree, const std::string prefix_path, size_t k_base,
+                              const diskann::disk_builder_extra_opts_t& extra_opts)
 {
     // Construct a full-file fbin_file_t (num_points == num_points_total_) and
     // delegate to the fbin-based core overload, which is the single source of
     // truth for the partitioning body.
     return partition_with_ram_budget<T>(diskann::fbin_file_t{data_file}, sampling_rate, ram_budget, graph_degree,
-                                        prefix_path, k_base);
+                                        prefix_path, k_base, extra_opts);
 }
 
 // Same as the file-path overload above, but takes the high-level fbin_file_t
@@ -661,7 +681,8 @@ int partition_with_ram_budget(const std::string data_file, const double sampling
 // only the first data_file.num_points vectors).
 template <typename T>
 int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget,
-                              size_t graph_degree, const std::string prefix_path, size_t k_base)
+                              size_t graph_degree, const std::string prefix_path, size_t k_base,
+                              const diskann::disk_builder_extra_opts_t& extra_opts)
 {
     size_t train_dim;
     size_t num_train;
@@ -692,6 +713,9 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
         fit_in_ram = true;
 
         double max_ram_usage = 0;
+        bool shards_fit_in_gpu_memory = true;
+        size_t largest_failing_shard = 0;
+        diskann::index_memory_usage_t largest_failing_usage;
         if (pivot_data != nullptr)
             delete[] pivot_data;
 
@@ -713,17 +737,27 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
             // to account for the fact that p is the size of the shard over the
             // testing sample.
             p = (uint64_t)(p / sampling_rate);
-            double cur_shard_ram_estimate =
-                diskann::estimate_ram_usage(p, (uint32_t)train_dim, sizeof(T), (uint32_t)graph_degree);
-
-            if (cur_shard_ram_estimate > max_ram_usage)
-                max_ram_usage = cur_shard_ram_estimate;
+            const auto shard_memory = diskann::estimate_index_memory_usage(
+                extra_opts, p, static_cast<uint32_t>(train_dim), sizeof(T), static_cast<uint32_t>(graph_degree));
+            if (shard_memory.host_ram_bytes > max_ram_usage)
+                max_ram_usage = shard_memory.host_ram_bytes;
+            const bool shard_fits_gpu = shard_memory.fits_in_device_memory();
+            shards_fit_in_gpu_memory = shards_fit_in_gpu_memory && shard_fits_gpu;
+            if (!shard_fits_gpu && p > largest_failing_shard) {
+                largest_failing_shard = p;
+                largest_failing_usage = shard_memory;
+            }
         }
         diskann::cout << "With " << num_parts
                       << " parts, max estimated RAM usage: " << max_ram_usage / (1024 * 1024 * 1024)
                       << "GB, budget given is " << ram_budget << std::endl;
-        if (max_ram_usage > 1024 * 1024 * 1024 * ram_budget)
+        if (max_ram_usage > 1024 * 1024 * 1024 * ram_budget || !shards_fit_in_gpu_memory)
         {
+            if (!shards_fit_in_gpu_memory) {
+                diskann::cout << "Largest failing shard has " << largest_failing_shard
+                              << " vectors; increasing partitions" << std::endl;
+                largest_failing_usage.log_device_memory_plan("CAGRA memory plan:");
+            }
             fit_in_ram = false;
             num_parts += 2;
         }
@@ -786,20 +820,18 @@ template DISKANN_DLLEXPORT int partition<float>(const std::string data_file, con
                                                 size_t num_centers, size_t max_k_means_reps,
                                                 const std::string prefix_path, size_t k_base);
 
-template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(const std::string data_file,
-                                                                 const double sampling_rate, double ram_budget,
-                                                                 size_t graph_degree, const std::string prefix_path,
-                                                                 size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<uint8_t>(const std::string data_file,
-                                                                  const double sampling_rate, double ram_budget,
-                                                                  size_t graph_degree, const std::string prefix_path,
-                                                                  size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<float>(const std::string data_file, const double sampling_rate,
-                                                                double ram_budget, size_t graph_degree,
-                                                                const std::string prefix_path, size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<diskann::float16_t>(const std::string data_file, const double sampling_rate,
-                                                                double ram_budget, size_t graph_degree,
-                                                                const std::string prefix_path, size_t k_base);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(
+    const std::string data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<uint8_t>(
+    const std::string data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<float>(
+    const std::string data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<diskann::float16_t>(
+    const std::string data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
 
 template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<float>(const std::string data_file,
                                                                    std::string idmap_filename,
@@ -827,6 +859,15 @@ template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<diskann::float16_t>(
                                                                     std::string idmap_filename,
                                                                     std::string data_filename);
 
+#define INSTANTIATE_BUFFER_SHARD_RETRIEVAL(T)                                                                           \
+    template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
+        const diskann::fbin_file_t &, std::string, T *)
+INSTANTIATE_BUFFER_SHARD_RETRIEVAL(float);
+INSTANTIATE_BUFFER_SHARD_RETRIEVAL(uint8_t);
+INSTANTIATE_BUFFER_SHARD_RETRIEVAL(int8_t);
+INSTANTIATE_BUFFER_SHARD_RETRIEVAL(diskann::float16_t);
+#undef INSTANTIATE_BUFFER_SHARD_RETRIEVAL
+
 #define INSTANTIATE_INDEX_SHARD_RETRIEVAL(T)                                                                            \
     template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
         const diskann::fbin_file_t &, std::string, diskann::Index<T, uint32_t, uint32_t> &)
@@ -850,18 +891,15 @@ template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<diskann::float1
                                                                                       const size_t dim, const size_t k_base,
                                                                                       std::string prefix_path);
 
-template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(const diskann::fbin_file_t &data_file,
-                                                                 const double sampling_rate, double ram_budget,
-                                                                 size_t graph_degree, const std::string prefix_path,
-                                                                 size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<uint8_t>(const diskann::fbin_file_t &data_file,
-                                                                  const double sampling_rate, double ram_budget,
-                                                                  size_t graph_degree, const std::string prefix_path,
-                                                                  size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<float>(const diskann::fbin_file_t &data_file, const double sampling_rate,
-                                                                double ram_budget, size_t graph_degree,
-                                                                const std::string prefix_path, size_t k_base);
-template DISKANN_DLLEXPORT int partition_with_ram_budget<diskann::float16_t>(const diskann::fbin_file_t &data_file,
-                                                                const double sampling_rate, double ram_budget,
-                                                                size_t graph_degree, const std::string prefix_path,
-                                                                size_t k_base);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(
+    const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<uint8_t>(
+    const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<float>(
+    const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);
+template DISKANN_DLLEXPORT int partition_with_ram_budget<diskann::float16_t>(
+    const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget, size_t graph_degree,
+    const std::string prefix_path, size_t k_base, const diskann::disk_builder_extra_opts_t&);

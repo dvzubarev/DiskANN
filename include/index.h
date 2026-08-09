@@ -25,22 +25,11 @@
 #include "quantized_distance.h"
 #include "pq_data_store.h"
 
-#define OVERHEAD_FACTOR 1.1
 #define EXPAND_IF_FULL 0
 #define DEFAULT_MAXC 750
 
 namespace diskann
 {
-
-inline double estimate_ram_usage(size_t size, uint32_t dim, uint32_t datasize, uint32_t degree)
-{
-    double size_of_data = ((double)size) * ROUND_UP(dim, 8) * datasize;
-    double size_of_graph = ((double)size) * degree * sizeof(uint32_t) * defaults::GRAPH_SLACK_FACTOR;
-    double size_of_locks = ((double)size) * sizeof(non_recursive_mutex);
-    double size_of_outer_vector = ((double)size) * sizeof(ptrdiff_t);
-
-    return OVERHEAD_FACTOR * (size_of_data + size_of_graph + size_of_locks + size_of_outer_vector);
-}
 
 template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> class Index : public AbstractIndex
 {
@@ -66,8 +55,7 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
                             const size_t num_frozen_pts = 0, const bool dynamic_index = false,
                             const bool enable_tags = false, const bool concurrent_consolidate = false,
                             const bool pq_dist_build = false, const size_t num_pq_chunks = 0,
-                            const bool use_opq = false, const bool filtered_index = false,
-                            const std::string& starter_centers_path = "", uint32_t starters_topk = 0);
+                            const bool use_opq = false, const bool filtered_index = false);
 
     DISKANN_DLLEXPORT ~Index();
 
@@ -450,8 +438,6 @@ template <typename T, typename TagT = uint32_t, typename LabelT = uint32_t> clas
     // Per node lock, cardinality=_max_points + _num_frozen_points
     std::vector<non_recursive_mutex> _locks;
 
-    std::string _starter_centers_path;
-    uint32_t _starters_topk;
     //Most similar centroids for each base point; N * _starters_topk
     std::vector<int64_t> _base_centroids;
     //Starters assigned to every centroid

@@ -54,6 +54,11 @@
             pkgs.gdb
             pkgs.cudaPackages.cuda_sanitizer_api
             pkgs.perf
+
+            #temp
+            pkgs.nodejs_22
+            pkgs.typescript-language-server
+            pkgs.typescript
           ];
 
           shellHook = ''
