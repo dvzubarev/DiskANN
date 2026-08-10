@@ -410,12 +410,12 @@ static void write_pq_pivot_file(const std::string& pq_pivots_path,
                                 const float *centroid, const std::vector<uint32_t> &chunk_offsets,
                                 const std::string &output_path)
 {
-    auto pwriter = diskann::open_writer(pq_pivots_path);
     std::vector<size_t> cumul_bytes(4, 0);
     cumul_bytes[0] = METADATA_SIZE;
     cumul_bytes[1] = cumul_bytes[0] + diskann::bin_file_size_estimate<float>(num_centers, dim);
     cumul_bytes[2] = cumul_bytes[1] + diskann::bin_file_size_estimate<float>(dim, 1);
     cumul_bytes[3] = cumul_bytes[2] + diskann::bin_file_size_estimate<uint32_t>(chunk_offsets.size(), 1);
+    auto pwriter = diskann::open_writer(pq_pivots_path, cumul_bytes.back());
 
     // Write metadata (cumul_bytes) as a bin section so readers can load it
     // back with load_bin<size_t>(..., 0) expecting nr=4, nc=1.
@@ -446,7 +446,7 @@ static void write_pq_pivot_file(const std::string& pq_pivots_path,
     pwriter->write((char *)&one_i32, sizeof(int32_t));
     pwriter->write((char *)chunk_offsets.data(), chunk_offsets.size() * sizeof(uint32_t));
 
-    pwriter->flush();
+    diskann::finalize_writer(pq_pivots_path, pwriter);
 
     diskann::cout << "Saved pq pivot data to " << output_path << " of size " << cumul_bytes.back() << "B."
     << std::endl;
@@ -955,7 +955,8 @@ int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_cent
         diskann::cout << "Loaded PQ pivot information" << std::endl;
     }
 
-    auto pwriter = diskann::open_writer(pq_compressed_vectors_path);
+    const size_t compressed_size = 2 * sizeof(uint32_t) + num_points * static_cast<size_t>(num_pq_chunks);
+    auto pwriter = diskann::open_writer(pq_compressed_vectors_path, compressed_size);
     uint32_t num_pq_chunks_u32 = num_pq_chunks;
     uint32_t num32 = num_points;
 
@@ -1082,7 +1083,7 @@ int generate_pq_data_from_pivots(const fbin_file_t& data_file, uint32_t num_cent
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
     MallocExtension::instance()->ReleaseFreeMemory();
 #endif
-    pwriter.reset();
+    diskann::finalize_writer(pq_compressed_vectors_path, pwriter);
 #ifdef SAVE_INFLATED_PQ
     inflated_file_writer.close();
 #endif

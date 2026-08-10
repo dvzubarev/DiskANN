@@ -89,8 +89,9 @@ std::unique_ptr<std::istream> LocalStorageBackend::open_read_with_range(
     return stream;
 }
 
-std::unique_ptr<std::ostream> LocalStorageBackend::open_write(const StoragePath &path)
+std::unique_ptr<std::ostream> LocalStorageBackend::open_write(const StoragePath &path, size_t expected_size)
 {
+    (void)expected_size;
     std::string local = path.local_path();
     // Ensure parent directory exists
     auto parent = fs::path(local).parent_path();
@@ -103,6 +104,13 @@ std::unique_ptr<std::ostream> LocalStorageBackend::open_write(const StoragePath 
     if (!stream->is_open())
         throw diskann::ANNException("LocalStorageBackend::open_write: cannot open " + local, -1);
     return stream;
+}
+
+void LocalStorageBackend::finalize_write(std::ostream &stream)
+{
+    stream.flush();
+    if (!stream)
+        throw diskann::ANNException("LocalStorageBackend::finalize_write: failed to flush output stream", -1);
 }
 
 void LocalStorageBackend::copy_from_local(const std::string &local_path, const StoragePath &dst)

@@ -362,6 +362,7 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
             }
             *mapping_writer << vec[vec.size() - 1] << std::endl;
         }
+        diskann::finalize_writer(labels_to_medoids_file, mapping_writer);
     }
 
     // create vamana readers via the storage backend (local + S3). The first
@@ -379,11 +380,12 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
         sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint64_t); // expected file size + max degree +
                                                                                    // medoid_id + frozen_point info
 
-    // create merged vamana writer via the storage backend. The size header is
-    // written as 0 and never patched back -- forward-only backends (e.g. S3
-    // multipart) cannot seekp, and readers no longer rely on this field.
-    // merged_index_size is tracked only for the final log line.
-    auto merged_vamana_writer = diskann::open_writer(output_vamana);
+    // Create the writer with an upper bound for the output size. S3 uses this
+    // to select a part size that cannot exceed its 10,000-part limit.
+    const size_t max_node_bytes = sizeof(uint32_t) + static_cast<size_t>(max_degree) * sizeof(uint32_t);
+    const size_t expected_max_size = vamana_metadata_size + nnodes * max_node_bytes;
+    auto output_storage = diskann::resolve_storage(output_vamana);
+    auto merged_vamana_writer = output_storage.backend.open_write(output_storage.path, expected_max_size);
 
     size_t merged_index_size = vamana_metadata_size;
     size_t merged_index_frozen = 0;
@@ -503,9 +505,21 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
 
     diskann::cout << "Expected size: " << merged_index_size << std::endl;
 
-    // Flush + close the merged writer. No seekp back to patch the size header
-    // (forward-only backends can't, and readers no longer rely on it).
+    // Explicitly finalize before returning. In particular, S3 multipart
+    // completion happens here and any failure must propagate to the caller;
+    // relying on the stream destructor would only log the error.
+    output_storage.backend.finalize_write(*merged_vamana_writer);
     merged_vamana_writer.reset();
+
+    // Do not report merge success unless the completed object is visible and
+    // has exactly the number of bytes produced above. The caller uses success
+    // as permission to delete the expensive shard indices.
+    const auto output_info = output_storage.backend.head_object(output_storage.path);
+    if (output_info.size != merged_index_size)
+        throw diskann::ANNException("Merged index size mismatch for " + output_vamana + ": expected " +
+                                        std::to_string(merged_index_size) + ", got " +
+                                        std::to_string(output_info.size),
+                                    -1);
 
     diskann::cout << "Finished merge" << std::endl;
     return 0;
@@ -1112,7 +1126,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back((uint64_t)append_reorder_data);
     output_file_meta.push_back(disk_index_file_size);
 
-    auto diskann_writer = diskann::open_writer(output_file);
+    auto diskann_writer = diskann::open_writer(output_file, disk_index_file_size);
     write_disk_index_meta_sector(*diskann_writer, output_file_meta);
 
     diskann::cout << "# sectors: " << n_sectors << std::endl;
@@ -1154,7 +1168,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
         diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
     }
 
-    diskann_writer.reset();
+    diskann::finalize_writer(output_file, diskann_writer);
     //save mappings
     diskann::save_bin(output_file + "_idx2block_map.ibin", block_mapping.idx2block_.data(), data_file.num_points, 1);
     diskann::save_bin(output_file + "_block2idx_map.ibin", block_mapping.block2idx_.data(), n_sectors, nnodes_per_sector);
@@ -1260,7 +1274,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     }
     output_file_meta.push_back(disk_index_file_size);
 
-    auto diskann_writer = diskann::open_writer(output_file);
+    auto diskann_writer = diskann::open_writer(output_file, disk_index_file_size);
     write_disk_index_meta_sector(*diskann_writer, output_file_meta);
 
     diskann::cout << "# sectors: " << n_sectors << std::endl;
@@ -1374,7 +1388,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
             diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
         }
     }
-    diskann_writer.reset();
+    diskann::finalize_writer(output_file, diskann_writer);
     diskann::cout << "Output disk index file written to " << output_file << std::endl;
 }
 

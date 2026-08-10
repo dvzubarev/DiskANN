@@ -652,10 +652,17 @@ inline void open_file_to_write(std::ofstream &writer, const std::string &filenam
         throw diskann::ANNException(error_message, -1);
     }
 }
-inline std::unique_ptr<std::ostream>open_writer(const std::string &filename)
+inline std::unique_ptr<std::ostream>open_writer(const std::string &filename, size_t expected_size = 0)
 {
     auto rp = diskann::resolve_storage(filename);
-    return rp.backend.open_write(rp.path);
+    return rp.backend.open_write(rp.path, expected_size);
+}
+
+inline void finalize_writer(const std::string &filename, std::unique_ptr<std::ostream> &writer)
+{
+    auto rp = diskann::resolve_storage(filename);
+    rp.backend.finalize_write(*writer);
+    writer.reset();
 }
 
 inline std::unique_ptr<std::istream>open_reader(const std::string &filename)
@@ -674,9 +681,8 @@ template <typename T>
 inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t ndims)
 {
     auto rp = diskann::resolve_storage(filename);
-    auto writer = rp.backend.open_write(rp.path);
-
     size_t bytes_written = bin_file_size_estimate<T>(npts, ndims);
+    auto writer = rp.backend.open_write(rp.path, bytes_written);
 
     diskann::cout << "Writing bin: " << filename.c_str() << std::endl;
     int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
@@ -686,7 +692,8 @@ inline size_t save_bin(const std::string &filename, T *data, size_t npts, size_t
     if (!*writer)
         throw ANNException("save_bin: failed to write to " + filename +
                            " (S3 error or storage unavailable)", -1);
-    writer.reset(); // flush + close
+    rp.backend.finalize_write(*writer);
+    writer.reset();
 
     diskann::cout << "bin: #pts = " << npts << ", #dims = " << ndims << ", size = " << bytes_written << "B"
                   << std::endl;
@@ -906,10 +913,9 @@ inline size_t save_data_in_base_dimensions(const std::string &filename, T *data,
                                            size_t aligned_dim)
 {
     auto rp = diskann::resolve_storage(filename);
-    auto writer = rp.backend.open_write(rp.path);
-
     size_t data_bytes = npts * ndims * sizeof(T);
     size_t bytes_written = 2 * sizeof(uint32_t) + data_bytes;
+    auto writer = rp.backend.open_write(rp.path, bytes_written);
 
     int npts_i32 = (int)npts, ndims_i32 = (int)ndims;
     writer->write((char *)&npts_i32, sizeof(int));
@@ -921,7 +927,8 @@ inline size_t save_data_in_base_dimensions(const std::string &filename, T *data,
     if (!*writer)
         throw ANNException("save_data_in_base_dimensions: failed to write to " + filename +
                            " (S3 error or storage unavailable)", -1);
-    writer.reset(); // flush + close
+    rp.backend.finalize_write(*writer);
+    writer.reset();
     return bytes_written;
 }
 

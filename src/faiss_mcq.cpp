@@ -94,8 +94,9 @@ int train_mcq(float* train_data,
     size_t compressed_vec_bytes = storage->code_size;
 
     {
-        FaissBackendIOWriter io_writer(mcq_path); 
+        FaissBackendIOWriter io_writer(mcq_path);
         faiss::write_index(storage.get(), &io_writer);
+        io_writer.close();
     }
     
     // save meta file with all required information. The layout is consumed by
@@ -106,13 +107,15 @@ int train_mcq(float* train_data,
     // so the centroid must be written as a proper bin section (header
     // npts=1, dim=dim followed by `dim` floats), NOT as raw floats.
     auto mcq_meta_path = mcq_path + ".meta";
-    auto writer = open_writer(mcq_meta_path);
+    const size_t meta_size = 4 * sizeof(uint32_t) + static_cast<size_t>(dim) * sizeof(float);
+    auto writer = open_writer(mcq_meta_path, meta_size);
     writer->write((char *)&compressed_vec_bytes, sizeof(uint32_t));
     writer->write((char *)&dim, sizeof(uint32_t));
     uint32_t centroid_npts = 1;
     writer->write((char *)&centroid_npts, sizeof(uint32_t));
     writer->write((char *)&dim, sizeof(uint32_t));
     writer->write((char *)centroid.data(), dim * sizeof(float));
+    finalize_writer(mcq_meta_path, writer);
     diskann::cout << "Saved mcq data to " << mcq_path << std::endl;
 
     return 0;

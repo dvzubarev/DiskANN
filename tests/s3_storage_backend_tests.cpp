@@ -520,17 +520,19 @@ BOOST_AUTO_TEST_CASE(test_s3_to_s3_copy_cross_bucket, * utf::precondition(Requir
 }
 
 // ---------------------------------------------------------------------------
-// 18. open_write to a non-existent bucket should throw (not silently succeed)
+// 18. A write to a non-existent bucket should fail when finalized.
 // ---------------------------------------------------------------------------
-BOOST_AUTO_TEST_CASE(test_open_write_nonexistent_bucket, * utf::precondition(RequireMinio()))
+BOOST_AUTO_TEST_CASE(test_finalize_write_nonexistent_bucket, * utf::precondition(RequireMinio()))
 {
     auto &b = *backend;
 
-    // Create a StoragePath with a bucket that doesn't exist
+    // open_write is lazy: it performs no S3 request until data is finalized.
     diskann::StoragePath bad_path("nonexistent-bucket-12345", "test.bin");
+    auto os = b.open_write(bad_path);
+    os->write("data", 4);
 
-    // open_write should throw because the bucket doesn't exist
-    BOOST_CHECK_THROW(b.open_write(bad_path), diskann::ANNException);
+    // finalize_write propagates errors that a stream destructor cannot throw.
+    BOOST_CHECK_THROW(b.finalize_write(*os), diskann::ANNException);
 }
 
 BOOST_AUTO_TEST_SUITE_END()

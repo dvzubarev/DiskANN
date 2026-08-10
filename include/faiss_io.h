@@ -16,15 +16,24 @@ namespace diskann
 // indexes to S3 or other backends.
 // --------------------------------------------------------------------------
 class FaissBackendIOWriter : public faiss::IOWriter {
+    StorageBackend *backend_;
+    StoragePath path_;
     std::unique_ptr<std::ostream> stream_;
+
+    explicit FaissBackendIOWriter(ResolvedPath rp)
+        : backend_(&rp.backend), path_(std::move(rp.path)), stream_(backend_->open_write(path_))
+    {
+        this->name = "BackendIOWriter";
+    }
 
 public:
     explicit FaissBackendIOWriter(const std::string& outpath)
-        : stream_([&] {
-              auto rp = diskann::resolve_storage(outpath);
-              return rp.backend.open_write(rp.path);
-          }()) {
-        this->name = "BackendIOWriter";
+        : FaissBackendIOWriter(diskann::resolve_storage(outpath)) {}
+
+    void close()
+    {
+        backend_->finalize_write(*stream_);
+        stream_.reset();
     }
 
     size_t operator()(const void* ptr, size_t size, size_t nitems) override {

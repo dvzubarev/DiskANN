@@ -206,8 +206,6 @@ std::tuple<uint32_t, uint32_t, size_t> InMemGraphStore::load_impl(const std::str
 int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size_t num_points,
                                 const size_t num_frozen_points, const uint32_t start)
 {
-    auto pwriter = open_writer(index_path_prefix);
-
     // The first header field (expected_file_size) is now always written as 0
     // and readers must not rely on it; forward-only backends (e.g. S3
     // multipart) cannot seekp back to patch it. index_size is still computed
@@ -219,6 +217,7 @@ int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size
         max_degree = _graph[i].size() > max_degree ? (uint32_t)_graph[i].size() : max_degree;
         index_size += (size_t)(sizeof(uint32_t) * (GK + 1));
     }
+    auto pwriter = open_writer(index_path_prefix, index_size);
 
     const uint64_t zero_size_header = 0;
     pwriter->write((char *)&zero_size_header, sizeof(uint64_t));
@@ -234,6 +233,7 @@ int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size
         pwriter->write((char *)&GK, sizeof(uint32_t));
         pwriter->write((char *)_graph[i].data(), GK * sizeof(uint32_t));
     }
+    finalize_writer(index_path_prefix, pwriter);
     return (int)index_size;
 }
 

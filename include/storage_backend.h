@@ -132,7 +132,9 @@ struct StorageConfig
     std::string s3_secret_key;
 
     // S3 tuning
-    size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB default part size for multipart uploads
+    // Preferred/minimum multipart part size. Writers with a known large
+    // expected size increase it automatically to stay within S3's 10,000-part limit.
+    size_t s3_part_size = 20ULL * 1024 * 1024; // 20 MiB
     size_t s3_multipart_buffers = 5;          // number of async upload buffers
 
     // S3 logging
@@ -240,7 +242,10 @@ public:
     // entire object.
     virtual std::unique_ptr<std::istream> open_read_with_range(
         const StoragePath &path, size_t start, size_t end) = 0;
-    virtual std::unique_ptr<std::ostream> open_write(const StoragePath &path) = 0;
+    virtual std::unique_ptr<std::ostream> open_write(const StoragePath &path, size_t expected_size = 0) = 0;
+    // Explicitly finish a write and propagate errors that cannot safely be
+    // thrown from a stream destructor (for example S3 multipart completion).
+    virtual void finalize_write(std::ostream &stream) = 0;
 
     // --- Bulk operations ---
     // Copy a local file into this backend at `dst`.
@@ -287,7 +292,8 @@ public:
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
     std::unique_ptr<std::istream> open_read_with_range(
         const StoragePath &path, size_t start, size_t end) override;
-    std::unique_ptr<std::ostream> open_write(const StoragePath &path) override;
+    std::unique_ptr<std::ostream> open_write(const StoragePath &path, size_t expected_size = 0) override;
+    void finalize_write(std::ostream &stream) override;
 
     void copy_from_local(const std::string &local_path, const StoragePath &dst) override;
     void put_buffer(const StoragePath &path, const char *data, size_t len) override;
@@ -328,7 +334,8 @@ public:
     std::unique_ptr<std::istream> open_read(const StoragePath &path) override;
     std::unique_ptr<std::istream> open_read_with_range(
         const StoragePath &path, size_t start, size_t end) override;
-    std::unique_ptr<std::ostream> open_write(const StoragePath &path) override;
+    std::unique_ptr<std::ostream> open_write(const StoragePath &path, size_t expected_size = 0) override;
+    void finalize_write(std::ostream &stream) override;
 
     void copy_from_local(const std::string &local_path, const StoragePath &dst) override;
     void put_buffer(const StoragePath &path, const char *data, size_t len) override;

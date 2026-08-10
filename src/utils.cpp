@@ -99,7 +99,6 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
     auto rp = diskann::resolve_storage(inFileName);
     auto readr = rp.backend.open_read(rp.path);
     auto wp = diskann::resolve_storage(outFileName);
-    auto writr = wp.backend.open_write(wp.path);
 
     int npts_s32 = 0, ndims_s32 = 0;
     readr->read((char *)&npts_s32, sizeof(int32_t));
@@ -112,6 +111,8 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
         npts_s32 = points_limit;
     }
 
+    const size_t output_size = 2 * sizeof(int32_t) + static_cast<size_t>(npts_s32) * ndims_s32 * sizeof(float);
+    auto writr = wp.backend.open_write(wp.path, output_size);
     writr->write((char *)&npts_s32, sizeof(int32_t));
     writr->write((char *)&ndims_s32, sizeof(int32_t));
 
@@ -131,6 +132,8 @@ void normalize_data_file(const std::string &inFileName, const std::string &outFi
         block_convert(*writr, *readr, read_buf, cblk_size, ndims);
     }
     delete[] read_buf;
+    wp.backend.finalize_write(*writr);
+    writr.reset();
 
     diskann::cout << "Wrote normalized points to file: " << outFileName << std::endl;
 }

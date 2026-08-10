@@ -1233,6 +1233,19 @@ class S3StreamingIstream : public std::istream
 
 // S3 minimum part size – lower bound for s3_part_size in StorageConfig.
 static constexpr size_t S3_MIN_PART_SIZE = 5ULL * 1024 * 1024; // 5 MiB
+static constexpr size_t S3_MAX_MULTIPART_PARTS = 10000;
+
+static size_t multipart_part_size(const StorageConfig &config, size_t expected_size)
+{
+    if (expected_size == 0)
+        return config.s3_part_size;
+
+    // S3 rejects CompleteMultipartUpload when an object uses more than 10,000
+    // parts. Scale the part size for known-large streaming outputs instead of
+    // discovering that limit only after the entire object has been uploaded.
+    const size_t required = (expected_size + S3_MAX_MULTIPART_PARTS - 1) / S3_MAX_MULTIPART_PARTS;
+    return std::max(config.s3_part_size, std::max(S3_MIN_PART_SIZE, required));
+}
 
 // RAII guard that aborts a multipart upload on destruction unless
 // explicitly dismissed (i.e., after a successful Complete).
@@ -1378,9 +1391,9 @@ static std::string create_multipart_upload(
 class S3MultipartStreamBuf : public std::streambuf
 {
 public:
-    S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path)
+    S3MultipartStreamBuf(S3StorageBackend *backend, const StoragePath &path, size_t expected_size)
         : backend_(backend), path_(path),
-          part_size_(backend->config().s3_part_size),
+          part_size_(multipart_part_size(backend->config(), expected_size)),
           num_buffers_(std::max<size_t>(2, backend->config().s3_multipart_buffers)),
           progress_("S3 multipart upload " + path.key())
     {
@@ -1396,14 +1409,33 @@ public:
     {
         try
         {
-            finalize();
+            close();
         }
         catch (const std::exception &e)
         {
+            // A destructor cannot propagate the failure. Callers handling
+            // valuable output must call S3StorageBackend::finalize_write(),
+            // which invokes close() explicitly and does propagate it.
             diskann::cerr << "S3MultipartStreamBuf::~S3MultipartStreamBuf: "
                           << e.what() << std::endl;
+        }
+    }
+
+    void close()
+    {
+        if (finalized_)
+            return;
+        try
+        {
+            finalize();
+            finalized_ = true;
+        }
+        catch (...)
+        {
             if (guard_)
-                guard_.reset(); // destructor aborts
+                guard_.reset(); // destructor aborts the failed upload
+            finalized_ = true;
+            throw;
         }
     }
 
@@ -1628,6 +1660,7 @@ private:
     std::condition_variable cv_;
     std::vector<std::vector<char>> free_buffers_;
     std::vector<PendingPart> pending_;
+    bool finalized_ = false;
 };
 
 // ===========================================================================
@@ -1637,8 +1670,13 @@ private:
 class S3MultipartOutputStream : public std::ostream
 {
 public:
-    S3MultipartOutputStream(const StoragePath &path, S3StorageBackend *backend)
-        : std::ostream(&buf_), buf_(backend, path) {}
+    S3MultipartOutputStream(const StoragePath &path, S3StorageBackend *backend, size_t expected_size)
+        : std::ostream(&buf_), buf_(backend, path, expected_size) {}
+
+    void close()
+    {
+        buf_.close();
+    }
 
     // Non-copyable, non-movable
     S3MultipartOutputStream(const S3MultipartOutputStream &) = delete;
@@ -1677,26 +1715,17 @@ std::unique_ptr<std::istream> S3StorageBackend::open_read_with_range(
 //                full-content buffering).  Uses multipart upload under the
 //                hood: 5 MiB buffer, uploaded as parts, completed on close.
 // ---------------------------------------------------------------------------
-std::unique_ptr<std::ostream> S3StorageBackend::open_write(const StoragePath &path)
+std::unique_ptr<std::ostream> S3StorageBackend::open_write(const StoragePath &path, size_t expected_size)
 {
-    // Eagerly validate the bucket is reachable. Without this check, writes
-    // to a non-existent or inaccessible bucket silently succeed (data is
-    // buffered in memory) and only fail inside the stream destructor where
-    // the exception is caught and logged — the caller never learns about
-    // the failure.  HeadBucket catches common errors (404 NoSuchBucket,
-    // 403 AccessDenied) before any data is written, so the caller gets an
-    // immediate exception.
-    Aws::S3::Model::HeadBucketRequest req;
-    req.SetBucket(path.bucket());
-    auto outcome = impl_->client->HeadBucket(req);
-    if (!outcome.IsSuccess())
-    {
-        throw diskann::ANNException(
-            format_and_log_s3_error("S3StorageBackend::open_write",
-                                   outcome.GetError(), path.key()),
-            -1);
-    }
-    return std::make_unique<S3MultipartOutputStream>(path, this);
+    return std::make_unique<S3MultipartOutputStream>(path, this, expected_size);
+}
+
+void S3StorageBackend::finalize_write(std::ostream &stream)
+{
+    auto *s3_stream = dynamic_cast<S3MultipartOutputStream *>(&stream);
+    if (s3_stream == nullptr)
+        throw diskann::ANNException("S3StorageBackend::finalize_write: unexpected output stream type", -1);
+    s3_stream->close();
 }
 
 // ---------------------------------------------------------------------------
