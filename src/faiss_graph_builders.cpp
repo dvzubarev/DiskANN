@@ -23,6 +23,7 @@
 
 
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <memory>
 #include <stdexcept>
@@ -207,8 +208,12 @@ std::vector<size_t> current_free_device_memory(const std::vector<int>& device_id
 }
 
 cagra_device_memory_t cagra_device_memory(const cuvs::neighbors::cagra::index_params& params,
-                                          size_t num_points, uint32_t dim, uint32_t data_size)
+                                          size_t num_points, uint32_t dim, uint32_t data_size,
+                                          double knn_headroom_fraction)
 {
+    const auto reserve_knn_scratch = [knn_headroom_fraction](size_t bytes) {
+        return static_cast<size_t>(std::ceil(bytes / (1.0 - knn_headroom_fraction)));
+    };
     cagra_device_memory_t memory;
     const size_t intermediate_degree = params.intermediate_graph_degree;
     memory.optimize = num_points * (sizeof(uint32_t) +
@@ -250,12 +255,13 @@ cagra_device_memory_t cagra_device_memory(const cuvs::neighbors::cagra::index_pa
         const size_t search_io = query_rows *
                                  (static_cast<size_t>(dim) * data_size +
                                   2 * (sizeof(float) + sizeof(int64_t)) * top_k);
-        memory.knn_search = memory.ivfpq_index + search_io;
+        memory.knn_build = reserve_knn_scratch(memory.knn_build);
+        memory.knn_search = reserve_knn_scratch(memory.ivfpq_index + search_io);
         memory.peak = std::max({memory.knn_build, memory.knn_search, memory.optimize});
     } else {
         constexpr size_t nnd_workspace_per_vector = 276 + sizeof(float); // includes L2 norms
-        memory.knn_build = num_points * (static_cast<size_t>(dim) * sizeof(half) +
-                                         nnd_workspace_per_vector);
+        memory.knn_build = reserve_knn_scratch(
+            num_points * (static_cast<size_t>(dim) * sizeof(half) + nnd_workspace_per_vector));
         memory.peak = std::max(memory.knn_build, memory.optimize);
     }
     return memory;
@@ -291,18 +297,23 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
     plan.intermediate_graph_degree = cagra_resolved_intermediate_degree(opts, graph_degree);
     const auto resolved_params = resolve_cagra_index_params(
         opts, plan.local_num_points, dim, graph_degree, plan.intermediate_graph_degree);
-    const auto memory = cagra_device_memory(resolved_params, plan.local_num_points, dim, data_size);
+    const auto memory = cagra_device_memory(resolved_params, plan.local_num_points, dim, data_size,
+                                            plan.device_headroom_fraction);
     plan.device_ram_bytes.assign(used_devices, memory.peak);
+    const std::string headroom_suffix = " (including " +
+        std::to_string(plan.device_headroom_fraction * 100.0) + "% KNN scratch reserve)";
     plan.device_memory_components = {{opts.graph_cagra_build_type == "ivfpq"
                                           ? "compressed IVF-PQ index"
                                           : "resident dataset",
                                       memory.ivfpq_index},
                                      {opts.graph_cagra_build_type == "ivfpq"
-                                          ? "IVF-PQ training/build phase"
-                                          : "NN-descent KNN-build phase",
+                                          ? "IVF-PQ training/build phase" + headroom_suffix
+                                          : "NN-descent KNN-build phase" + headroom_suffix,
                                       memory.knn_build},
-                                     {"IVF-PQ index + batched-search phase", memory.knn_search},
-                                     {"CAGRA pruning/optimization phase", memory.optimize}};
+                                     {"IVF-PQ index + batched-search phase" + headroom_suffix,
+                                      memory.knn_search},
+                                     {"CAGRA pruning/optimization phase (no KNN scratch reserve)",
+                                      memory.optimize}};
 
     const double host_dataset = static_cast<double>(num_points) * dim * data_size;
     const double final_graph = static_cast<double>(num_points) * graph_degree * sizeof(uint32_t) *
@@ -323,9 +334,10 @@ bool index_memory_usage_t::fits_in_device_memory() const
     if (device_ram_bytes.size() != free_device_ram_bytes.size())
         return false;
     for (size_t i = 0; i < device_ram_bytes.size(); ++i) {
-        const size_t usable = static_cast<size_t>(free_device_ram_bytes[i] *
-                                                  (1.0 - device_headroom_fraction));
-        if (device_ram_bytes[i] > usable)
+        // KNN-stage scratch has already been included in device_ram_bytes.
+        // Do not reserve it again from the whole GPU, particularly when the
+        // pruning/optimization phase determines the peak.
+        if (device_ram_bytes[i] > free_device_ram_bytes[i])
             return false;
     }
     return true;
@@ -353,13 +365,16 @@ void index_memory_usage_t::log_device_memory_plan(const std::string& prefix,
     }
     diskann::cout << prefix << "   peak phase: " << largest_phase << " = "
                   << largest_phase_bytes / gib << " GiB" << std::endl;
+    diskann::cout << prefix << "   KNN-stage scratch reserve="
+                  << device_headroom_fraction * 100.0
+                  << "% (not applied to pruning/optimization)" << std::endl;
     for (size_t rank = 0; rank < device_ram_bytes.size(); ++rank) {
-        const double usable = free_device_ram_bytes[rank] * (1.0 - device_headroom_fraction);
         diskann::cout << prefix << "   GPU rank " << rank << ": estimated peak="
                       << device_ram_bytes[rank] / gib << " GiB, " << available_memory_label << "="
-                      << free_device_ram_bytes[rank] / gib << " GiB, usable after "
-                      << device_headroom_fraction * 100.0 << "% headroom=" << usable / gib
-                      << " GiB -> " << (device_ram_bytes[rank] <= usable ? "fits" : "DOES NOT FIT")
+                      << free_device_ram_bytes[rank] / gib << " GiB -> "
+                      << (device_ram_bytes[rank] <= free_device_ram_bytes[rank]
+                              ? "fits"
+                              : "DOES NOT FIT")
                       << std::endl;
     }
 }
@@ -452,16 +467,6 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
 
     const auto memory_plan =
         make_cagra_memory_plan(opts, num_vecs, dim, sizeof(T), params.max_degree);
-    // const index_memory_usage_t memory_usage{memory_plan.host_ram_bytes, memory_plan.device_ram_bytes,
-    //                                         memory_plan.available_device_ram_bytes,
-    //                                         memory_plan.device_memory_components,
-    //                                         memory_plan.device_headroom_fraction,
-    //                                         memory_plan.intermediate_graph_degree};
-    // if (!memory_usage.fits_in_device_memory()) {
-    //     memory_usage.log_device_memory_plan("Cagra:");
-    //     throw std::runtime_error("FaissIndexBuilding:cagra: selected shard exceeds the configured GPU memory budget");
-    // }
-
     // Planning remains based on caller-supplied, stable budgets. At execution
     // time additionally reject a server whose selected GPUs do not currently
     // have enough free memory for that same plan.
