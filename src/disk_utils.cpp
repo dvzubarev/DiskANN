@@ -1093,7 +1093,7 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
-                        const blocks_mapping_t& block_mapping, const std::string& center_vecs_path)
+                        const blocks_mapping_t& block_mapping)
 {
     uint32_t npts, ndims;
 
@@ -1120,9 +1120,6 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
-    size_t starter_centrs_num = 0, vec_dim;
-    if (file_exists(center_vecs_path))
-        get_bin_metadata(center_vecs_path, starter_centrs_num, vec_dim);
 
 
     // defaults::SECTOR_LEN buffer for each sector
@@ -1145,6 +1142,8 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back(nnodes_per_sector);
     output_file_meta.push_back(graph.num_frozen_points());
     output_file_meta.push_back(vamana_frozen_loc);
+    //Keep for compatibility
+    size_t starter_centrs_num = 0;
     output_file_meta.push_back(starter_centrs_num);
     auto append_reorder_data=false;
     output_file_meta.push_back((uint64_t)append_reorder_data);
@@ -1201,7 +1200,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
-                        const std::string reorder_data_file, const std::string& center_vecs_path)
+                        const std::string reorder_data_file)
 {
     uint32_t npts, ndims;
 
@@ -1256,10 +1255,6 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "max_node_len: " << max_node_len << "B" << std::endl;
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
-    size_t starter_centrs_num = 0, vec_dim;
-    if (file_exists(center_vecs_path))
-        get_bin_metadata(center_vecs_path, starter_centrs_num, vec_dim);
-
 
     // defaults::SECTOR_LEN buffer for each sector
     std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
@@ -1288,6 +1283,8 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     output_file_meta.push_back(nnodes_per_sector);
     output_file_meta.push_back(vamana_frozen_num);
     output_file_meta.push_back(vamana_frozen_loc);
+    //Keep for compatibility
+    size_t starter_centrs_num = 0;
     output_file_meta.push_back(starter_centrs_num);
     output_file_meta.push_back((uint64_t)append_reorder_data);
     if (append_reorder_data)
@@ -1717,9 +1714,9 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
                                                                              calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
                 diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
 
-                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping, center_vecs_path);
+                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping);
             }else{
-                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "", center_vecs_path);
+                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "");
             }
         }
         else
@@ -1791,21 +1788,17 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
 template DISKANN_DLLEXPORT void create_disk_layout<int8_t>(const fbin_file_t& data_file,
                                                            const std::string mem_index_file,
                                                            const std::string output_file,
-                                                           const std::string reorder_data_file,
-                                                           const std::string& center_vecs_path);
+                                                           const std::string reorder_data_file);
 template DISKANN_DLLEXPORT void create_disk_layout<uint8_t>(const fbin_file_t& data_file,
                                                             const std::string mem_index_file,
                                                             const std::string output_file,
-                                                            const std::string reorder_data_file,
-                                                            const std::string& center_vecs_path);
+                                                            const std::string reorder_data_file);
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
-                                                          const std::string reorder_data_file,
-                                                          const std::string& center_vecs_path);
+                                                          const std::string reorder_data_file);
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
-                                                          const blocks_mapping_t& block_mapping,
-                                                          const std::string& center_vecs_path);
+                                                          const blocks_mapping_t& block_mapping);
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,
                                                        uint64_t warmup_dim, uint64_t warmup_aligned_dim);

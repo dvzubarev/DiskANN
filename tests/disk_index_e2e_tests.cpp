@@ -717,7 +717,6 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         diskann::index_artifacts_t a;
         a.output_prefix = create_disc_layout_dir;
         a.base_path = paths.base_file;
-        a.set_input(diskann::Artifact::train_starters, train_starters_dir); // read starter vecs from step 2
         // The mem index comes from partition_merge (partitioned) or build_graph (non-partitioned).
         if (cfg.partitioned)
             a.set_input(diskann::Artifact::partition_merge, partition_merge_dir);

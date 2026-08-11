@@ -124,12 +124,10 @@ DISKANN_DLLEXPORT int build_disk_index(const index_artifacts_t &artifacts,
 template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,
                                           const std::string output_file,
-                                          const std::string reorder_data_file = std::string(""),
-                                          const std::string& center_vecs_path = std::string(""));
+                                          const std::string reorder_data_file = std::string(""));
 template <typename T>
 DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file,
                                           const std::string output_file,
-                                          const blocks_mapping_t& block_mapping,
-                                          const std::string& center_vecs_path = std::string(""));
+                                          const blocks_mapping_t& block_mapping);
 
 } // namespace diskann

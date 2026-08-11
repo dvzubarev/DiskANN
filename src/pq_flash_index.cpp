@@ -1182,14 +1182,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
                       << ". Will not output it at search time." << std::endl;
     }
 
+    //It is only for compatibility here
     READ_U64(index_metadata, this->_starters_num);
-    if (this->_starters_num > 0){
-        diskann::cout<< this->_starters_num << " starters points are indexed along with data."<< std::endl;
-        _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
-        auto starters_graph_file = _artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
-        _pstarters_graph->load(starters_graph_file, _starters_num);
-    }
-
 
     READ_U64(index_metadata, this->_reorder_data_exists);
     if (this->_reorder_data_exists)
@@ -1244,6 +1238,17 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     this->_max_nthreads = num_threads;
 
 #endif
+
+    auto starter_center_path = _artifacts.resolve(Artifact::train_starters) + "_starters.bin";
+    if (file_exists(starter_center_path)){
+        size_t starter_centrs_num, strtr_dim;
+        get_bin_metadata(starter_center_path, this->_starters_num, strtr_dim);
+        diskann::cout<< this->_starters_num << " starters points are indexed along with data."<< std::endl;
+        _pstarters_graph = InMemGraphStore(_starters_num, _max_degree);
+        auto starters_graph_file = _artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
+        _pstarters_graph->load(starters_graph_file, _starters_num);
+    }
+
 
     // Medoids and centroids are produced by the partitioned build pipeline.
     // The MERGE stage leaves both at the partition_merge prefix; the
