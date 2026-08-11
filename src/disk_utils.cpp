@@ -1731,9 +1731,9 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         std::string dst_medoids = layout_prefix + "_medoids.bin";
         std::string dst_centroids = layout_prefix + "_centroids.bin";
         if (medoids_path != dst_medoids && file_exists(medoids_path))
-            rename_file(medoids_path, dst_medoids);
+            copy_file(medoids_path, dst_medoids);
         if (centroids_path != dst_centroids && file_exists(centroids_path))
-            rename_file(centroids_path, dst_centroids);
+            copy_file(centroids_path, dst_centroids);
     }
 
     if (extra_opts.generate_sample_from_base) {

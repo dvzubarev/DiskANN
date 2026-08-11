@@ -728,12 +728,12 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
 
         if (cfg.partitioned)
         {
-            // CREATE_DISC_LAYOUT owns medoids and centroids: both moved from
+            // CREATE_DISC_LAYOUT owns medoids and centroids: both copied from
             // partition_merge to the create_disc_layout prefix.
             BOOST_TEST(diskann::file_exists(create_disc_layout_dir + "_medoids.bin"));
             BOOST_TEST(diskann::file_exists(create_disc_layout_dir + "_centroids.bin"));
-            BOOST_TEST(!diskann::file_exists(partition_merge_dir + "_medoids.bin"));
-            BOOST_TEST(!diskann::file_exists(partition_merge_dir + "_centroids.bin"));
+            BOOST_TEST(diskann::file_exists(partition_merge_dir + "_medoids.bin"));
+            BOOST_TEST(diskann::file_exists(partition_merge_dir + "_centroids.bin"));
         }
 
         // The in-memory graph data sidecar is never created for disk builds;
