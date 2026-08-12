@@ -273,10 +273,12 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     std::unique_ptr<faiss::IndexFlatCodes> _faiss_storage;
     //centroid for queries vectors
     std::unique_ptr<float[]> _faiss_centroid;
-    //unpacked aligned codes
-    std::vector<std::uint16_t> _faiss_codes;
-    //unpacked norms
-    std::vector<std::uint8_t> _faiss_norms;
+    // Unpacked aligned codes. Only one buffer is allocated, according to the
+    // number of bits used by each additive-quantizer stage.
+    std::unique_ptr<std::uint8_t[]> _faiss_codes8;
+    std::unique_ptr<std::uint16_t[]> _faiss_codes16;
+    // Unpacked norms
+    std::unique_ptr<std::uint8_t[]> _faiss_norms;
 
     //Compressed data
     std::shared_ptr<AbstractDataStore<CT>> _compressed_data;

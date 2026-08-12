@@ -1610,6 +1610,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *
 
 template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::unpack_faiss_codes(){
+    // The packed codes are released after a successful unpack, so subsequent
+    // calls have nothing to do.
+    if (_faiss_norms){
+        return;
+    }
 
     size_t M, nbits;
     if (faiss::IndexAdditiveQuantizer const* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(_faiss_storage.get())){
@@ -1632,25 +1637,52 @@ void PQFlashIndex<T, CT, LabelT>::unpack_faiss_codes(){
     }
 
     assert(_faiss_storage);
-    auto n = _faiss_storage->ntotal;
-    // number of all bytes
-    auto nb = _faiss_storage->codes.size();
-    // bytes per encoded vector
-    auto cs = _faiss_storage->code_size;
-    uint8_t* codes = _faiss_storage->codes.data();
-    _faiss_codes.resize(n*M);
-    _faiss_norms.resize(n);
-    for (int i = 0; i < n; ++i){
-        const uint8_t* code =  codes + i * cs;
-        faiss::BitstringReader bs(code, cs);
-        for (int m = 0; m < M; m++) {
-            uint16_t idx = bs.read(nbits);
-            _faiss_codes[i*M + m] = idx;
+    const size_t n = static_cast<size_t>(_faiss_storage->ntotal);
+    const size_t cs = _faiss_storage->code_size;
+    const uint8_t* codes = _faiss_storage->codes.data();
+
+    if (M != 0 && n > std::numeric_limits<size_t>::max() / M){
+        throw ANNException("Too many faiss codes to unpack", -1);
+    }
+    const size_t code_count = n * M;
+    _faiss_norms = std::make_unique_for_overwrite<uint8_t[]>(n);
+
+    // Keep the common <= 8-bit case at one byte per stage. At 1B vectors this
+    // saves M GB compared with storing every stage in a uint16_t.
+    if (nbits <= 8){
+        _faiss_codes16.reset();
+        _faiss_codes8 = std::make_unique_for_overwrite<uint8_t[]>(code_count);
+        uint8_t* unpacked_codes = _faiss_codes8.get();
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i){
+            faiss::BitstringReader bs(codes + i * cs, cs);
+            const size_t offset = i * M;
+            for (size_t m = 0; m < M; ++m){
+                unpacked_codes[offset + m] = static_cast<uint8_t>(bs.read(nbits));
+            }
+            _faiss_norms[i] = static_cast<uint8_t>(bs.read(8));
         }
-        uint8_t norm_i = bs.read(8);
-        _faiss_norms[i] = norm_i;
+    }else{
+        _faiss_codes8.reset();
+        _faiss_codes16 = std::make_unique_for_overwrite<uint16_t[]>(code_count);
+        uint16_t* unpacked_codes = _faiss_codes16.get();
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < n; ++i){
+            faiss::BitstringReader bs(codes + i * cs, cs);
+            const size_t offset = i * M;
+            for (size_t m = 0; m < M; ++m){
+                unpacked_codes[offset + m] = static_cast<uint16_t>(bs.read(nbits));
+            }
+            _faiss_norms[i] = static_cast<uint8_t>(bs.read(8));
+        }
     }
 
+    // Batched search still needs the additive quantizer and its codebooks to
+    // compute LUTs, but all per-vector data now lives in the unpacked buffers.
+    // Replacing the MaybeOwnedVector (rather than clear()) guarantees that an
+    // owned allocation is returned to the allocator and also releases a view's
+    // owner if Faiss adds mmap support for flat codes in the future.
+    _faiss_storage->codes = faiss::MaybeOwnedVector<uint8_t>();
 }
 
 
@@ -1676,7 +1708,8 @@ float dist_from_LUT_unpack_codes(faiss::AdditiveQuantizer* aq, const uint8_t* co
     return norm - 2 * accu;
 }
 
-float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint16_t* code, uint8_t norm_i, const float* code_lut){
+template <typename CodeT>
+float dist_from_LUT(faiss::AdditiveQuantizer* aq, const CodeT* code, uint8_t norm_i, const float* code_lut){
     //calc IP
     float accu = 0;
     const auto nbit = aq->nbits[0];
@@ -1745,7 +1778,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
         float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
         const float* LUT = extra_args.LUT.data();
 
-        if (_faiss_codes.empty() || _faiss_norms.empty()){
+        if (!_faiss_norms){
             //codes are not unpacked
             dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
                 faiss::AdditiveQuantizer* aq = iaq->aq;
@@ -1755,17 +1788,25 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
                     *(dists_out + i) =  norm_q + partial_dist;
                 }
             };
-        } else
+        } else if (_faiss_codes8){
             dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
                 faiss::AdditiveQuantizer* aq = iaq->aq;
                 for (int i = 0; i < n_ids; ++i){
-                    const uint16_t* code = _faiss_codes.data() + ids[i] * aq->M;
-                    uint8_t norm = _faiss_norms[ids[i]];
-
-                    float partial_dist = dist_from_LUT(aq, code, norm, LUT);
-                    *(dists_out + i) =  norm_q + partial_dist;
+                    const uint8_t* code = _faiss_codes8.get() + ids[i] * aq->M;
+                    float partial_dist = dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
+                    *(dists_out + i) = norm_q + partial_dist;
                 }
             };
+        } else {
+            dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
+                faiss::AdditiveQuantizer* aq = iaq->aq;
+                for (int i = 0; i < n_ids; ++i){
+                    const uint16_t* code = _faiss_codes16.get() + ids[i] * aq->M;
+                    float partial_dist = dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
+                    *(dists_out + i) = norm_q + partial_dist;
+                }
+            };
+        }
     }else{
         throw ANNException("Unsupported faiss storage type when LUT was provided", -1);
     }

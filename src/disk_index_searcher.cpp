@@ -603,14 +603,14 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
     if (opts_.batch_size > 1)
     {
-        faiss::IndexFlatCodes *storage = flash_index_->get_faiss_storage();
-        BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
-                                        query_aligned_dim_, stats.get());
-
         if (opts_.unpack_faiss_codes)
         {
             flash_index_->unpack_faiss_codes();
         }
+
+        faiss::IndexFlatCodes *storage = flash_index_->get_faiss_storage();
+        BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
+                                        query_aligned_dim_, stats.get());
 
         // Do not add preparation time to the total time
         s = std::chrono::high_resolution_clock::now();
