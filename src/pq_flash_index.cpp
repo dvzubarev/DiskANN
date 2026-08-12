@@ -12,6 +12,7 @@
 #include "faiss_io.h"
 
 #include <faiss/index_io.h>
+#include <faiss/impl/mapped_io.h>
 #include <faiss/IndexNeuralNetCodec.h>
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/utils/distances.h>
@@ -874,10 +875,16 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     this->_aligned_dim = ROUND_UP(this->_data_dim, 8);
 
     if (file_exists(faiss_mcq_meta_file)){
-        //we use faiss index for compressed vectors
-        FaissBackendIOReader reader(compressed_filepath);
-        std::unique_ptr<faiss::Index> index;
-        index.reset(faiss::read_index(&reader));
+        // Materialize remote objects in the local cache, then let Faiss expose
+        // MaybeOwnedVector fields (including flat codes) as zero-copy mmap
+        // views. This avoids allocating a second packed copy before unpacking.
+        auto compressed_rp = diskann::resolve_storage(compressed_filepath);
+        const std::string local_compressed_path =
+            compressed_rp.backend.ensure_local(compressed_rp.path);
+        auto mapping = std::make_shared<faiss::MmappedFileMappingOwner>(
+            local_compressed_path);
+        faiss::MappedFileIOReader reader(mapping);
+        std::unique_ptr<faiss::Index> index(faiss::read_index(&reader));
         if (faiss::IndexFlatCodes* flat_codes_index = dynamic_cast<faiss::IndexFlatCodes*>(index.get())) {
             this->_faiss_storage.reset(flat_codes_index);
             this->_num_points = _faiss_storage->ntotal;
