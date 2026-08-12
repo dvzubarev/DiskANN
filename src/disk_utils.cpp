@@ -369,11 +369,22 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
     // header field (expected_file_size) is now always written as 0 and must
     // not be relied upon; read and discard it to advance past the header.
     std::vector<std::unique_ptr<std::istream>> vamana_readers(nshards);
+    auto read_exact = [&vamana_names](std::istream &reader, void *dst, size_t bytes, size_t shard,
+                                      const char *what) {
+        reader.read(static_cast<char *>(dst), static_cast<std::streamsize>(bytes));
+        if (!reader)
+        {
+            std::stringstream message;
+            message << "Failed to read " << what << " from shard #" << shard << " (" << vamana_names[shard]
+                    << "): expected " << bytes << " bytes, got " << reader.gcount();
+            throw diskann::ANNException(message.str(), -1);
+        }
+    };
     for (size_t i = 0; i < nshards; i++)
     {
         vamana_readers[i] = diskann::open_reader(vamana_names[i]);
         uint64_t expected_file_size;
-        vamana_readers[i]->read((char *)&expected_file_size, sizeof(uint64_t));
+        read_exact(*vamana_readers[i], &expected_file_size, sizeof(uint64_t), i, "index size header");
     }
 
     size_t vamana_metadata_size =
@@ -395,10 +406,10 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
     uint32_t output_width = max_degree;
     uint32_t max_input_width = 0;
     // read width from each vamana to advance buffer by sizeof(uint32_t) bytes
-    for (auto &reader : vamana_readers)
+    for (size_t shard = 0; shard < nshards; ++shard)
     {
         uint32_t input_width;
-        reader->read((char *)&input_width, sizeof(uint32_t));
+        read_exact(*vamana_readers[shard], &input_width, sizeof(uint32_t), shard, "index width");
         max_input_width = input_width > max_input_width ? input_width : max_input_width;
     }
 
@@ -419,9 +430,12 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
     {
         uint32_t medoid;
         // read medoid
-        vamana_readers[shard]->read((char *)&medoid, sizeof(uint32_t));
-        vamana_readers[shard]->read((char *)&vamana_index_frozen, sizeof(uint64_t));
-        assert(vamana_index_frozen == false);
+        read_exact(*vamana_readers[shard], &medoid, sizeof(uint32_t), shard, "medoid");
+        read_exact(*vamana_readers[shard], &vamana_index_frozen, sizeof(uint64_t), shard, "frozen-point count");
+        if (vamana_index_frozen != 0)
+            throw diskann::ANNException("Merging shard indices with frozen points is not supported", -1);
+        if (medoid >= idmaps[shard].size())
+            throw diskann::ANNException("Invalid medoid in shard #" + std::to_string(shard), -1);
         // rename medoid
         medoid = idmaps[shard][medoid];
 
@@ -467,20 +481,23 @@ int merge_shards(const std::vector<std::string> &vamana_names, const std::string
                 nhood_set[p] = 0;
             final_nhood.clear();
         }
-        // read from shard_id stream
-        vamana_readers[shard_id]->read((char *)&shard_nnbrs, sizeof(uint32_t));
-
-        if (shard_nnbrs == 0)
-        {
-            diskann::cout << "WARNING: shard #" << shard_id << ", node_id " << node_id << " has 0 nbrs" << std::endl;
-        }
+        read_exact(*vamana_readers[shard_id], &shard_nnbrs, sizeof(uint32_t), shard_id, "node degree");
+        if (shard_nnbrs > max_input_width)
+            throw diskann::ANNException("Invalid degree " + std::to_string(shard_nnbrs) + " in shard #" +
+                                            std::to_string(shard_id) + " for node " + std::to_string(node_id),
+                                        -1);
 
         std::vector<uint32_t> shard_nhood(shard_nnbrs);
         if (shard_nnbrs > 0)
-            vamana_readers[shard_id]->read((char *)shard_nhood.data(), shard_nnbrs * sizeof(uint32_t));
+            read_exact(*vamana_readers[shard_id], shard_nhood.data(), shard_nnbrs * sizeof(uint32_t), shard_id,
+                       "node neighborhood");
         // rename nodes
         for (uint64_t j = 0; j < shard_nnbrs; j++)
         {
+            if (shard_nhood[j] >= idmaps[shard_id].size())
+                throw diskann::ANNException("Invalid neighbor id in shard #" + std::to_string(shard_id) +
+                                                " for node " + std::to_string(node_id),
+                                            -1);
             if (nhood_set[idmaps[shard_id][shard_nhood[j]]] == 0)
             {
                 nhood_set[idmaps[shard_id][shard_nhood[j]]] = 1;

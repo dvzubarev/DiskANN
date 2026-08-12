@@ -460,11 +460,34 @@ static std::string format_and_log_s3_error(const std::string &operation, const E
     oss << operation;
     if (!key.empty())
         oss << " (key: " << key << ")";
-    oss << ": [" << static_cast<int>(err.GetResponseCode()) << "] ";
-    auto excName = err.GetExceptionName();
-    if (!excName.empty())
-        oss << excName << ": ";
-    oss << err.GetMessage();
+    oss << ": http_status=" << static_cast<int>(err.GetResponseCode());
+    const auto &exception_name = err.GetExceptionName();
+    if (!exception_name.empty())
+        oss << ", exception=" << exception_name;
+    if (!err.GetMessage().empty())
+        oss << ", message=" << err.GetMessage();
+    oss << ", retryable=" << (err.ShouldRetry() ? "yes" : "no")
+        << ", throttling=" << (err.ShouldThrottle() ? "yes" : "no");
+    if (!err.GetRequestId().empty())
+        oss << ", request_id=" << err.GetRequestId();
+    if (!err.GetRemoteHostIpAddress().empty())
+        oss << ", remote_ip=" << err.GetRemoteHostIpAddress();
+
+    // These response headers are useful when correlating failures with S3 or
+    // an intermediate proxy. Do not dump every header: some S3-compatible
+    // services may return cookies or other sensitive values.
+    const auto &headers = err.GetResponseHeaders();
+    const auto append_header = [&oss, &headers](const char *name, const char *label) {
+        const auto header = headers.find(name);
+        if (header != headers.end() && !header->second.empty())
+            oss << ", " << label << "=" << header->second;
+    };
+    append_header("x-amz-request-id", "x_amz_request_id");
+    append_header("x-amz-id-2", "x_amz_id_2");
+    append_header("date", "response_date");
+    append_header("server", "server");
+    append_header("via", "via");
+
     diskann::cerr << oss.str() << std::endl;
     return oss.str();
 }
@@ -1177,25 +1200,13 @@ class S3StreamingIstream : public std::istream
                 std::string err;
                 if (!ok)
                 {
-                    std::ostringstream oss;
-                    // Include HTTP status code when available.
-                    {
-                        std::lock_guard<std::mutex> lk(ring->mtx);
-                        if (ring->http_status != 0)
-                            oss << "[" << ring->http_status << "] ";
-                    }
-                    auto s3err = outcome.GetError();
-                    auto excName = s3err.GetExceptionName();
-                    if (!excName.empty())
-                        oss << excName << ": ";
-                    oss << s3err.GetMessage();
-                    err = oss.str();
-                    // Log the error here because std::istream::read() swallows
-                    // exceptions from underflow() and only sets failbit, so the
-                    // caller never sees this detailed message.
-                    diskann::cerr << "S3 GET s3://" << req.GetBucket() << "/"
-                                  << req.GetKey() << " failed: " << err
-                                  << std::endl;
+                    // Log here because std::istream::read() swallows exceptions
+                    // from underflow() and only sets failbit. Include the AWS
+                    // request IDs, resolved host, retry classification, and
+                    // selected proxy/S3 response headers for diagnosis.
+                    const std::string uri = "s3://" + std::string(req.GetBucket().c_str()) + "/" +
+                                            std::string(req.GetKey().c_str());
+                    err = format_and_log_s3_error("S3 GET " + uri + " failed", outcome.GetError());
                 }
                 ring->close(ok, std::move(err));
                 // outcome destroyed here -> ResponseStream -> DefaultUnderlyingStream
