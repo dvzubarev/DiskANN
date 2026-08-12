@@ -1,6 +1,8 @@
 #include "mem_utils.h"
+#include "storage_backend.h"
 
-
+#include <cerrno>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <memory>
@@ -57,33 +59,31 @@ float cached_pages_percentage(const std::string& path){
 }
 
 void drop_page_cache(const std::string& path){
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd <= 0) {
-        std::cerr << "Failed to open: "<< path << std::endl;
+    // File readers operate on the backend-resolved local path. Use that same
+    // path here instead of passing a possibly logical/relative path to open(2).
+    const std::string local_path = ensure_local_path(path);
+    int fd = open(local_path.c_str(), O_RDONLY);
+    if (fd == -1) {
+        const int error = errno;
+        std::cerr << "Failed to open " << local_path << ": " << std::strerror(error)
+                  << " (errno=" << error << ")" << std::endl;
+        return;
     }
-    //sync file to disk
-    auto ret = fdatasync(fd);
-    if(ret == -1){
-        std::cerr<<"Failed to fdatasync, errno="<<errno<<std::endl;
+
+    // Dirty pages are not guaranteed to be discarded by POSIX_FADV_DONTNEED.
+    if (fdatasync(fd) == -1) {
+        const int error = errno;
+        std::cerr << "Failed to fdatasync " << local_path << ": " << std::strerror(error)
+                  << " (errno=" << error << ")" << std::endl;
         close(fd);
         return;
     }
 
-
-
-    struct stat sb;
-    if (fstat(fd, &sb) != 0) {
-        std::cerr << "Failed to fstat: "<<path << std::endl;
-        close(fd);
-        return;
-    }
-    size_t fileSize = sb.st_size;
-
-
-    ret = posix_fadvise(fd, 0, fileSize, POSIX_FADV_DONTNEED);
-    if(ret){
-        std::cerr<<"failed to posix_fadvise, code="<<ret<<std::endl;
-        return;
+    // A zero length applies the advice from offset zero through end-of-file.
+    const int ret = posix_fadvise(fd, 0, 0, POSIX_FADV_DONTNEED);
+    if (ret != 0) {
+        std::cerr << "Failed to posix_fadvise " << local_path << ": " << std::strerror(ret)
+                  << " (code=" << ret << ")" << std::endl;
     }
 
     close(fd);
