@@ -70,6 +70,10 @@ PQFlashIndex<T, CT, LabelT>::PQFlashIndex(std::shared_ptr<AlignedFileReader> &fi
 
 template <typename T, typename CT, typename LabelT> PQFlashIndex<T, CT, LabelT>::~PQFlashIndex()
 {
+#ifndef _WINDOWS
+    // Drain and stop io_uring before scratch/cache and legacy reader teardown.
+    _priority_io.reset();
+#endif
 #ifndef EXEC_ENV_OLS
     if (data != nullptr)
     {
@@ -114,6 +118,11 @@ template <typename T, typename CT, typename LabelT> PQFlashIndex<T, CT, LabelT>:
 
 template <typename T, typename CT, typename LabelT> inline uint64_t PQFlashIndex<T, CT, LabelT>::get_node_sector(uint64_t node_id)
 {
+    if (_separate_graph_vectors)
+    {
+        const uint64_t position = _position_by_id ? _position_by_id[node_id] : node_id;
+        return 1 + position / _graph_nodes_per_block;
+    }
     if (this->_idx2block_map) {
         //the first sector is meta.
         return 1 + this->_idx2block_map[node_id];
@@ -125,12 +134,17 @@ template <typename T, typename CT, typename LabelT> inline uint64_t PQFlashIndex
 template <typename T, typename CT, typename LabelT>
 inline char *PQFlashIndex<T, CT, LabelT>::offset_to_node(char *sector_buf, uint64_t node_id)
 {
+    if (_separate_graph_vectors)
+    {
+        const uint64_t position = _position_by_id ? _position_by_id[node_id] : node_id;
+        return sector_buf + (position % _graph_nodes_per_block) * _graph_record_bytes;
+    }
     return sector_buf + (_nnodes_per_sector == 0 ? 0 : (node_id % _nnodes_per_sector) * _max_node_len);
 }
 
 template <typename T, typename CT, typename LabelT> inline uint32_t *PQFlashIndex<T, CT, LabelT>::offset_to_node_nhood(char *node_buf)
 {
-    return (unsigned *)(node_buf + _disk_bytes_per_point);
+    return reinterpret_cast<uint32_t *>(node_buf + (_separate_graph_vectors ? 0 : _disk_bytes_per_point));
 }
 
 template <typename T, typename CT, typename LabelT> inline T *PQFlashIndex<T, CT, LabelT>::offset_to_node_coords(char *node_buf)
@@ -170,8 +184,11 @@ std::vector<bool> PQFlashIndex<T, CT, LabelT>::read_nodes(const std::vector<uint
     std::vector<bool> retval(node_ids.size(), true);
 
     char *buf = nullptr;
-    auto num_sectors = _nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
-    alloc_aligned((void **)&buf, node_ids.size() * num_sectors * defaults::SECTOR_LEN, defaults::SECTOR_LEN);
+    const uint64_t read_alignment = _separate_graph_vectors ? _graph_block_size : defaults::SECTOR_LEN;
+    const uint64_t read_bytes = _separate_graph_vectors
+        ? _graph_block_size
+        : (_nnodes_per_sector > 0 ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN)) * defaults::SECTOR_LEN;
+    alloc_aligned((void **)&buf, node_ids.size() * read_bytes, read_alignment);
 
     // create read requests
     for (size_t i = 0; i < node_ids.size(); ++i)
@@ -179,9 +196,9 @@ std::vector<bool> PQFlashIndex<T, CT, LabelT>::read_nodes(const std::vector<uint
         auto node_id = node_ids[i];
 
         AlignedRead read;
-        read.len = num_sectors * defaults::SECTOR_LEN;
-        read.buf = buf + i * num_sectors * defaults::SECTOR_LEN;
-        read.offset = get_node_sector(node_id) * defaults::SECTOR_LEN;
+        read.len = read_bytes;
+        read.buf = buf + i * read_bytes;
+        read.offset = get_node_sector(node_id) * read_alignment;
         read_reqs.push_back(read);
     }
 
@@ -205,7 +222,7 @@ std::vector<bool> PQFlashIndex<T, CT, LabelT>::read_nodes(const std::vector<uint
 
         char *node_buf = offset_to_node((char *)read_reqs[i].buf, node_ids[i]);
 
-        if (coord_buffers[i] != nullptr)
+        if (coord_buffers[i] != nullptr && !_separate_graph_vectors)
         {
             T *node_coords = offset_to_node_coords(node_buf);
             memcpy(coord_buffers[i], node_coords, _disk_bytes_per_point);
@@ -234,10 +251,14 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
     _nhood_cache_buf = new uint32_t[num_cached_nodes * (_max_degree + 1)];
     memset(_nhood_cache_buf, 0, num_cached_nodes * (_max_degree + 1));
 
-    // Allocate space for coordinate cache
-    size_t coord_cache_buf_len = num_cached_nodes * _aligned_dim;
-    diskann::alloc_aligned((void **)&_coord_cache_buf, coord_cache_buf_len * sizeof(T), 8 * sizeof(T));
-    memset(_coord_cache_buf, 0, coord_cache_buf_len * sizeof(T));
+    // Separate layouts cache graph neighborhoods only. Exact vectors remain
+    // asynchronous primary data and are never preloaded with the graph cache.
+    if (!_separate_graph_vectors)
+    {
+        size_t coord_cache_buf_len = num_cached_nodes * _aligned_dim;
+        diskann::alloc_aligned((void **)&_coord_cache_buf, coord_cache_buf_len * sizeof(T), 8 * sizeof(T));
+        memset(_coord_cache_buf, 0, coord_cache_buf_len * sizeof(T));
+    }
 
     size_t BLOCK_SIZE = 8;
     size_t num_blocks = DIV_ROUND_UP(num_cached_nodes, BLOCK_SIZE);
@@ -253,7 +274,7 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
         for (size_t node_idx = start_idx; node_idx < end_idx; node_idx++)
         {
             nodes_to_read.push_back(node_list[node_idx]);
-            coord_buffers.push_back(_coord_cache_buf + node_idx * _aligned_dim);
+            coord_buffers.push_back(_separate_graph_vectors ? nullptr : _coord_cache_buf + node_idx * _aligned_dim);
             nbr_buffers.emplace_back(0, _nhood_cache_buf + node_idx * (_max_degree + 1));
         }
 
@@ -265,7 +286,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
         {
             if (read_status[i] == true)
             {
-                _coord_cache.insert(std::make_pair(nodes_to_read[i], coord_buffers[i]));
+                if (!_separate_graph_vectors)
+                    _coord_cache.insert(std::make_pair(nodes_to_read[i], coord_buffers[i]));
                 _nhood_cache.insert(std::make_pair(nodes_to_read[i], nbr_buffers[i]));
             }
         }
@@ -518,6 +540,32 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
     std::memset(_centroid_data, 0, _num_medoids * _aligned_dim * sizeof(float));
 
     diskann::cout << "Loading centroid data from medoids vector data of " << _num_medoids << " medoid(s)" << std::endl;
+
+    if (_separate_graph_vectors)
+    {
+        std::ifstream vectors(_vector_local_path, std::ios::binary);
+        if (!vectors) throw ANNException("Unable to open mandatory vector file for medoids", -1,
+                                         __FUNCSIG__, __FILE__, __LINE__);
+        std::vector<T> vector(_data_dim);
+        for (uint64_t cur_m = 0; cur_m < _num_medoids; ++cur_m)
+        {
+            const uint64_t id = _medoids[cur_m];
+            const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+            uint64_t offset = _vector_block_size;
+            if (_separate_metadata.vectors_per_block)
+                offset += (position / _separate_metadata.vectors_per_block) * _vector_block_size +
+                          (position % _separate_metadata.vectors_per_block) * _vector_bytes_per_point;
+            else
+                offset += position * _separate_metadata.blocks_per_vector * _vector_block_size;
+            vectors.seekg(static_cast<std::streamoff>(offset));
+            vectors.read(reinterpret_cast<char *>(vector.data()), _vector_bytes_per_point);
+            if (!vectors) throw ANNException("Unable to read medoid from mandatory vector file", -1,
+                                             __FUNCSIG__, __FILE__, __LINE__);
+            for (uint32_t dim = 0; dim < _data_dim; ++dim)
+                _centroid_data[cur_m * _aligned_dim + dim] = static_cast<float>(vector[dim]);
+        }
+        return;
+    }
 
     std::vector<uint32_t> nodes_to_read;
     std::vector<T *> medoid_bufs;
@@ -1138,6 +1186,106 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     auto rp = diskann::resolve_storage(_disk_index_file);
     std::string disk_index_local = rp.backend.ensure_local(rp.path);
     std::ifstream index_metadata(disk_index_local, std::ios::binary);
+#endif
+
+#ifndef EXEC_ENV_OLS
+    if (is_separate_disk_layout(index_metadata))
+    {
+#ifdef _WINDOWS
+        throw ANNException("Separate graph/vector indexes require Linux io_uring", -1, __FUNCSIG__, __FILE__, __LINE__);
+#else
+        const auto metadata = read_separate_disk_layout_metadata(index_metadata);
+        const std::string vector_logical = separate_vector_path(this->_disk_index_file);
+        if (!file_exists(vector_logical))
+            throw ANNException("Separate graph/vector index is incomplete: mandatory vector file is missing", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        auto vector_rp = diskann::resolve_storage(vector_logical);
+        const std::string vector_local = vector_rp.backend.ensure_local(vector_rp.path);
+        validate_separate_disk_layout_metadata(metadata, get_file_size(this->_disk_index_file),
+                                               get_file_size(vector_logical), _num_points, _data_dim, sizeof(T));
+        if (_use_disk_index_pq)
+            throw ANNException("Separate graph/vector indexes do not support disk PQ", -1, __FUNCSIG__, __FILE__, __LINE__);
+        if (_base_file.has_value())
+            throw ANNException("Separate graph/vector indexes do not support --base_path", -1, __FUNCSIG__, __FILE__, __LINE__);
+        _separate_graph_vectors = true;
+        _separate_metadata = metadata;
+        _graph_block_size = metadata.graph_block_size;
+        _vector_block_size = metadata.vector_block_size;
+        _graph_record_bytes = metadata.graph_record_bytes;
+        _graph_nodes_per_block = metadata.graph_nodes_per_block;
+        _vector_bytes_per_point = metadata.vector_bytes;
+        _max_node_len = metadata.graph_record_bytes;
+        _nnodes_per_sector = metadata.graph_nodes_per_block;
+        _max_degree = metadata.max_degree;
+        _num_frozen_points = metadata.frozen_point_count;
+        _frozen_location = metadata.frozen_location;
+        _reorder_data_exists = false;
+        _graph_local_path = disk_index_local;
+        _vector_local_path = vector_local;
+        if (metadata.physical_order == static_cast<uint64_t>(SeparatePhysicalOrder::position_maps))
+        {
+            size_t rows = 0, cols = 0;
+            uint32_t *positions = nullptr;
+            uint32_t *ids = nullptr;
+            load_bin<uint32_t>(separate_position_map_path(this->_disk_index_file), positions, rows, cols);
+            if (rows != _num_points || cols != 1)
+            {
+                delete[] positions;
+                throw ANNException("Invalid separate position_by_id mapping dimensions", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
+            _position_by_id.reset(positions);
+            load_bin<uint32_t>(separate_id_map_path(this->_disk_index_file), ids, rows, cols);
+            if (rows != _num_points || cols != 1)
+            {
+                delete[] ids;
+                throw ANNException("Invalid separate id_by_position mapping dimensions", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
+            _id_by_position.reset(ids);
+            std::vector<uint8_t> seen(_num_points, 0);
+            for (uint64_t id = 0; id < _num_points; ++id)
+            {
+                const uint32_t position = _position_by_id[id];
+                if (position >= _num_points || seen[position] || _id_by_position[position] != id)
+                    throw ANNException("Separate physical-order mappings are not inverse permutations", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                seen[position] = 1;
+            }
+        }
+        diskann::cout << "Detected separate graph/vector index: graph=" << disk_index_local << " ("
+                      << metadata.graph_file_size << " bytes), vectors=" << vector_local << " ("
+                      << metadata.vector_file_size << " bytes)" << std::endl;
+        index_metadata.close();
+        reader->open(disk_index_local);
+        this->setup_thread_data(num_threads);
+        this->_max_nthreads = num_threads;
+
+        const uint64_t medoid_id_on_file = metadata.medoid;
+        const std::string medoids_file = _artifacts.resolve(Artifact::create_disc_layout) + "_medoids.bin";
+        const std::string centroids_file = _artifacts.resolve(Artifact::create_disc_layout) + "_centroids.bin";
+        if (file_exists(medoids_file))
+        {
+            size_t tmp_dim = 0;
+            load_bin<uint32_t>(medoids_file, _medoids, _num_medoids, tmp_dim);
+            if (tmp_dim != 1) throw ANNException("Invalid medoids file", -1, __FUNCSIG__, __FILE__, __LINE__);
+            if (file_exists(centroids_file))
+            {
+                size_t num_centroids = 0, aligned_tmp_dim = 0;
+                load_aligned_bin<float>(centroids_file, _centroid_data, num_centroids, tmp_dim, aligned_tmp_dim);
+                if (num_centroids != _num_medoids || aligned_tmp_dim != _aligned_dim)
+                    throw ANNException("Invalid centroids file", -1, __FUNCSIG__, __FILE__, __LINE__);
+            }
+            else use_medoids_data_as_centroids();
+        }
+        else
+        {
+            _num_medoids = 1;
+            _medoids = new uint32_t[1]{static_cast<uint32_t>(medoid_id_on_file)};
+            use_medoids_data_as_centroids();
+        }
+        diskann::cout << "done.." << std::endl;
+        return 0;
+#endif
+    }
 #endif
 
     uint32_t nr, nc; // metadata itself is stored as bin format (nr is number of
@@ -2025,6 +2173,275 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
 
 
 template <typename T, typename CT, typename LabelT>
+void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
+    const T *, SSDThreadData<T, CT> *req_data,
+    const std::function<void(const uint32_t *, const uint64_t, float *)> &compute_dists,
+    float query_norm, uint64_t k_search, uint64_t l_search, uint64_t *indices, float *distances,
+    uint64_t beam_width, uint32_t io_limit, QueryStats *stats, const search_extra_args &extra_args)
+{
+    if (extra_args.async_vector_candidate_policy != "expanded_only" &&
+        extra_args.async_vector_candidate_policy != "graph_block_all")
+        throw ANNException("async_vector_candidate_policy must be expanded_only or graph_block_all", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    if (extra_args.async_io_queue_depth < 2 || extra_args.async_vector_max_inflight == 0 ||
+        extra_args.async_vector_max_inflight >= extra_args.async_io_queue_depth)
+        throw ANNException("async I/O settings must reserve graph capacity", -1, __FUNCSIG__, __FILE__, __LINE__);
+    {
+        std::lock_guard lock(_priority_io_mutex);
+        if (!_priority_io)
+        {
+            _priority_io_options.queue_depth = extra_args.async_io_queue_depth;
+            _priority_io_options.low_vector_max_inflight = extra_args.async_vector_max_inflight;
+            _priority_io_options.use_page_cache = extra_args.async_use_page_cache;
+            _priority_io_options.graph_read_alignment = _graph_block_size;
+            _priority_io_options.vector_read_alignment = _vector_block_size;
+            _priority_io = std::make_unique<PriorityIoService>(_graph_local_path, _vector_local_path,
+                                                                _priority_io_options);
+        }
+        else if (_priority_io_options.queue_depth != extra_args.async_io_queue_depth ||
+                 _priority_io_options.low_vector_max_inflight != extra_args.async_vector_max_inflight ||
+                 _priority_io_options.use_page_cache != extra_args.async_use_page_cache)
+            throw ANNException("async I/O service options cannot change after the first query", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+    }
+
+    struct VectorBlock
+    {
+        PriorityIoService::RequestHandle request;
+        std::vector<std::pair<uint32_t, uint64_t>> candidates;
+    };
+    auto io_query = _priority_io->begin_query();
+    std::unordered_set<uint32_t> candidate_ids;
+    std::unordered_map<uint64_t, VectorBlock> vector_blocks;
+    auto submit_candidate = [&](uint32_t id)
+    {
+        if (!candidate_ids.insert(id).second)
+        {
+            if (stats) ++stats->vector_blocks_coalesced;
+            return;
+        }
+        const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+        uint64_t block = 0, within = 0, read_blocks = 1;
+        if (_separate_metadata.vectors_per_block)
+        {
+            block = position / _separate_metadata.vectors_per_block;
+            within = (position % _separate_metadata.vectors_per_block) * _vector_bytes_per_point;
+        }
+        else
+        {
+            block = position * _separate_metadata.blocks_per_vector;
+            read_blocks = _separate_metadata.blocks_per_vector;
+        }
+        auto found = vector_blocks.find(block);
+        if (found == vector_blocks.end())
+        {
+            Timer submit_timer;
+            VectorBlock state;
+            state.request = _priority_io->submit_vector(io_query, (1 + block) * _vector_block_size,
+                                                        read_blocks * _vector_block_size);
+            found = vector_blocks.emplace(block, std::move(state)).first;
+            if (stats)
+            {
+                ++stats->vector_ios;
+                ++stats->n_ios;
+                stats->vector_read_bytes += read_blocks * _vector_block_size;
+                stats->read_size += read_blocks * _vector_block_size;
+                stats->vector_submit_us += static_cast<float>(submit_timer.elapsed());
+            }
+        }
+        else if (stats) ++stats->vector_blocks_coalesced;
+        found->second.candidates.emplace_back(id, within);
+        if (stats) stats->vector_candidates = static_cast<unsigned>(candidate_ids.size());
+    };
+
+    SSDQueryScratch<T> *scratch = &req_data->scratch;
+    cache_t<T> &cache = req_data->cache;
+    cache.max_sz_ = extra_args.local_cache_max_size;
+    NeighborPriorityQueue &retset = scratch->retset;
+    retset.reserve(l_search);
+    auto &visited = scratch->visited;
+    float *dist_scratch = scratch->pq_scratch()->aligned_dist_scratch;
+    init_search_starters(scratch, compute_dists, stats, false, LabelT{}, extra_args);
+
+    uint32_t graph_ios = 0;
+    std::vector<uint32_t> frontier;
+    frontier.reserve(beam_width);
+    std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached;
+    cached.reserve(beam_width);
+    std::vector<std::vector<uint32_t>> owned_nhoods;
+    owned_nhoods.reserve(beam_width);
+    while (retset.has_unexpanded_node() && graph_ios < io_limit)
+    {
+        frontier.clear(); cached.clear(); owned_nhoods.clear();
+        while (retset.has_unexpanded_node() && frontier.size() + cached.size() < beam_width)
+        {
+            const Neighbor node = retset.closest_unexpanded();
+            auto local = cache.nhood_cache_.find(node.id);
+            if (local != cache.nhood_cache_.end())
+            {
+                cached.emplace_back(node.id, local->second);
+                if (stats) ++stats->n_cache_hits;
+                continue;
+            }
+            auto global = _nhood_cache.find(node.id);
+            if (global != _nhood_cache.end())
+            {
+                cached.emplace_back(node.id, global->second);
+                if (stats) ++stats->n_cache_hits;
+                continue;
+            }
+            frontier.push_back(node.id);
+        }
+
+        std::unordered_map<uint64_t, std::vector<uint32_t>> ids_by_block;
+        for (uint32_t id : frontier)
+            ids_by_block[get_node_sector(id)].push_back(id);
+        if (!ids_by_block.empty())
+        {
+            std::vector<std::pair<uint64_t, size_t>> reads;
+            reads.reserve(ids_by_block.size());
+            for (const auto &[sector, unused] : ids_by_block)
+                reads.emplace_back(sector * _graph_block_size, _graph_block_size);
+            Timer graph_timer;
+            const auto graph_begin = std::chrono::steady_clock::now();
+            auto group = _priority_io->submit_graph(reads);
+            group.wait();
+            const auto graph_end = std::chrono::steady_clock::now();
+            const float graph_elapsed = static_cast<float>(graph_timer.elapsed());
+            graph_ios += static_cast<uint32_t>(reads.size());
+            if (stats)
+            {
+                ++stats->n_hops;
+                stats->graph_ios += reads.size(); stats->n_ios += reads.size();
+                stats->graph_read_bytes += reads.size() * _graph_block_size;
+                stats->read_size += reads.size() * _graph_block_size;
+                stats->graph_io_us += graph_elapsed;
+                for (const auto &request : group.requests())
+                {
+                    const float queue_us = static_cast<float>(request.queue_delay_us());
+                    const float service_us = static_cast<float>(request.service_us());
+                    stats->graph_queue_delay_us += queue_us;
+                    stats->graph_service_us += service_us;
+                    if (stats->read_call_metrics)
+                    {
+                        stats->read_call_metrics->async_graph_queue_delay_us.push_back(queue_us);
+                        stats->read_call_metrics->async_graph_service_us.push_back(service_us);
+                    }
+                }
+                const bool overlapped = std::any_of(vector_blocks.begin(), vector_blocks.end(),
+                    [&](const auto &entry) { return entry.second.request.overlapped(graph_begin, graph_end); });
+                if (overlapped) ++stats->graph_hops_with_vector_inflight;
+            }
+            size_t read_index = 0;
+            for (const auto &[sector, requested] : ids_by_block)
+            {
+                const char *block_data = reinterpret_cast<const char *>(group.requests()[read_index++].data());
+                const uint64_t first_position = (sector - 1) * _graph_nodes_per_block;
+                const uint64_t valid = std::min<uint64_t>(_graph_nodes_per_block, _num_points - first_position);
+                for (uint64_t slot = 0; slot < valid; ++slot)
+                {
+                    const uint32_t id = _id_by_position ? _id_by_position[first_position + slot]
+                                                        : static_cast<uint32_t>(first_position + slot);
+                    const uint32_t *record = reinterpret_cast<const uint32_t *>(block_data + slot * _graph_record_bytes);
+                    if (record[0] > _max_degree)
+                        throw ANNException("Corrupt graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
+                    cache.insert_nhood(id, record + 1, record[0]);
+                    if (extra_args.async_vector_candidate_policy == "graph_block_all") submit_candidate(id);
+                }
+                for (uint32_t id : requested)
+                {
+                    auto nhood = cache.nhood_cache_.find(id);
+                    if (nhood != cache.nhood_cache_.end())
+                    {
+                        cached.emplace_back(id, nhood->second);
+                        continue;
+                    }
+                    // A bounded cache may reject insertion. Keep an owned copy
+                    // for this hop so the graph request buffer can be released.
+                    const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+                    const uint64_t slot = position % _graph_nodes_per_block;
+                    const uint32_t *record = reinterpret_cast<const uint32_t *>(
+                        block_data + slot * _graph_record_bytes);
+                    owned_nhoods.emplace_back(record + 1, record + 1 + record[0]);
+                    cached.emplace_back(id, std::make_pair(record[0], owned_nhoods.back().data()));
+                }
+            }
+        }
+
+        for (const auto &[id, nhood] : cached)
+        {
+            submit_candidate(id);
+            const uint32_t count = nhood.first;
+            const uint32_t *neighbors = nhood.second;
+            Timer cpu_timer;
+            compute_dists(neighbors, count, dist_scratch);
+            if (stats) { stats->n_cmps += count; stats->distance_compute_us += cpu_timer.elapsed(); }
+            for (uint32_t i = 0; i < count; ++i)
+                if (visited.insert(neighbors[i]).second && _dummy_pts.find(neighbors[i]) == _dummy_pts.end())
+                    retset.insert(Neighbor(neighbors[i], dist_scratch[i]));
+            if (stats) stats->cpu_us += cpu_timer.elapsed();
+        }
+    }
+
+    Timer wait_timer;
+    _priority_io->wait_query_vectors(io_query);
+    if (stats)
+    {
+        stats->vector_final_wait_us += static_cast<float>(wait_timer.elapsed());
+        stats->max_vector_inflight = io_query.max_inflight();
+        for (const auto &[unused, state] : vector_blocks)
+        {
+            const float queue_us = static_cast<float>(state.request.queue_delay_us());
+            const float service_us = static_cast<float>(state.request.service_us());
+            stats->vector_queue_delay_us += queue_us;
+            stats->vector_service_us += service_us;
+            if (stats->read_call_metrics)
+            {
+                stats->read_call_metrics->async_vector_queue_delay_us.push_back(queue_us);
+                stats->read_call_metrics->async_vector_service_us.push_back(service_us);
+            }
+        }
+    }
+    Timer rerank_timer;
+    std::vector<T> aligned_vector(_aligned_dim, T{});
+    std::vector<Neighbor> exact;
+    exact.reserve(candidate_ids.size());
+    for (const auto &[block, state] : vector_blocks)
+    {
+        const std::byte *bytes = state.request.data();
+        for (const auto &[id, within] : state.candidates)
+        {
+            std::fill(aligned_vector.begin(), aligned_vector.end(), T{});
+            std::memcpy(aligned_vector.data(), bytes + within, _vector_bytes_per_point);
+            exact.emplace_back(id, _dist_cmp->compare(scratch->aligned_query_T(), aligned_vector.data(),
+                                                       static_cast<uint32_t>(_aligned_dim)));
+        }
+    }
+    std::sort(exact.begin(), exact.end());
+    if (stats)
+    {
+        stats->vector_rerank_us += static_cast<float>(rerank_timer.elapsed());
+        stats->full_vector_distance_us += static_cast<float>(rerank_timer.elapsed());
+    }
+    if (exact.size() < k_search)
+        throw ANNException("Separate graph/vector traversal produced fewer exact candidates than k_search", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    for (uint64_t i = 0; i < k_search; ++i)
+    {
+        indices[i] = exact[i].id;
+        if (distances)
+        {
+            distances[i] = exact[i].distance;
+            if (metric == Metric::INNER_PRODUCT)
+            {
+                distances[i] = -distances[i];
+                if (_max_base_norm != 0) distances[i] *= _max_base_norm * query_norm;
+            }
+        }
+    }
+}
+
+template <typename T, typename CT, typename LabelT>
 void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                                           SSDThreadData<T, CT>* req_data,
                                                           const std::function<void(const uint32_t*,
@@ -2041,6 +2458,16 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                                           QueryStats *stats,
                                                           const search_extra_args& extra_args)
 {
+    if (_separate_graph_vectors)
+    {
+        if (use_filter || use_reorder_data || _use_disk_index_pq || _reorder_data_exists || extra_args.SL != 0 ||
+            _base_file.has_value())
+            throw ANNException("Separate graph/vector search supports only unfiltered, no disk-PQ, no reorder/base-file, SL=0 queries",
+                               -1, __FUNCSIG__, __FILE__, __LINE__);
+        cached_beam_search_separate_impl(query1, req_data, compute_dists, query_norm, k_search, l_search,
+                                         indices, distances, beam_width, io_limit, stats, extra_args);
+        return;
+    }
     uint64_t num_sector_per_nodes = DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
     if (beam_width > num_sector_per_nodes * defaults::MAX_N_SECTOR_READS)
         throw ANNException("Beamwidth can not be higher than defaults::MAX_N_SECTOR_READS", -1, __FUNCSIG__, __FILE__,

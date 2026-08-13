@@ -169,7 +169,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 };
 
                 const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[level];
-                add("schema_version", 1);
+                add("schema_version", 2);
                 add_text("run_tag", extra_opts.run_tag);
                 add("run_index", run_index + 1); // one-based within this invocation
                 add("l", Lvec[level]);
@@ -194,6 +194,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("os_page_cache_enabled", extra_opts.use_os_page_cache);
                 add("reorder_data_enabled", use_reorder_data);
                 add("filtered_search", !query_filters.empty());
+                add_text("async_vector_candidate_policy", extra_opts.async_vector_candidate_policy);
+                add("async_io_queue_depth", extra_opts.async_io_queue_depth);
+                add("async_vector_max_inflight", extra_opts.async_vector_max_inflight);
 
                 add("query_count", r.query_count);
                 add("elapsed_seconds", r.elapsed_seconds);
@@ -225,6 +228,18 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("read_call_requests_17_32", r.read_calls.requests_17_32);
                 add("read_call_requests_33_64", r.read_calls.requests_33_64);
                 add("read_call_requests_65_plus", r.read_calls.requests_65_plus);
+
+                const auto &scheduler = r.async_scheduler;
+                add("async_graph_request_count", scheduler.graph_requests);
+                add("async_vector_request_count", scheduler.vector_requests);
+                add("async_graph_queue_delay_us_total", scheduler.graph_queue_delay_us_total);
+                add("async_graph_service_us_total", scheduler.graph_service_us_total);
+                add("async_vector_queue_delay_us_total", scheduler.vector_queue_delay_us_total);
+                add("async_vector_service_us_total", scheduler.vector_service_us_total);
+                add_distribution("async_graph_request_queue_delay_us", scheduler.graph_queue_delay_us);
+                add_distribution("async_graph_request_service_us", scheduler.graph_service_us);
+                add_distribution("async_vector_request_queue_delay_us", scheduler.vector_queue_delay_us);
+                add_distribution("async_vector_request_service_us", scheduler.vector_service_us);
 
                 const auto &s = r.stages;
                 add("query_prepare_worker_us_total", s.query_prepare_work_us);
@@ -527,6 +542,30 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
 
     diskann::cout << "Starters diversification across all queries: " << starters_diversification << std::endl;
 
+    const bool has_async_scheduler_metrics = std::any_of(
+        aggregated_results.begin(), aggregated_results.end(),
+        [](const search_result_t &result) { return result.async_scheduler.graph_requests != 0; });
+    if (has_async_scheduler_metrics)
+    {
+        diskann::cout << "\nAsync scheduler request latency (means in microseconds):\n";
+        diskann::cout << std::setw(6) << "L" << std::setw(18) << "Graph queue" << std::setw(18)
+                      << "Graph service" << std::setw(18) << "Vector queue" << std::setw(18)
+                      << "Vector service" << std::endl;
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &scheduler = aggregated_results[level].async_scheduler;
+            if (scheduler.graph_requests == 0)
+                continue;
+            const auto mean = [](double total, uint64_t count) { return count ? total / count : 0.0; };
+            diskann::cout << std::setw(6) << Lvec[level]
+                          << std::setw(18) << mean(scheduler.graph_queue_delay_us_total, scheduler.graph_requests)
+                          << std::setw(18) << mean(scheduler.graph_service_us_total, scheduler.graph_requests)
+                          << std::setw(18) << mean(scheduler.vector_queue_delay_us_total, scheduler.vector_requests)
+                          << std::setw(18) << mean(scheduler.vector_service_us_total, scheduler.vector_requests)
+                          << std::endl;
+        }
+    }
+
     if (!extra_opts.stats_csv.empty())
     {
         std::ofstream csv(extra_opts.stats_csv);
@@ -587,6 +626,33 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             emit(Lvec[level], ar, "process_cpu_time_mean", "microseconds_per_query", ar.cpu.cpu_us_per_query,
                  &v.cpu_us_per_query);
             emit(Lvec[level], ar, "process_cpu_average_cores", "cores", ar.cpu.average_cores, &v.average_cores);
+            emit(Lvec[level], ar, "graph_logical_read_requests_total", "requests", ar.graph_ios);
+            emit(Lvec[level], ar, "vector_logical_read_requests_total", "requests", ar.vector_ios);
+            emit(Lvec[level], ar, "graph_hops_total", "hops", ar.graph_hops);
+            emit(Lvec[level], ar, "distance_comparisons_total", "comparisons", ar.distance_comparisons);
+            const auto &scheduler = ar.async_scheduler;
+            emit(Lvec[level], ar, "async_graph_queue_delay_total", "microseconds",
+                 scheduler.graph_queue_delay_us_total);
+            emit(Lvec[level], ar, "async_graph_service_time_total", "microseconds",
+                 scheduler.graph_service_us_total);
+            emit(Lvec[level], ar, "async_vector_queue_delay_total", "microseconds",
+                 scheduler.vector_queue_delay_us_total);
+            emit(Lvec[level], ar, "async_vector_service_time_total", "microseconds",
+                 scheduler.vector_service_us_total);
+            if (scheduler.graph_requests)
+            {
+                emit(Lvec[level], ar, "async_graph_queue_delay_mean", "microseconds_per_request",
+                     scheduler.graph_queue_delay_us_total / scheduler.graph_requests);
+                emit(Lvec[level], ar, "async_graph_service_time_mean", "microseconds_per_request",
+                     scheduler.graph_service_us_total / scheduler.graph_requests);
+            }
+            if (scheduler.vector_requests)
+            {
+                emit(Lvec[level], ar, "async_vector_queue_delay_mean", "microseconds_per_request",
+                     scheduler.vector_queue_delay_us_total / scheduler.vector_requests);
+                emit(Lvec[level], ar, "async_vector_service_time_mean", "microseconds_per_request",
+                     scheduler.vector_service_us_total / scheduler.vector_requests);
+            }
             if (ar.block_io.available)
             {
                 const auto &io = ar.block_io;
@@ -768,6 +834,15 @@ int main(int argc, char **argv)
                                        "Add all points and their neighbour from the block to the search queue.");
         optional_configs.add_options()("use_all_cached_orig_vecs", po::bool_switch()->default_value(false),
                                        "Add all original vectors from the loaded blocks to the final neighbors list(full_retset).");
+        optional_configs.add_options()("async_vector_candidate_policy",
+                                       po::value<std::string>(&extra_opts.async_vector_candidate_policy)->default_value(extra_opts.async_vector_candidate_policy),
+                                       "Separate layout policy: expanded_only or graph_block_all.");
+        optional_configs.add_options()("async_io_queue_depth",
+                                       po::value<uint32_t>(&extra_opts.async_io_queue_depth)->default_value(extra_opts.async_io_queue_depth),
+                                       "Global io_uring queue depth for the loaded index.");
+        optional_configs.add_options()("async_vector_max_inflight",
+                                       po::value<uint32_t>(&extra_opts.async_vector_max_inflight)->default_value(extra_opts.async_vector_max_inflight),
+                                       "Maximum low-priority vector requests in flight.");
 
         optional_configs.add_options()("use_os_page_cache", po::bool_switch()->default_value(false),
                                        "When set to true do not pass O_DIRECT when opening index file.");
@@ -842,6 +917,12 @@ int main(int argc, char **argv)
         if (extra_opts.warmup_seconds < 0 || extra_opts.warmup_query_fraction <= 0 ||
             extra_opts.warmup_query_fraction > 1)
             throw std::invalid_argument("warmup_seconds must be non-negative and warmup_query_fraction must be in (0, 1]");
+        if (extra_opts.async_vector_candidate_policy != "expanded_only" &&
+            extra_opts.async_vector_candidate_policy != "graph_block_all")
+            throw std::invalid_argument("async_vector_candidate_policy must be expanded_only or graph_block_all");
+        if (extra_opts.async_io_queue_depth < 2 || extra_opts.async_vector_max_inflight == 0 ||
+            extra_opts.async_vector_max_inflight >= extra_opts.async_io_queue_depth)
+            throw std::invalid_argument("async I/O settings require vector inflight > 0 and must reserve graph capacity");
 
     }
     catch (const std::exception &ex)

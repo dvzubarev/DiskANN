@@ -497,6 +497,18 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.mean_read_calls += res.mean_read_calls / count;
         result.mean_cpu_us += res.mean_cpu_us / count;
         result.mean_cache_hits += res.mean_cache_hits / count;
+        result.max_vector_inflight = std::max(result.max_vector_inflight, res.max_vector_inflight);
+        result.graph_hops_with_vector_inflight += res.graph_hops_with_vector_inflight;
+        result.graph_ios += res.graph_ios;
+        result.vector_ios += res.vector_ios;
+        result.graph_hops += res.graph_hops;
+        result.distance_comparisons += res.distance_comparisons;
+        result.async_scheduler.graph_requests += res.async_scheduler.graph_requests;
+        result.async_scheduler.vector_requests += res.async_scheduler.vector_requests;
+        result.async_scheduler.graph_queue_delay_us_total += res.async_scheduler.graph_queue_delay_us_total;
+        result.async_scheduler.graph_service_us_total += res.async_scheduler.graph_service_us_total;
+        result.async_scheduler.vector_queue_delay_us_total += res.async_scheduler.vector_queue_delay_us_total;
+        result.async_scheduler.vector_service_us_total += res.async_scheduler.vector_service_us_total;
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
         result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
         result.stages.graph_io_wait_work_us += res.stages.graph_io_wait_work_us;
@@ -986,6 +998,10 @@ class BatchedSearch
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+                args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
+                args.async_io_queue_depth = opts_.async_io_queue_depth;
+                args.async_vector_max_inflight = opts_.async_vector_max_inflight;
+                args.async_use_page_cache = opts_.use_os_page_cache;
                 args.SL = SL;
 
                 if (read_call_metrics_ != nullptr)
@@ -1202,6 +1218,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         {
             worker.request_counts.reserve(calls_per_worker);
             worker.completion_us.reserve(calls_per_worker);
+            worker.async_graph_queue_delay_us.reserve(calls_per_worker);
+            worker.async_graph_service_us.reserve(calls_per_worker);
+            worker.async_vector_queue_delay_us.reserve(calls_per_worker);
+            worker.async_vector_service_us.reserve(calls_per_worker);
         }
     }
 
@@ -1255,14 +1275,25 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         {
             if (!read_call_metrics.empty())
                 stats[i].read_call_metrics = &read_call_metrics[omp_get_thread_num()];
+            diskann::search_extra_args args;
+            args.local_cache_max_size = opts_.local_cache_max_size;
+            args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+            args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+            args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
+            args.async_io_queue_depth = opts_.async_io_queue_depth;
+            args.async_vector_max_inflight = opts_.async_vector_max_inflight;
+            args.async_use_page_cache = opts_.use_os_page_cache;
+            args.SL = SL;
             if (!filtered_search)
             {
                 if (!compressed_query_)
                 {
+                    LabelT unused_label{};
                     flash_index_->cached_beam_search(query_ + (i * query_aligned_dim_), recall_at, L,
                                                      result_ids_64.data() + (i * recall_at),
-                                                     result_dists.data() + (i * recall_at), beamwidth,
-                                                     use_reorder_data, stats.get() + i);
+                                                     result_dists.data() + (i * recall_at), beamwidth, false,
+                                                     unused_label, std::numeric_limits<uint32_t>::max(),
+                                                     use_reorder_data, stats.get() + i, args);
                 }
                 else
                 {
@@ -1286,7 +1317,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
                 flash_index_->cached_beam_search(query_ + (i * query_aligned_dim_), recall_at, L,
                                                  result_ids_64.data() + (i * recall_at),
                                                  result_dists.data() + (i * recall_at), beamwidth, true,
-                                                 label_for_search, use_reorder_data, stats.get() + i);
+                                                 label_for_search, std::numeric_limits<uint32_t>::max(),
+                                                 use_reorder_data, stats.get() + i, args);
             }
         }
     }
@@ -1341,6 +1373,18 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.stages.distance_compute_work_us += stats[i].distance_compute_us;
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
         result.stages.full_vector_distance_work_us += stats[i].full_vector_distance_us;
+        result.max_vector_inflight = std::max(result.max_vector_inflight, stats[i].max_vector_inflight);
+        result.graph_hops_with_vector_inflight += stats[i].graph_hops_with_vector_inflight;
+        result.graph_ios += stats[i].graph_ios;
+        result.vector_ios += stats[i].vector_ios;
+        result.graph_hops += stats[i].n_hops;
+        result.distance_comparisons += stats[i].n_cmps;
+        result.async_scheduler.graph_requests += stats[i].graph_ios;
+        result.async_scheduler.vector_requests += stats[i].vector_ios;
+        result.async_scheduler.graph_queue_delay_us_total += stats[i].graph_queue_delay_us;
+        result.async_scheduler.graph_service_us_total += stats[i].graph_service_us;
+        result.async_scheduler.vector_queue_delay_us_total += stats[i].vector_queue_delay_us;
+        result.async_scheduler.vector_service_us_total += stats[i].vector_service_us;
     }
     const double measured_stage_work_us = result.stages.query_prepare_work_us +
                                           result.stages.distance_compute_work_us +
@@ -1395,6 +1439,23 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         }
         result.read_calls.requests_per_call = summarize_distribution(std::move(requests_per_call));
         result.read_calls.completion_us = summarize_distribution(std::move(completion_us));
+
+        std::vector<float> graph_queue_delay_us, graph_service_us, vector_queue_delay_us, vector_service_us;
+        for (auto &worker : read_call_metrics)
+        {
+            graph_queue_delay_us.insert(graph_queue_delay_us.end(), worker.async_graph_queue_delay_us.begin(),
+                                        worker.async_graph_queue_delay_us.end());
+            graph_service_us.insert(graph_service_us.end(), worker.async_graph_service_us.begin(),
+                                    worker.async_graph_service_us.end());
+            vector_queue_delay_us.insert(vector_queue_delay_us.end(), worker.async_vector_queue_delay_us.begin(),
+                                         worker.async_vector_queue_delay_us.end());
+            vector_service_us.insert(vector_service_us.end(), worker.async_vector_service_us.begin(),
+                                     worker.async_vector_service_us.end());
+        }
+        result.async_scheduler.graph_queue_delay_us = summarize_distribution(std::move(graph_queue_delay_us));
+        result.async_scheduler.graph_service_us = summarize_distribution(std::move(graph_service_us));
+        result.async_scheduler.vector_queue_delay_us = summarize_distribution(std::move(vector_queue_delay_us));
+        result.async_scheduler.vector_service_us = summarize_distribution(std::move(vector_service_us));
     }
 
     if (calc_recall_)
@@ -1575,12 +1636,26 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
             for (int64_t j = 0; j < (int64_t)pass_queries; ++j)
             {
                 diskann::QueryStats stats;
+                diskann::search_extra_args args;
+                args.local_cache_max_size = opts_.local_cache_max_size;
+                args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+                args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+                args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
+                args.async_io_queue_depth = opts_.async_io_queue_depth;
+                args.async_vector_max_inflight = opts_.async_vector_max_inflight;
+                args.async_use_page_cache = opts_.use_os_page_cache;
+                args.SL = SL;
                 if (!filtered_search)
                 {
                     if (!compressed_query_)
+                    {
+                        LabelT unused_label{};
                         flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_, recall_at, L,
                                                          ids.data() + j * recall_at, dists.data() + j * recall_at,
-                                                         beamwidth, use_reorder_data, &stats);
+                                                         beamwidth, false, unused_label,
+                                                         std::numeric_limits<uint32_t>::max(), use_reorder_data,
+                                                         &stats, args);
+                    }
                     else
                         flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_,
                                                          warm_compressed.data() + j * aligned_compressed_query_dim_,
@@ -1594,7 +1669,8 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
                     LabelT label = flash_index_->get_converted_label(filter);
                     flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_, recall_at, L,
                                                      ids.data() + j * recall_at, dists.data() + j * recall_at,
-                                                     beamwidth, true, label, use_reorder_data, &stats);
+                                                     beamwidth, true, label, std::numeric_limits<uint32_t>::max(),
+                                                     use_reorder_data, &stats, args);
                 }
             }
             completed += pass_queries;

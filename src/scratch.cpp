@@ -43,6 +43,17 @@ bool cache_t<T>::insert(uint32_t idx, const T* coord, uint32_t coord_dim, const 
     return true;
 }
 template <typename T>
+bool cache_t<T>::insert_nhood(uint32_t idx, const uint32_t *nns, uint32_t nns_num)
+{
+    if (cached_ >= max_sz_ || nhood_cache_.find(idx) != nhood_cache_.end() || nns_num > degree_)
+        return false;
+    uint32_t *nb = nhood_cache_buf_.data() + cached_ * degree_;
+    std::memcpy(nb, nns, nns_num * sizeof(uint32_t));
+    nhood_cache_.insert(std::pair(idx, std::pair(nns_num, nb)));
+    ++cached_;
+    return true;
+}
+template <typename T>
 std::span<const T> cache_t<T>::lookup_coord(uint32_t idx) const{
     auto fit = coord_cache_.find(idx);
     if (fit == coord_cache_.end()) {

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iomanip>
 #include <memory>
 #include <random>
@@ -429,6 +430,10 @@ struct BuildConfig
     // the indexing RAM budget (M) is too small to hold the full graph, and to
     // exercise the partitioned-build path end to end.
     bool partitioned = false;
+
+    // Experimental graph-only + mandatory full-vector file layout.
+    bool separate_graph_vector_data = false;
+    uint32_t vector_block_size = 4096;
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
@@ -436,7 +441,8 @@ struct BuildConfig
 int build_step(const diskann::index_artifacts_t &artifacts, const std::string &params,
                diskann::DiskannBuildWorkMode work_mode, size_t points_limit,
                uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
-               uint32_t partition_num = 0)
+               uint32_t partition_num = 0, bool separate_graph_vector_data = false,
+               uint32_t vector_block_size = 4096)
 {
     diskann::defaults::init_block_size(4096);
 
@@ -446,6 +452,8 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.create_n_starters = create_n_starters;
     opts.faiss_index = faiss_index;
     opts.partition_num = partition_num;
+    opts.separate_graph_vector_data = separate_graph_vector_data;
+    opts.vector_block_size = vector_block_size;
 
     omp_set_num_threads((int)num_threads);
 
@@ -561,7 +569,9 @@ int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
                            const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T);
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T,
+                      /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
+                      cfg.separate_graph_vector_data, cfg.vector_block_size);
 }
 
 /// Run all six build steps in sequence, asserting each succeeds and produces
@@ -723,7 +733,10 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         else
             a.set_input(diskann::Artifact::build_graph, build_graph_dir);   // read graph from step 4
         BOOST_TEST(run_create_disc_layout(a, cfg) == 0);
-        BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::create_disc_layout) + "_disk.index"));
+        const std::string disk_index = a.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
+        BOOST_TEST(diskann::file_exists(disk_index));
+        if (cfg.separate_graph_vector_data)
+            BOOST_TEST(diskann::file_exists(diskann::separate_vector_path(disk_index)));
 
         if (cfg.partitioned)
         {
@@ -754,6 +767,9 @@ struct SearchConfig
     uint32_t num_nodes_to_cache = 0; ///< matches --num_nodes_to_cache.
     uint32_t batch_size = 1;        ///< batched search (BatchedSearch path; >1 needs faiss index)
     uint32_t starters_topk = 0;     ///< starter vectors top-k
+    std::string async_vector_candidate_policy = "expanded_only";
+    uint32_t async_io_queue_depth = 32;
+    uint32_t async_vector_max_inflight = 2;
 };
 
 /// Per-L search measurement.
@@ -763,6 +779,15 @@ struct SearchMeasurement
     double recall = 0.0;       ///< percentage in [0, 100]
     double qps = 0.0;          ///< queries per second
     double mean_latency_us = 0.0; ///< mean per-query latency in microseconds
+    uint32_t max_vector_inflight = 0;
+    uint64_t graph_hops_with_vector_inflight = 0;
+    uint64_t graph_ios = 0;
+    uint64_t vector_ios = 0;
+    uint64_t graph_hops = 0;
+    uint64_t distance_comparisons = 0;
+    async_scheduler_stats_t async_scheduler;
+    std::vector<uint64_t> ids;
+    std::vector<float> dists;
 };
 
 /// Result of a search sweep over `Lvec`.
@@ -804,6 +829,9 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
     extra_opts.batch_size = cfg.batch_size;
     extra_opts.starters_topk = cfg.starters_topk;
     extra_opts.enable_starters = true;
+    extra_opts.async_vector_candidate_policy = cfg.async_vector_candidate_policy;
+    extra_opts.async_io_queue_depth = cfg.async_io_queue_depth;
+    extra_opts.async_vector_max_inflight = cfg.async_vector_max_inflight;
 
     using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
     Searcher searcher(diskann::Metric::L2, artifacts, cfg.num_threads, cfg.num_nodes_to_cache,
@@ -831,7 +859,16 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
         m.recall = sr.recall;
         m.qps = sr.qps;
         m.mean_latency_us = sr.mean_latency;
-        result.measurements.push_back(m);
+        m.max_vector_inflight = sr.max_vector_inflight;
+        m.graph_hops_with_vector_inflight = sr.graph_hops_with_vector_inflight;
+        m.graph_ios = sr.graph_ios;
+        m.vector_ios = sr.vector_ios;
+        m.graph_hops = sr.graph_hops;
+        m.distance_comparisons = sr.distance_comparisons;
+        m.async_scheduler = sr.async_scheduler;
+        m.ids = std::move(res_ids_64);
+        m.dists = std::move(res_dists);
+        result.measurements.push_back(std::move(m));
 
         BOOST_TEST_MESSAGE("  " << std::setw(4) << L << std::setw(16) << std::fixed << std::setprecision(2) << sr.recall
                                 << "   (qps=" << std::setprecision(1) << sr.qps << ")");
@@ -1040,6 +1077,165 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     // (~13.4%@L=10 .. ~63.3%@L=50); these floors catch regressions without
     // being flaky. Reproducible thanks to the fixed seed.
     check_recall(res, /*min_first=*/10.0, /*min_last=*/60.0);
+}
+
+// ---------------------------------------------------------------------------
+// Experimental separate graph/vector layout.
+//
+// Keep this local-only: the test targets the Linux O_DIRECT/io_uring runtime,
+// while S3 materialization is covered by the backend tests. The dimensions
+// intentionally pack many vectors into one 4 KiB vector block, exercising
+// per-query vector-block coalescing during graph traversal.
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, DiskIndexE2EFixture)
+{
+#ifdef _WINDOWS
+    BOOST_TEST_MESSAGE("skipped (separate graph/vector search requires Linux)");
+#else
+    setup(BackendKind::Local);
+
+    std::string data_dir = this->data_dir();
+    SyntheticDatasetConfig dcfg;
+    dcfg.base_num = 4000;
+    dcfg.query_num = 40;
+    dcfg.dim = 32;
+    dcfg.gt_k = 20;
+    dcfg.num_clusters = 100;
+    generate_synthetic_dataset(data_dir, dcfg);
+
+    const auto paths = resolve_synthetic_dataset(data_dir);
+    const std::string index_prefix = index_path_prefix();
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num;
+    bcfg.graph_R = 16;
+    bcfg.graph_L = 32;
+    bcfg.disk_layout_L = 32;
+    bcfg.create_n_starters = 100;
+    bcfg.separate_graph_vector_data = true;
+    bcfg.vector_block_size = 4096;
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    // Produce a legacy combined layout from the identical graph so expanded-only
+    // semantics can be checked against the pre-existing exact search path.
+    BuildConfig legacy_bcfg = bcfg;
+    legacy_bcfg.separate_graph_vector_data = false;
+    diskann::index_artifacts_t legacy_layout;
+    legacy_layout.output_prefix = index_prefix + "/legacy_layout";
+    legacy_layout.base_path = paths.base_file;
+    legacy_layout.set_input(diskann::Artifact::build_graph, index_prefix + "/build_graph");
+    BOOST_REQUIRE(run_create_disc_layout(legacy_layout, legacy_bcfg) == 0);
+
+    auto artifacts = search_artifacts(index_prefix, paths);
+    // base_path is the legacy synchronous full-vector/reorder source and is
+    // intentionally forbidden for the separate layout.
+    artifacts.base_path.clear();
+
+    const std::string graph_path = artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
+    const std::string vector_path = diskann::separate_vector_path(graph_path);
+    BOOST_TEST(diskann::file_exists(graph_path));
+    BOOST_TEST(diskann::file_exists(vector_path));
+
+    auto graph_resolved = diskann::resolve_storage(graph_path);
+    const std::string graph_local = graph_resolved.backend.ensure_local(graph_resolved.path);
+    std::ifstream metadata_stream(graph_local, std::ios::binary);
+    BOOST_REQUIRE(metadata_stream.good());
+    BOOST_TEST(diskann::is_separate_disk_layout(metadata_stream));
+    const auto metadata = diskann::read_separate_disk_layout_metadata(metadata_stream);
+    BOOST_TEST(metadata.point_count == dcfg.base_num);
+    BOOST_TEST(metadata.data_dim == dcfg.dim);
+    BOOST_TEST(metadata.vector_block_size == bcfg.vector_block_size);
+    BOOST_TEST(metadata.vectors_per_block > 1u);
+
+    SearchConfig scfg;
+    scfg.K = 10;
+    scfg.Lvec = {10, 20, 32};
+    scfg.beamwidth = 2;
+    scfg.num_threads = 2;
+    scfg.async_io_queue_depth = 16;
+    scfg.async_vector_max_inflight = 2;
+    scfg.async_vector_candidate_policy = "expanded_only";
+
+    try
+    {
+        const SearchResult expanded = run_search(artifacts, scfg);
+        check_recall(expanded, /*min_first=*/80.0, /*min_last=*/99.0);
+        BOOST_REQUIRE(!expanded.measurements.empty());
+        for (const auto &m : expanded.measurements)
+        {
+            BOOST_TEST(m.max_vector_inflight > 0u);
+            BOOST_TEST(m.max_vector_inflight < scfg.async_io_queue_depth);
+            BOOST_TEST(m.graph_ios > 0u);
+            BOOST_TEST(m.vector_ios > 0u);
+            BOOST_TEST(m.async_scheduler.graph_requests == m.graph_ios);
+            BOOST_TEST(m.async_scheduler.vector_requests == m.vector_ios);
+            BOOST_TEST(m.async_scheduler.graph_service_us_total > 0.0);
+            BOOST_TEST(m.async_scheduler.vector_service_us_total > 0.0);
+        }
+        BOOST_TEST(std::any_of(expanded.measurements.begin(), expanded.measurements.end(),
+                               [](const SearchMeasurement &m) { return m.graph_hops_with_vector_inflight > 0; }),
+                   "vector reads never overlapped graph traversal");
+
+        // graph_block_all changes only the exact-rerank candidate set. The
+        // compressed-distance traversal must remain byte-for-byte equivalent.
+        SearchConfig all_cfg = scfg;
+        all_cfg.async_vector_candidate_policy = "graph_block_all";
+        const SearchResult all = run_search(artifacts, all_cfg);
+        BOOST_REQUIRE_EQUAL(all.measurements.size(), expanded.measurements.size());
+        for (size_t i = 0; i < expanded.measurements.size(); ++i)
+        {
+            BOOST_TEST(all.measurements[i].graph_hops == expanded.measurements[i].graph_hops);
+            BOOST_TEST(all.measurements[i].graph_ios == expanded.measurements[i].graph_ios);
+            BOOST_TEST(all.measurements[i].distance_comparisons == expanded.measurements[i].distance_comparisons);
+            BOOST_TEST(all.measurements[i].recall + 1e-9 >= expanded.measurements[i].recall);
+        }
+
+        // A queue depth of four and vector cap of one are intentionally unlike
+        // defaults. A second index instance proves the normal (batch_size=1)
+        // CLI path propagates these settings into PriorityIoService.
+        SearchConfig constrained_cfg = scfg;
+        constrained_cfg.Lvec = {32};
+        constrained_cfg.async_io_queue_depth = 4;
+        constrained_cfg.async_vector_max_inflight = 1;
+        const SearchResult constrained = run_search(artifacts, constrained_cfg);
+        BOOST_REQUIRE_EQUAL(constrained.measurements.size(), 1u);
+        BOOST_TEST(constrained.measurements.front().max_vector_inflight <= 1u);
+        BOOST_TEST(constrained.measurements.front().ids == expanded.measurements.back().ids,
+                   "scheduler settings changed exact search results");
+        BOOST_REQUIRE_EQUAL(constrained.measurements.front().dists.size(), expanded.measurements.back().dists.size());
+        for (size_t i = 0; i < constrained.measurements.front().dists.size(); ++i)
+            BOOST_TEST(constrained.measurements.front().dists[i] == expanded.measurements.back().dists[i],
+                       boost::test_tools::tolerance(1e-6f));
+
+        auto legacy_artifacts = search_artifacts(index_prefix, paths);
+        legacy_artifacts.set_input(diskann::Artifact::create_disc_layout, legacy_layout.output_prefix);
+        const SearchResult legacy = run_search(legacy_artifacts, constrained_cfg);
+        BOOST_REQUIRE_EQUAL(legacy.measurements.size(), 1u);
+        BOOST_TEST(legacy.measurements.front().ids == expanded.measurements.back().ids,
+                   "expanded_only results differ from legacy exact results");
+        // Physical graph packing differs, so I/O/cache counters need not be
+        // identical; both paths must nevertheless traverse and produce the
+        // same exact top-k result.
+        BOOST_TEST(legacy.measurements.front().graph_hops > 0u);
+        BOOST_TEST(legacy.measurements.front().distance_comparisons > 0u);
+        BOOST_REQUIRE_EQUAL(legacy.measurements.front().dists.size(), expanded.measurements.back().dists.size());
+        for (size_t i = 0; i < legacy.measurements.front().dists.size(); ++i)
+            BOOST_TEST(legacy.measurements.front().dists[i] == expanded.measurements.back().dists[i],
+                       boost::test_tools::tolerance(1e-6f));
+    }
+    catch (const std::exception &error)
+    {
+        // Some CI/container kernels disable io_uring even when liburing is
+        // present. Report that explicitly rather than exercising a sync path.
+        if (std::string(error.what()).find("io_uring_queue_init") != std::string::npos)
+        {
+            BOOST_TEST_MESSAGE("skipped (kernel/container disables io_uring): " << error.what());
+            return;
+        }
+        throw;
+    }
+#endif
 }
 
 // ---------------------------------------------------------------------------

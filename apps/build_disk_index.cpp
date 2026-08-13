@@ -234,9 +234,13 @@ int main(int argc, char **argv)
                                        "Assign each point to k cluters.");
         optional_configs.add_options()("block_size",
                                        po::value<uint32_t>(&extra_opts.block_size)->default_value(extra_opts.block_size),
-                                       "Block is an access unit of the graph stored on the disc."
-                                       "It contains original vector and neighbors of the nodes."
-                                       "Nodes are assigned to the block either sequentially or by the algorithm specified in block_assigning_algo.");
+                                       "Graph block size. In legacy mode it contains vectors and neighbors.");
+        optional_configs.add_options()("vector_block_size",
+                                       po::value<uint32_t>(&extra_opts.vector_block_size)->default_value(extra_opts.vector_block_size),
+                                       "Vector block size for --separate_graph_vector_data.");
+        optional_configs.add_options()("separate_graph_vector_data",
+                                       po::bool_switch(&extra_opts.separate_graph_vector_data)->default_value(false),
+                                       "Experimental graph-only _disk.index plus mandatory .vectors file.");
 
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
@@ -373,6 +377,13 @@ int main(int argc, char **argv)
     else
     {
         std::cout << "Error. Only l2 and mips distance functions are supported" << std::endl;
+        return -1;
+    }
+
+    if (extra_opts.separate_graph_vector_data &&
+        (append_reorder_data || disk_PQ != 0 || use_filters))
+    {
+        std::cerr << "--separate_graph_vector_data requires unfiltered search, PQ_disk_bytes=0, and no appended reorder data" << std::endl;
         return -1;
     }
 

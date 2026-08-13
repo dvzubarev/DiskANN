@@ -66,6 +66,8 @@ struct disk_builder_extra_opts_t{
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;
     uint32_t block_size = 4096;
+    uint32_t vector_block_size = 4096;
+    bool separate_graph_vector_data = false;
 
     DiskannBuildWorkMode work_mode = DiskannBuildWorkMode::WM_NONE;
 

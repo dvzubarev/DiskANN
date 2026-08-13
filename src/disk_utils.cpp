@@ -1108,6 +1108,222 @@ uint32_t optimize_beamwidth(std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>
     return best_bw;
 }
 
+namespace
+{
+template <typename T> constexpr SeparateElementType separate_element_type()
+{
+    if constexpr (std::is_same_v<T, int8_t>) return SeparateElementType::int8;
+    if constexpr (std::is_same_v<T, uint8_t>) return SeparateElementType::uint8;
+    if constexpr (std::is_same_v<T, float>) return SeparateElementType::float32;
+    if constexpr (std::is_same_v<T, diskann::float16_t>) return SeparateElementType::float16;
+    throw std::invalid_argument("Unsupported element type for separate graph/vector layout");
+}
+
+uint64_t checked_mul(uint64_t a, uint64_t b, const char *what)
+{
+    if (a != 0 && b > std::numeric_limits<uint64_t>::max() / a)
+        throw std::overflow_error(std::string(what) + " overflow");
+    return a * b;
+}
+
+uint64_t checked_add(uint64_t a, uint64_t b, const char *what)
+{
+    if (b > std::numeric_limits<uint64_t>::max() - a)
+        throw std::overflow_error(std::string(what) + " overflow");
+    return a + b;
+}
+
+void write_separate_metadata_block(std::ostream &writer, const SeparateDiskLayoutMetadata &metadata,
+                                   uint64_t block_size)
+{
+    std::ostringstream encoded(std::ios::binary);
+    write_separate_disk_layout_metadata(encoded, metadata);
+    const std::string bytes = encoded.str();
+    if (bytes.size() > block_size)
+        throw std::invalid_argument("Separate layout metadata does not fit in metadata block");
+    std::vector<char> block(block_size, 0);
+    std::memcpy(block.data(), bytes.data(), bytes.size());
+    writer.write(block.data(), block.size());
+}
+} // namespace
+
+template <typename T>
+void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
+                                 const std::string &graph_file, uint64_t graph_block_size,
+                                 uint64_t vector_block_size, const blocks_mapping_t *block_mapping)
+{
+    auto valid_block_size = [](uint64_t size) { return size >= 4096 && (size & (size - 1)) == 0; };
+    if (!valid_block_size(graph_block_size) || !valid_block_size(vector_block_size))
+        throw std::invalid_argument("Graph and vector block sizes must be powers of two and at least 4096 bytes");
+    if (data_file.num_points > std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("Separate layout currently requires uint32 point IDs");
+
+    mmaped_fbin_file_t mapped_data(data_file);
+    const T *base = mapped_data.buf_as<T>();
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    if (graph.num_nodes() != data_file.num_points)
+        throw std::invalid_argument("Graph and base point counts differ");
+
+    const uint64_t point_count = data_file.num_points;
+    const uint64_t max_degree = graph.max_observed_degree();
+    const uint64_t graph_record_bytes = checked_mul(max_degree + 1, sizeof(uint32_t), "graph record size");
+    if (graph_record_bytes > graph_block_size)
+        throw std::invalid_argument("A graph record does not fit in one graph block");
+    const uint64_t graph_nodes_per_block = graph_block_size / graph_record_bytes;
+    const uint64_t vector_bytes = checked_mul(data_file.dim, sizeof(T), "vector size");
+    if (vector_bytes == 0)
+        throw std::invalid_argument("Zero-dimensional vectors are unsupported");
+    const uint64_t vectors_per_block = vector_bytes <= vector_block_size ? vector_block_size / vector_bytes : 0;
+    const uint64_t blocks_per_vector = vector_bytes <= vector_block_size ? 0 :
+        checked_add(vector_bytes, vector_block_size - 1, "vector packing") / vector_block_size;
+    const uint64_t graph_blocks = point_count == 0 ? 0 : (point_count - 1) / graph_nodes_per_block + 1;
+    const uint64_t vector_blocks = vectors_per_block != 0
+        ? (point_count == 0 ? 0 : (point_count - 1) / vectors_per_block + 1)
+        : checked_mul(point_count, blocks_per_vector, "vector block count");
+    const uint64_t graph_file_size = checked_add(graph_block_size,
+        checked_mul(graph_blocks, graph_block_size, "graph file size"), "graph file size");
+    const uint64_t vector_file_size = checked_add(vector_block_size,
+        checked_mul(vector_blocks, vector_block_size, "vector file size"), "vector file size");
+
+    if (block_mapping != nullptr)
+    {
+        block_mapping->validate();
+        if (block_mapping->idx2block_.size() != point_count ||
+            block_mapping->points_per_block_ != graph_nodes_per_block)
+            throw std::invalid_argument("Block assignment capacity does not match graph-only layout capacity");
+    }
+
+    SeparateDiskLayoutMetadata metadata;
+    metadata.build_id = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    metadata.graph_block_size = graph_block_size;
+    metadata.vector_block_size = vector_block_size;
+    metadata.point_count = point_count;
+    metadata.data_dim = data_file.dim;
+    metadata.element_type = static_cast<uint64_t>(separate_element_type<T>());
+    metadata.element_width = sizeof(T);
+    metadata.medoid = graph.start();
+    metadata.frozen_point_count = graph.num_frozen_points();
+    metadata.frozen_location = metadata.frozen_point_count == 1 ? graph.start() : 0;
+    metadata.graph_record_bytes = graph_record_bytes;
+    metadata.max_degree = max_degree;
+    metadata.graph_nodes_per_block = graph_nodes_per_block;
+    metadata.vector_bytes = vector_bytes;
+    metadata.vectors_per_block = vectors_per_block;
+    metadata.blocks_per_vector = blocks_per_vector;
+    metadata.physical_order = static_cast<uint64_t>(block_mapping ? SeparatePhysicalOrder::position_maps
+                                                                  : SeparatePhysicalOrder::identity);
+    metadata.graph_file_size = graph_file_size;
+    metadata.vector_file_size = vector_file_size;
+
+    const std::string vector_file = separate_vector_path(graph_file);
+    const std::string graph_tmp = graph_file + ".separate.tmp";
+    const std::string vector_tmp = vector_file + ".separate.tmp";
+    const std::string pos_tmp = separate_position_map_path(graph_file) + ".tmp";
+    const std::string id_tmp = separate_id_map_path(graph_file) + ".tmp";
+    try
+    {
+        auto graph_writer = open_writer(graph_tmp, graph_file_size);
+        auto vector_writer = open_writer(vector_tmp, vector_file_size);
+        write_separate_metadata_block(*graph_writer, metadata, graph_block_size);
+        write_separate_metadata_block(*vector_writer, metadata, vector_block_size);
+
+        std::vector<uint32_t> position_by_id;
+        std::vector<uint32_t> id_by_position;
+        if (block_mapping)
+        {
+            position_by_id.resize(point_count);
+            id_by_position.resize(point_count);
+            for (uint64_t position = 0; position < point_count; ++position)
+            {
+                const uint32_t id = block_mapping->block2idx_[position];
+                if (id == blocks_mapping_t::EMPTY)
+                    throw std::logic_error("Block assignment contains an empty physical position");
+                id_by_position[position] = id;
+                position_by_id[id] = static_cast<uint32_t>(position);
+            }
+        }
+        auto id_at = [&](uint64_t position) -> uint32_t {
+            return block_mapping ? id_by_position[position] : static_cast<uint32_t>(position);
+        };
+
+        std::vector<char> graph_block(graph_block_size, 0);
+        for (uint64_t block = 0; block < graph_blocks; ++block)
+        {
+            std::fill(graph_block.begin(), graph_block.end(), 0);
+            for (uint64_t slot = 0; slot < graph_nodes_per_block; ++slot)
+            {
+                const uint64_t position = block * graph_nodes_per_block + slot;
+                if (position >= point_count) break;
+                const uint32_t id = id_at(position);
+                const auto &neighbors = graph.get_neighbours(id);
+                if (neighbors.size() > max_degree)
+                    throw std::logic_error("Graph degree exceeds recorded maximum");
+                char *record = graph_block.data() + slot * graph_record_bytes;
+                const uint32_t count = static_cast<uint32_t>(neighbors.size());
+                std::memcpy(record, &count, sizeof(count));
+                std::memcpy(record + sizeof(count), neighbors.data(), neighbors.size() * sizeof(uint32_t));
+            }
+            graph_writer->write(graph_block.data(), graph_block.size());
+        }
+
+        std::vector<char> vector_block(vector_block_size, 0);
+        if (vectors_per_block != 0)
+        {
+            for (uint64_t block = 0; block < vector_blocks; ++block)
+            {
+                std::fill(vector_block.begin(), vector_block.end(), 0);
+                for (uint64_t slot = 0; slot < vectors_per_block; ++slot)
+                {
+                    const uint64_t position = block * vectors_per_block + slot;
+                    if (position >= point_count) break;
+                    const uint32_t id = id_at(position);
+                    std::memcpy(vector_block.data() + slot * vector_bytes, base + id * data_file.dim, vector_bytes);
+                }
+                vector_writer->write(vector_block.data(), vector_block.size());
+            }
+        }
+        else
+        {
+            const uint64_t padded_bytes = blocks_per_vector * vector_block_size;
+            std::vector<char> padded_vector(padded_bytes, 0);
+            for (uint64_t position = 0; position < point_count; ++position)
+            {
+                std::fill(padded_vector.begin(), padded_vector.end(), 0);
+                const uint32_t id = id_at(position);
+                std::memcpy(padded_vector.data(), base + id * data_file.dim, vector_bytes);
+                vector_writer->write(padded_vector.data(), padded_vector.size());
+            }
+        }
+        finalize_writer(graph_tmp, graph_writer);
+        finalize_writer(vector_tmp, vector_writer);
+
+        if (block_mapping)
+        {
+            save_bin(pos_tmp, position_by_id.data(), point_count, 1);
+            save_bin(id_tmp, id_by_position.data(), point_count, 1);
+            rename_file(pos_tmp, separate_position_map_path(graph_file));
+            rename_file(id_tmp, separate_id_map_path(graph_file));
+        }
+        rename_file(vector_tmp, vector_file); // publish mandatory data first
+        rename_file(graph_tmp, graph_file);   // graph metadata is the manifest
+    }
+    catch (...)
+    {
+        delete_file(graph_tmp); delete_file(vector_tmp); delete_file(pos_tmp); delete_file(id_tmp);
+        // Graph metadata is the manifest. If it was not published, remove any
+        // primary data/maps that may have been renamed immediately before a
+        // publication failure.
+        if (!file_exists(graph_file))
+        {
+            delete_file(vector_file);
+            delete_file(separate_position_map_path(graph_file));
+            delete_file(separate_id_map_path(graph_file));
+        }
+        throw;
+    }
+    diskann::cout << "Separate graph/vector index written to " << graph_file << " and " << vector_file << std::endl;
+}
+
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
                         const blocks_mapping_t& block_mapping)
@@ -1722,7 +1938,30 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
 
 
     if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
-        if (!use_disk_pq)
+        if (extra_opts.separate_graph_vector_data)
+        {
+            if (use_disk_pq || reorder_data || use_filters)
+                throw ANNException("--separate_graph_vector_data requires an unfiltered index without disk PQ or reorder data", -1);
+            mmaped_graph_t layout_graph(mem_index_path, data_file.num_points);
+            const uint64_t record_bytes = (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
+            if (record_bytes > extra_opts.block_size)
+                throw ANNException("Graph record does not fit in --block_size", -1);
+            const size_t graph_nodes_per_block = extra_opts.block_size / record_bytes;
+            if (extra_opts.block_assigning_algo != "none")
+            {
+                blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(data_file, center_vecs_path,
+                    mem_index_path, diskann::Metric::L2, graph_nodes_per_block, extra_opts);
+                diskann::cout << timer.elapsed_seconds_for_step("assigning points to graph blocks") << std::endl;
+                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
+                                               extra_opts.vector_block_size, &blocks_mapping);
+            }
+            else
+            {
+                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
+                                               extra_opts.vector_block_size);
+            }
+        }
+        else if (!use_disk_pq)
         {
             if (extra_opts.block_assigning_algo != "none"){
                 blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(data_file, center_vecs_path,
@@ -1816,6 +2055,15 @@ template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& dat
 template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& data_file, const std::string mem_index_file,
                                                           const std::string output_file,
                                                           const blocks_mapping_t& block_mapping);
+
+template DISKANN_DLLEXPORT void create_separate_disk_layout<int8_t>(const fbin_file_t &, const std::string &,
+    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *);
+template DISKANN_DLLEXPORT void create_separate_disk_layout<uint8_t>(const fbin_file_t &, const std::string &,
+    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *);
+template DISKANN_DLLEXPORT void create_separate_disk_layout<float>(const fbin_file_t &, const std::string &,
+    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *);
+template DISKANN_DLLEXPORT void create_separate_disk_layout<diskann::float16_t>(const fbin_file_t &, const std::string &,
+    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *);
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,
                                                        uint64_t warmup_dim, uint64_t warmup_aligned_dim);

@@ -73,6 +73,10 @@ struct search_disk_extra_opts
     bool calc_dist_from_block_points = false;
     bool use_all_cached_orig_vecs = false;
 
+    std::string async_vector_candidate_policy = "expanded_only";
+    uint32_t async_io_queue_depth = 128;
+    uint32_t async_vector_max_inflight = 8;
+
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
     // Opt-in because mincore() must inspect every page of the disk-index file.
@@ -234,6 +238,20 @@ struct per_query_stats_t
     double logical_reads_graph_io_wait_correlation = 0;
 };
 
+struct async_scheduler_stats_t
+{
+    uint64_t graph_requests = 0;
+    uint64_t vector_requests = 0;
+    double graph_queue_delay_us_total = 0;
+    double graph_service_us_total = 0;
+    double vector_queue_delay_us_total = 0;
+    double vector_service_us_total = 0;
+    distribution_stats_t graph_queue_delay_us;
+    distribution_stats_t graph_service_us;
+    distribution_stats_t vector_queue_delay_us;
+    distribution_stats_t vector_service_us;
+};
+
 struct metric_variation_t
 {
     double mean = 0;
@@ -303,6 +321,12 @@ struct search_result_t
     double mean_cache_hits = 0;
     double logical_read_kib_per_query = 0;
     double starters_diversification = -1;
+    uint32_t max_vector_inflight = 0;
+    uint64_t graph_hops_with_vector_inflight = 0;
+    uint64_t graph_ios = 0;
+    uint64_t vector_ios = 0;
+    uint64_t graph_hops = 0;
+    uint64_t distance_comparisons = 0;
     stage_stats_t stages;
     cpu_stats_t cpu;
     block_io_stats_t block_io;
@@ -310,6 +334,7 @@ struct search_result_t
     pipeline_stats_t pipeline;
     read_call_stats_t read_calls;
     per_query_stats_t per_query;
+    async_scheduler_stats_t async_scheduler;
     run_variation_t variation; // populated by aggregate_run_results()
 };
 

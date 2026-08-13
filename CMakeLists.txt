@@ -106,6 +106,8 @@ endif()
 
 if(NOT MSVC)
     find_package(Boost COMPONENTS program_options CONFIG REQUIRED)
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(LIBURING REQUIRED IMPORTED_TARGET liburing)
 endif()
 
 # For Windows, fall back to nuget version if find_package didn't find it.
@@ -282,7 +284,10 @@ if (DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS)
 endif()
 
 if (NOT MSVC)
-    find_package(Libaio)
+    # The legacy LinuxAlignedFileReader still uses the libaio API. liburing is
+    # an additional backend for the separate graph/vector layout, not a drop-in
+    # replacement for that reader.
+    find_package(Libaio REQUIRED)
     set(DISKANN_ASYNC_LIB ${LIBAIO_LIBRARIES})
 endif()
 

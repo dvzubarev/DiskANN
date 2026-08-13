@@ -3,7 +3,9 @@
   lib,
   stdenv,
   cmake,
+  pkg-config,
   libaio,
+  liburing,
   boost,
   mkl,
   gperftools,
@@ -22,9 +24,9 @@ stdenv.mkDerivation {
 
   hardeningDisable = [ "all" ];
 
-  nativeBuildInputs = [cmake];
+  nativeBuildInputs = [cmake pkg-config];
   buildInputs=
-    [libaio boost mkl gperftools faiss-git aws-cpp-s3.dev] ++
+    [libaio liburing.dev boost mkl gperftools faiss-git aws-cpp-s3.dev] ++
     lib.optionals llvm-env [llvmPackages.openmp];
   cmakeFlags = [
     "-DOMP_PATH=${mkl}/lib"

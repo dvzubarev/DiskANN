@@ -18,6 +18,10 @@
 #include "abstract_data_store.h"
 #include "in_mem_graph_store.h"
 #include "index_artifacts.h"
+#include "separate_disk_layout.h"
+#ifndef _WINDOWS
+#include "priority_io_service.h"
+#endif
 
 #include "faiss/IndexFlatCodes.h"
 
@@ -43,7 +47,10 @@ struct search_extra_args{
 
     uint32_t SL;
 
-
+    std::string async_vector_candidate_policy = "expanded_only";
+    uint32_t async_io_queue_depth = 128;
+    uint32_t async_vector_max_inflight = 8;
+    bool async_use_page_cache = false;
 };
 
 template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlashIndex
@@ -139,6 +146,11 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
                                                    const bool use_reorder_data,
                                                    QueryStats *stats,
                                                    const search_extra_args& extra_args);
+    void cached_beam_search_separate_impl(const T *query1, SSDThreadData<T, CT> *req_data,
+        const std::function<void(const uint32_t *, const uint64_t, float *)> &compute_dists,
+        float query_norm, uint64_t k_search, uint64_t l_search, uint64_t *indices, float *distances,
+        uint64_t beam_width, uint32_t io_limit, QueryStats *stats, const search_extra_args &extra_args);
+
     DISKANN_DLLEXPORT void init_search_starters(SSDQueryScratch<T>* query_scratch,
                                                 const std::function<void(const uint32_t*,
                                                                          const uint64_t,
@@ -224,6 +236,23 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     uint64_t _max_node_len = 0;
     uint64_t _nnodes_per_sector = 0; // 0 for multi-sector nodes, >0 for multi-node sectors
     uint64_t _max_degree = 0;
+
+    bool _separate_graph_vectors = false;
+    SeparateDiskLayoutMetadata _separate_metadata;
+    uint64_t _graph_block_size = 0;
+    uint64_t _vector_block_size = 0;
+    uint64_t _graph_record_bytes = 0;
+    uint64_t _graph_nodes_per_block = 0;
+    uint64_t _vector_bytes_per_point = 0;
+    std::unique_ptr<uint32_t[]> _position_by_id;
+    std::unique_ptr<uint32_t[]> _id_by_position;
+#ifndef _WINDOWS
+    std::unique_ptr<PriorityIoService> _priority_io;
+    std::mutex _priority_io_mutex;
+    std::string _graph_local_path;
+    std::string _vector_local_path;
+    PriorityIoService::Options _priority_io_options;
+#endif
 
     // Data used for searching with re-order vectors
     uint64_t _ndims_reorder_vecs = 0;

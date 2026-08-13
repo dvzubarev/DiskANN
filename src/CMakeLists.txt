@@ -18,7 +18,8 @@ else()
         defaults.cpp mem_utils.cpp
         local_storage_backend.cpp s3_storage_backend.cpp storage_backend_common.cpp
         fbin_file.cpp faiss_mcq.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_to_blocks.cpp
-        disk_index_searcher.cpp index_artifacts.cpp)
+        disk_index_searcher.cpp index_artifacts.cpp separate_disk_layout.cpp
+        priority_io_service.cpp)
 
     # Per-ISA float distance kernels. Compiled with their own -m flags (set
     # below) on top of the AVX2 baseline. Common code (incl. distance.cpp)
@@ -33,7 +34,7 @@ else()
     endif()
     add_library(${PROJECT_NAME} ${CPP_SOURCES})
     # add_library(${PROJECT_NAME}_s STATIC ${CPP_SOURCES})
-    target_link_libraries(${PROJECT_NAME} faiss faiss_gpu_objs cuvs::cuvs Boost::headers ${AWSSDK_LINK_LIBRARIES})
+    target_link_libraries(${PROJECT_NAME} faiss faiss_gpu_objs cuvs::cuvs Boost::headers PkgConfig::LIBURING ${AWSSDK_LINK_LIBRARIES})
     target_include_directories(${PROJECT_NAME} PRIVATE ${LIBAIO_INCLUDE_DIR} ${AWSSDK_INCLUDE_DIRS})
 
     # Per-file ISA flags for the SIMD-specialized distance kernels.
