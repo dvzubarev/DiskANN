@@ -1507,13 +1507,15 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const uint
         diskann::aggregate_coords(ids, n_ids, this->data, this->_n_chunks, pq_coord_scratch);
         diskann::pq_dist_lookup(pq_coord_scratch, n_ids, this->_n_chunks, pq_dists, dists_out);
     };
+    if (stats)
+        stats->query_prepare_us += (float)query_timer.elapsed();
     cached_beam_search_impl(query1, data, compute_dists, query_norm,
                             k_search, l_search, indices, distances,
                             beam_width,
                             use_filter, filter_label,
                             io_limit, use_reorder_data, stats, extra_args);
     if (stats != nullptr){
-        stats->total_us = (float)query_timer.elapsed();
+        stats->total_us += (float)query_timer.elapsed();
     }
 }
 
@@ -1605,13 +1607,15 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search(const T *query1, const CT *
     };
     LabelT dummy_filter = 0;
     auto io_limit = std::numeric_limits<uint32_t>::max();
+    if (stats)
+        stats->query_prepare_us += (float)query_timer.elapsed();
     cached_beam_search_impl(query1, data, compute_dists, query_norm,
                             k_search, l_search, indices, distances,
                             beam_width,
                             false, dummy_filter, io_limit, false, stats, search_extra_args());
 
     if (stats != nullptr){
-        stats->total_us = (float)query_timer.elapsed();
+        stats->total_us += (float)query_timer.elapsed();
     }
 }
 
@@ -1848,13 +1852,15 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
     float query_norm = 0;
     LabelT dummy_filter = 0;
     auto io_limit = std::numeric_limits<uint32_t>::max();
+    if (stats)
+        stats->query_prepare_us += (float)query_timer.elapsed();
     cached_beam_search_impl(query1, data, dist_func, query_norm,
                             k_search, l_search, indices, distances,
                             beam_width,
                             false, dummy_filter,
                             io_limit, false, stats, extra_args);
     if (stats != nullptr){
-        stats->total_us = (float)query_timer.elapsed();
+        stats->total_us += (float)query_timer.elapsed();
     }
 }
 
@@ -2031,7 +2037,15 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     float *query_float = pq_query_scratch->aligned_query_float;
     float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
 
-    init_search_starters(query_scratch, compute_dists, stats,
+    auto timed_compute_dists = [&compute_dists, stats](const uint32_t *ids, const uint64_t count, float *out)
+    {
+        Timer timer;
+        compute_dists(ids, count, out);
+        if (stats)
+            stats->distance_compute_us += (float)timer.elapsed();
+    };
+
+    init_search_starters(query_scratch, timed_compute_dists, stats,
                          use_filter, filter_label, extra_args);
 
 
@@ -2116,6 +2130,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 {
                     stats->n_4k++;
                     stats->n_ios++;
+                    stats->read_size += num_sectors_per_node * defaults::SECTOR_LEN;
                 }
                 num_ios++;
             }
@@ -2128,7 +2143,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 #endif
             if (stats != nullptr)
             {
-                stats->io_us += (float)io_timer.elapsed();
+                const float elapsed_us = (float)io_timer.elapsed();
+                stats->io_us += elapsed_us;
+                stats->graph_io_us += elapsed_us;
             }
         }
 
@@ -2157,7 +2174,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
             // compute node_nbrs <-> query dists in PQ space
             cpu_timer.reset();
-            compute_dists(node_nbrs, nnbrs, dist_scratch);
+            timed_compute_dists(node_nbrs, nnbrs, dist_scratch);
             if (stats != nullptr)
             {
                 stats->n_cmps += (uint32_t)nnbrs;
@@ -2246,7 +2263,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                             full_retset.push_back(Neighbor(bidx, distance));
                         }
                         const uint32_t* nntemp = (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
-                        compute_dists(nntemp, nns, dist_scratch);
+                        timed_compute_dists(nntemp, nns, dist_scratch);
                         if (stats != nullptr) {
                             stats->n_cmps += (uint32_t)nns;
                             stats->cpu_us += (float)cpu_timer.elapsed();
@@ -2289,7 +2306,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             uint32_t *node_nbrs = (node_buf + 1);
             // compute node_nbrs <-> query dist in PQ space
             cpu_timer.reset();
-            compute_dists(node_nbrs, nnbrs, dist_scratch);
+            timed_compute_dists(node_nbrs, nnbrs, dist_scratch);
             if (stats != nullptr)
             {
                 stats->n_cmps += (uint32_t)nnbrs;
@@ -2361,6 +2378,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     if (use_reorder_data)
     {
+        Timer rerank_timer;
         if (!(this->_reorder_data_exists))
         {
             throw ANNException("Requested use of reordering data which does "
@@ -2384,6 +2402,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             {
                 stats->n_4k++;
                 stats->n_ios++;
+                stats->read_size += defaults::SECTOR_LEN;
             }
         }
 
@@ -2407,6 +2426,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         }
 
         std::sort(full_retset.begin(), full_retset.end());
+        if (stats)
+            stats->rerank_us += (float)rerank_timer.elapsed();
     }
 
     // copy k_search values

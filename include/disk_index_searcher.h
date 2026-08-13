@@ -66,6 +66,10 @@ struct search_disk_extra_opts
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
 
+    // Optional Linux block device (for example "nvme3n1" or
+    // "/dev/nvme3n1") whose kernel counters are sampled around each run.
+    std::string iostat_device;
+
     uint32_t faiss_gpu_pinned_mem_gb = 0;
     uint32_t faiss_gpu_temp_mem_gb = 0;
 
@@ -89,19 +93,127 @@ struct search_disk_extra_opts
 // Result + helpers (moved from apps/search_disk_index.cpp)
 // ===========================================================================
 
+struct pipeline_stats_t
+{
+    // Run-level batched-pipeline diagnostics. These are deliberately not
+    // attributed to individual queries: precompute and search overlap.
+    double precompute_wall_us = 0;
+    double producer_blocked_us = 0;
+    double consumer_idle_us = 0;
+    double precompute_thread_cpu_us = 0;
+    uint64_t batches = 0;
+    uint64_t queries = 0;
+};
+
+struct stage_stats_t
+{
+    // Accumulated worker wall time over the whole run. In a concurrent run
+    // these values may exceed run wall time.
+    double query_prepare_work_us = 0;
+    double distance_compute_work_us = 0;
+    double graph_io_wait_work_us = 0;
+    double rerank_work_us = 0;
+    double uninstrumented_work_us = 0;
+};
+
+struct cpu_stats_t
+{
+    double process_cpu_seconds = 0;
+    double cpu_us_per_query = 0;
+    double average_cores = 0;
+};
+
+struct block_io_stats_t
+{
+    bool available = false;
+    std::string device;
+    uint64_t reads = 0;
+    uint64_t sectors_read = 0;
+    uint64_t read_ms = 0;
+    uint64_t writes = 0;
+    uint64_t sectors_written = 0;
+    uint64_t write_ms = 0;
+    uint64_t discards = 0;
+    uint64_t sectors_discarded = 0;
+    uint64_t discard_ms = 0;
+    uint64_t io_ms = 0;
+    uint64_t weighted_io_ms = 0;
+
+    double reads_per_second = 0;
+    double read_mib_per_second = 0;
+    double read_await_ms = 0;
+    double average_read_kib = 0;
+    double average_queue_depth = 0;
+    double utilization_percent = 0;
+    double physical_read_kib_per_query = 0;
+    double logical_read_kib_per_query = 0;
+    double read_amplification = 0;
+};
+
+struct metric_variation_t
+{
+    double mean = 0;
+    double median = 0;
+    double min = 0;
+    double max = 0;
+    double variance = 0; // sample variance across selected runs
+    double stddev = 0;
+    double cv_percent = 0;
+};
+
+struct run_variation_t
+{
+    metric_variation_t qps;
+    metric_variation_t recall;
+    metric_variation_t mean_latency;
+    metric_variation_t mean_ios;
+    metric_variation_t mean_cpu_us;
+    metric_variation_t mean_io_us;
+    metric_variation_t mean_cache_hits;
+    metric_variation_t query_prepare_work_us;
+    metric_variation_t distance_compute_work_us;
+    metric_variation_t graph_io_wait_work_us;
+    metric_variation_t rerank_work_us;
+    metric_variation_t uninstrumented_work_us;
+    metric_variation_t logical_read_kib_per_query;
+    metric_variation_t process_cpu_seconds;
+    metric_variation_t cpu_us_per_query;
+    metric_variation_t average_cores;
+    metric_variation_t physical_read_kib_per_query;
+    metric_variation_t read_amplification;
+    metric_variation_t reads_per_second;
+    metric_variation_t read_mib_per_second;
+    metric_variation_t read_await_ms;
+    metric_variation_t average_read_kib;
+    metric_variation_t average_queue_depth;
+    metric_variation_t utilization_percent;
+    metric_variation_t starters_diversification;
+    metric_variation_t precompute_wall_us;
+    metric_variation_t producer_blocked_us;
+    metric_variation_t consumer_idle_us;
+    metric_variation_t precompute_thread_cpu_us;
+};
+
 struct search_result_t
 {
     double recall = 0;
     double qps = 0;
+    uint64_t query_count = 0;
+    double elapsed_seconds = 0;
+    uint64_t runs = 1;
+
     double mean_latency = 0;
     double mean_ios = 0;
     double mean_cpu_us = 0;
-    double mean_precompute_wait_us = 0;
-    double mean_search_wait_us = 0;
-    double mean_precompute_cpu_us = 0;
     double mean_io_us = 0;
     double mean_cache_hits = 0;
+    double logical_read_kib_per_query = 0;
     double starters_diversification = -1;
+    stage_stats_t stages;
+    cpu_stats_t cpu;
+    block_io_stats_t block_io;
+    pipeline_stats_t pipeline;
+    run_variation_t variation; // populated by aggregate_run_results()
 };
 
 /// Drop the OS page cache for the disk index file (and optionally preload a

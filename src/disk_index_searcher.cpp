@@ -26,15 +26,143 @@
 
 #include <mkl.h>
 
+#include <cmath>
 #include <condition_variable>
 #include <cstring>
+#include <ctime>
+#include <fstream>
 #include <mutex>
+#include <numeric>
 #include <queue>
+#include <sstream>
 #include <thread>
 
 // ===========================================================================
 // Non-template helpers
 // ===========================================================================
+
+namespace
+{
+uint64_t process_cpu_time_ns()
+{
+#ifndef _WINDOWS
+    timespec ts{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &ts) != 0)
+        throw std::runtime_error("clock_gettime(CLOCK_PROCESS_CPUTIME_ID) failed");
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#else
+    return static_cast<uint64_t>(std::clock()) * 1000000000ULL / CLOCKS_PER_SEC;
+#endif
+}
+
+uint64_t thread_cpu_time_ns()
+{
+#ifndef _WINDOWS
+    timespec ts{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts) != 0)
+        throw std::runtime_error("clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+    return static_cast<uint64_t>(ts.tv_sec) * 1000000000ULL + static_cast<uint64_t>(ts.tv_nsec);
+#else
+    return 0;
+#endif
+}
+
+struct block_counters_t
+{
+    bool available = false;
+    std::string device;
+    uint64_t reads = 0, sectors_read = 0, read_ms = 0;
+    uint64_t writes = 0, sectors_written = 0, write_ms = 0;
+    uint64_t io_ms = 0, weighted_io_ms = 0;
+    uint64_t discards = 0, sectors_discarded = 0, discard_ms = 0;
+};
+
+std::string block_device_name(const std::string &device)
+{
+    const auto slash = device.find_last_of('/');
+    return slash == std::string::npos ? device : device.substr(slash + 1);
+}
+
+block_counters_t read_block_counters(const std::string &configured_device)
+{
+    block_counters_t counters;
+    if (configured_device.empty())
+        return counters;
+#ifndef _WINDOWS
+    counters.device = block_device_name(configured_device);
+    std::ifstream input("/sys/class/block/" + counters.device + "/stat");
+    if (!input)
+        throw std::runtime_error("Cannot read block statistics for device '" + counters.device + "'");
+
+    std::vector<uint64_t> fields;
+    uint64_t value = 0;
+    while (input >> value)
+        fields.push_back(value);
+    if (fields.size() < 11)
+        throw std::runtime_error("Unexpected /sys/class/block/" + counters.device + "/stat format");
+
+    counters.reads = fields[0];
+    counters.sectors_read = fields[2];
+    counters.read_ms = fields[3];
+    counters.writes = fields[4];
+    counters.sectors_written = fields[6];
+    counters.write_ms = fields[7];
+    counters.io_ms = fields[9];
+    counters.weighted_io_ms = fields[10];
+    if (fields.size() >= 15)
+    {
+        counters.discards = fields[11];
+        counters.sectors_discarded = fields[13];
+        counters.discard_ms = fields[14];
+    }
+    counters.available = true;
+#else
+    throw std::runtime_error("--iostat_device is supported only on Linux");
+#endif
+    return counters;
+}
+
+uint64_t counter_delta(uint64_t after, uint64_t before)
+{
+    if (after < before)
+        throw std::runtime_error("Block-device counter decreased during benchmark");
+    return after - before;
+}
+
+block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const block_counters_t &after,
+                                          double elapsed_seconds, uint64_t query_count, uint64_t logical_read_bytes)
+{
+    block_io_stats_t stats;
+    if (!before.available || !after.available)
+        return stats;
+    stats.available = true;
+    stats.device = after.device;
+    stats.reads = counter_delta(after.reads, before.reads);
+    stats.sectors_read = counter_delta(after.sectors_read, before.sectors_read);
+    stats.read_ms = counter_delta(after.read_ms, before.read_ms);
+    stats.writes = counter_delta(after.writes, before.writes);
+    stats.sectors_written = counter_delta(after.sectors_written, before.sectors_written);
+    stats.write_ms = counter_delta(after.write_ms, before.write_ms);
+    stats.discards = counter_delta(after.discards, before.discards);
+    stats.sectors_discarded = counter_delta(after.sectors_discarded, before.sectors_discarded);
+    stats.discard_ms = counter_delta(after.discard_ms, before.discard_ms);
+    stats.io_ms = counter_delta(after.io_ms, before.io_ms);
+    stats.weighted_io_ms = counter_delta(after.weighted_io_ms, before.weighted_io_ms);
+
+    constexpr double sector_bytes = 512.0; // Linux block-stat sectors are always 512 bytes.
+    const double physical_read_bytes = stats.sectors_read * sector_bytes;
+    stats.reads_per_second = elapsed_seconds > 0 ? stats.reads / elapsed_seconds : 0;
+    stats.read_mib_per_second = elapsed_seconds > 0 ? physical_read_bytes / (1024.0 * 1024.0) / elapsed_seconds : 0;
+    stats.read_await_ms = stats.reads > 0 ? static_cast<double>(stats.read_ms) / stats.reads : 0;
+    stats.average_read_kib = stats.reads > 0 ? physical_read_bytes / 1024.0 / stats.reads : 0;
+    stats.average_queue_depth = elapsed_seconds > 0 ? stats.weighted_io_ms / (elapsed_seconds * 1000.0) : 0;
+    stats.utilization_percent = elapsed_seconds > 0 ? 100.0 * stats.io_ms / (elapsed_seconds * 1000.0) : 0;
+    stats.physical_read_kib_per_query = query_count > 0 ? physical_read_bytes / 1024.0 / query_count : 0;
+    stats.logical_read_kib_per_query = query_count > 0 ? logical_read_bytes / 1024.0 / query_count : 0;
+    stats.read_amplification = logical_read_bytes > 0 ? physical_read_bytes / logical_read_bytes : 0;
+    return stats;
+}
+} // namespace
 
 void prepare_index_page_cache(const std::string &disk_index_file, const search_disk_extra_opts &opts)
 {
@@ -47,51 +175,186 @@ void prepare_index_page_cache(const std::string &disk_index_file, const search_d
     }
 }
 
+namespace
+{
+metric_variation_t summarize_metric(const std::vector<search_result_t> &runs,
+                                    const std::function<double(const search_result_t &)> &value_of)
+{
+    metric_variation_t summary;
+    std::vector<double> values;
+    values.reserve(runs.size());
+    for (const auto &run : runs)
+        values.push_back(value_of(run));
+
+    std::sort(values.begin(), values.end());
+    const size_t n = values.size();
+    summary.min = values.front();
+    summary.max = values.back();
+    summary.median = n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2;
+    summary.mean = std::accumulate(values.begin(), values.end(), 0.0) / static_cast<double>(n);
+
+    if (n > 1)
+    {
+        double squared_error = 0;
+        for (double value : values)
+            squared_error += (value - summary.mean) * (value - summary.mean);
+        summary.variance = squared_error / static_cast<double>(n - 1);
+        summary.stddev = std::sqrt(summary.variance);
+    }
+    summary.cv_percent = summary.mean != 0 ? 100.0 * summary.stddev / std::abs(summary.mean) : 0;
+    return summary;
+}
+} // namespace
+
 search_result_t aggregate_run_results(const std::string &aggr, std::list<search_result_t> &run_results)
 {
-    if (aggr == "drop_minmax_avg_rest" and run_results.size() < 3)
-    {
+    if (run_results.empty())
+        throw std::runtime_error("Cannot aggregate an empty run set");
+    if (aggr == "drop_minmax_avg_rest" && run_results.size() < 3)
         throw std::runtime_error("For drop_minmax_avg_rest strategy at least 3 runs should be available!");
-    }
 
+    std::vector<search_result_t> selected(run_results.begin(), run_results.end());
     if (aggr == "drop_minmax_avg_rest")
     {
-        auto [min_it, max_it] = std::minmax_element(std::begin(run_results), std::end(run_results),
-                                                    [](const search_result_t &r1, const search_result_t &r2)
-                                                    { return r1.qps < r2.qps; });
-
-        run_results.erase(min_it);
-        run_results.erase(max_it);
-    }
-    if (aggr == "drop_minmax_avg_rest" or aggr == "avg")
-    {
-        search_result_t avg_result;
-        auto cnt = run_results.size();
-        for (const auto &res : run_results)
-        {
-            avg_result.qps += res.qps / cnt;
-            avg_result.recall += res.recall / cnt;
-            avg_result.mean_latency += res.mean_latency / cnt;
-            avg_result.mean_ios += res.mean_ios / cnt;
-            avg_result.mean_cpu_us += res.mean_cpu_us / cnt;
-            avg_result.mean_precompute_wait_us += res.mean_precompute_wait_us / cnt;
-            avg_result.mean_search_wait_us += res.mean_search_wait_us / cnt;
-            avg_result.mean_precompute_cpu_us += res.mean_precompute_cpu_us / cnt;
-            avg_result.mean_io_us += res.mean_io_us / cnt;
-            avg_result.mean_cache_hits += res.mean_cache_hits / cnt;
-        }
-        return avg_result;
+        std::sort(selected.begin(), selected.end(),
+                  [](const search_result_t &a, const search_result_t &b) { return a.qps < b.qps; });
+        selected.erase(selected.begin());
+        selected.pop_back();
     }
     else if (aggr == "min")
     {
-        auto min_it = std::min_element(std::begin(run_results), std::end(run_results),
-                                      [](const search_result_t &r1, const search_result_t &r2)
-                                      { return r1.qps < r2.qps; });
-
-        return *min_it;
+        auto min_it = std::min_element(selected.begin(), selected.end(),
+                                       [](const search_result_t &a, const search_result_t &b) { return a.qps < b.qps; });
+        selected = {*min_it};
+    }
+    else if (aggr != "avg")
+    {
+        throw std::runtime_error("Unknown aggregation strategy: " + aggr);
     }
 
-    throw std::runtime_error("Unknown aggregation strategy: " + aggr);
+    search_result_t result;
+    const double count = static_cast<double>(selected.size());
+    result.runs = selected.size();
+    result.block_io.available = !selected.empty() && selected.front().block_io.available;
+    if (result.block_io.available)
+        result.block_io.device = selected.front().block_io.device;
+
+    for (const auto &res : selected)
+    {
+        result.query_count += res.query_count;
+        result.elapsed_seconds += res.elapsed_seconds;
+        result.recall += res.recall / count;
+        result.mean_latency += res.mean_latency / count;
+        result.mean_ios += res.mean_ios / count;
+        result.mean_cpu_us += res.mean_cpu_us / count;
+        result.mean_io_us += res.mean_io_us / count;
+        result.mean_cache_hits += res.mean_cache_hits / count;
+        result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
+        result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
+        result.stages.graph_io_wait_work_us += res.stages.graph_io_wait_work_us;
+        result.stages.rerank_work_us += res.stages.rerank_work_us;
+        result.stages.uninstrumented_work_us += res.stages.uninstrumented_work_us;
+        result.logical_read_kib_per_query += res.logical_read_kib_per_query / count;
+        result.starters_diversification += (res.starters_diversification + 1.0) / count;
+        result.cpu.process_cpu_seconds += res.cpu.process_cpu_seconds;
+        result.block_io.available = result.block_io.available && res.block_io.available &&
+                                    res.block_io.device == result.block_io.device;
+        result.block_io.reads += res.block_io.reads;
+        result.block_io.sectors_read += res.block_io.sectors_read;
+        result.block_io.read_ms += res.block_io.read_ms;
+        result.block_io.writes += res.block_io.writes;
+        result.block_io.sectors_written += res.block_io.sectors_written;
+        result.block_io.write_ms += res.block_io.write_ms;
+        result.block_io.discards += res.block_io.discards;
+        result.block_io.sectors_discarded += res.block_io.sectors_discarded;
+        result.block_io.discard_ms += res.block_io.discard_ms;
+        result.block_io.io_ms += res.block_io.io_ms;
+        result.block_io.weighted_io_ms += res.block_io.weighted_io_ms;
+        result.pipeline.precompute_wall_us += res.pipeline.precompute_wall_us;
+        result.pipeline.producer_blocked_us += res.pipeline.producer_blocked_us;
+        result.pipeline.consumer_idle_us += res.pipeline.consumer_idle_us;
+        result.pipeline.precompute_thread_cpu_us += res.pipeline.precompute_thread_cpu_us;
+        result.pipeline.batches += res.pipeline.batches;
+        result.pipeline.queries += res.pipeline.queries;
+    }
+
+    // Pooled throughput is total work divided by total elapsed time, rather
+    // than the arithmetic mean of per-run QPS values.
+    result.qps = result.elapsed_seconds > 0 ? result.query_count / result.elapsed_seconds : 0;
+    result.cpu.cpu_us_per_query =
+        result.query_count > 0 ? result.cpu.process_cpu_seconds * 1e6 / result.query_count : 0;
+    result.cpu.average_cores =
+        result.elapsed_seconds > 0 ? result.cpu.process_cpu_seconds / result.elapsed_seconds : 0;
+    if (result.block_io.available)
+    {
+        block_counters_t zero;
+        zero.available = true;
+        zero.device = result.block_io.device;
+        block_counters_t totals = zero;
+        totals.reads = result.block_io.reads;
+        totals.sectors_read = result.block_io.sectors_read;
+        totals.read_ms = result.block_io.read_ms;
+        totals.writes = result.block_io.writes;
+        totals.sectors_written = result.block_io.sectors_written;
+        totals.write_ms = result.block_io.write_ms;
+        totals.discards = result.block_io.discards;
+        totals.sectors_discarded = result.block_io.sectors_discarded;
+        totals.discard_ms = result.block_io.discard_ms;
+        totals.io_ms = result.block_io.io_ms;
+        totals.weighted_io_ms = result.block_io.weighted_io_ms;
+        const uint64_t logical_bytes =
+            static_cast<uint64_t>(result.logical_read_kib_per_query * 1024.0 * result.query_count);
+        result.block_io =
+            calculate_block_io_stats(zero, totals, result.elapsed_seconds, result.query_count, logical_bytes);
+    }
+
+    auto &v = result.variation;
+    v.qps = summarize_metric(selected, [](const search_result_t &r) { return r.qps; });
+    v.recall = summarize_metric(selected, [](const search_result_t &r) { return r.recall; });
+    v.mean_latency = summarize_metric(selected, [](const search_result_t &r) { return r.mean_latency; });
+    v.mean_ios = summarize_metric(selected, [](const search_result_t &r) { return r.mean_ios; });
+    v.mean_cpu_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cpu_us; });
+    v.mean_io_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_io_us; });
+    v.mean_cache_hits = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cache_hits; });
+    v.query_prepare_work_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.stages.query_prepare_work_us; });
+    v.distance_compute_work_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.stages.distance_compute_work_us; });
+    v.graph_io_wait_work_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.stages.graph_io_wait_work_us; });
+    v.rerank_work_us = summarize_metric(selected, [](const search_result_t &r) { return r.stages.rerank_work_us; });
+    v.uninstrumented_work_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.stages.uninstrumented_work_us; });
+    v.logical_read_kib_per_query =
+        summarize_metric(selected, [](const search_result_t &r) { return r.logical_read_kib_per_query; });
+    v.process_cpu_seconds =
+        summarize_metric(selected, [](const search_result_t &r) { return r.cpu.process_cpu_seconds; });
+    v.cpu_us_per_query = summarize_metric(selected, [](const search_result_t &r) { return r.cpu.cpu_us_per_query; });
+    v.average_cores = summarize_metric(selected, [](const search_result_t &r) { return r.cpu.average_cores; });
+    v.physical_read_kib_per_query =
+        summarize_metric(selected, [](const search_result_t &r) { return r.block_io.physical_read_kib_per_query; });
+    v.read_amplification =
+        summarize_metric(selected, [](const search_result_t &r) { return r.block_io.read_amplification; });
+    v.reads_per_second = summarize_metric(selected, [](const search_result_t &r) { return r.block_io.reads_per_second; });
+    v.read_mib_per_second =
+        summarize_metric(selected, [](const search_result_t &r) { return r.block_io.read_mib_per_second; });
+    v.read_await_ms = summarize_metric(selected, [](const search_result_t &r) { return r.block_io.read_await_ms; });
+    v.average_read_kib = summarize_metric(selected, [](const search_result_t &r) { return r.block_io.average_read_kib; });
+    v.average_queue_depth =
+        summarize_metric(selected, [](const search_result_t &r) { return r.block_io.average_queue_depth; });
+    v.utilization_percent =
+        summarize_metric(selected, [](const search_result_t &r) { return r.block_io.utilization_percent; });
+    v.starters_diversification =
+        summarize_metric(selected, [](const search_result_t &r) { return r.starters_diversification; });
+    v.precompute_wall_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.pipeline.precompute_wall_us; });
+    v.producer_blocked_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.pipeline.producer_blocked_us; });
+    v.consumer_idle_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.pipeline.consumer_idle_us; });
+    v.precompute_thread_cpu_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.pipeline.precompute_thread_cpu_us; });
+    return result;
 }
 
 // ===========================================================================
@@ -276,13 +539,9 @@ class BatchedSearch
     {
         auto &precomp_buf = lut_slots_[precomp_slot];
 
-        diskann::Timer cpu_timer;
+        diskann::Timer wall_timer;
         precompute_func_(i0, i1, precomp_buf.data());
-        if (stats_)
-        {
-            (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
-            (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
-        }
+        pipeline_stats_.precompute_wall_us += wall_timer.elapsed();
     }
 
     void compute_starters_for_range(size_t i0, size_t i1, int precomp_slot)
@@ -316,14 +575,10 @@ class BatchedSearch
                             starter_idxs_slots_[precomp_slot].data());
         }
 
-        if (stats_)
-        {
-            (stats_ + i0)->batch_precompute_us += (float)cpu_timer.elapsed();
-            (stats_ + i0)->total_us += (float)cpu_timer.elapsed();
-        }
+        pipeline_stats_.precompute_wall_us += cpu_timer.elapsed();
     }
 
-    int acquire_slot(diskann::QueryStats *stats)
+    int acquire_slot()
     {
         diskann::Timer wait_timer;
 
@@ -331,16 +586,13 @@ class BatchedSearch
         free_precom_slots_cond_.wait(lk, [this] { return !free_precomp_slots_.empty(); });
         int precomp_slot = free_precomp_slots_.front();
         free_precomp_slots_.pop();
-        if (stats)
-        {
-            stats_->precompute_wait_us += (float)wait_timer.elapsed();
-            stats_->total_us += (float)wait_timer.elapsed();
-        }
+        pipeline_stats_.producer_blocked_us += wait_timer.elapsed();
         return precomp_slot;
     }
 
     void precomp_thread_func()
     {
+        const uint64_t cpu_start_ns = thread_cpu_time_ns();
         for (size_t i0 = 0; i0 < query_num_; i0 += batch_size_)
         {
             size_t i1 = std::min(i0 + batch_size_, query_num_);
@@ -349,7 +601,7 @@ class BatchedSearch
 
             if (precompute_lut_)
             {
-                precomp_slot = acquire_slot(stats_ ? (stats_ + i0) : nullptr);
+                precomp_slot = acquire_slot();
                 compute_lut_for_range(i0, i1, precomp_slot);
             }
 
@@ -358,11 +610,13 @@ class BatchedSearch
             {
                 if (precomp_slot == -1)
                 {
-                    precomp_slot = acquire_slot(stats_ ? (stats_ + i0) : nullptr);
+                    precomp_slot = acquire_slot();
                 }
                 compute_starters_for_range(i0, i1, precomp_slot);
             }
 
+            pipeline_stats_.batches++;
+            pipeline_stats_.queries += i1 - i0;
             std::lock_guard lg(search_queue_access_);
             search_queue_.push({i0, i1, precomp_slot});
             search_queue_cond_.notify_one();
@@ -370,6 +624,7 @@ class BatchedSearch
         std::lock_guard lg(search_queue_access_);
         search_queue_.push({0, 0, 0});
         search_queue_cond_.notify_one();
+        pipeline_stats_.precompute_thread_cpu_us = (thread_cpu_time_ns() - cpu_start_ns) / 1000.0;
     }
 
     void search(diskann::PQFlashIndex<T, CT, LabelT> *flash_index, uint32_t L, uint32_t SL, const uint32_t recall_at,
@@ -389,11 +644,7 @@ class BatchedSearch
                 std::tie(i0, i1, precomp_slot) = search_queue_.front();
                 search_queue_.pop();
 
-                if (stats_)
-                {
-                    (stats_ + i0)->search_wait_us += (float)wait_timer.elapsed();
-                    (stats_ + i0)->total_us += (float)wait_timer.elapsed();
-                }
+                pipeline_stats_.consumer_idle_us += wait_timer.elapsed();
             }
             if (i0 == 0 && i1 == 0)
                 break;
@@ -431,6 +682,11 @@ class BatchedSearch
         precomp_thread.join();
     }
 
+    const pipeline_stats_t &pipeline_stats() const
+    {
+        return pipeline_stats_;
+    }
+
     search_disk_extra_opts opts_;
     uint32_t batch_size_;
 
@@ -440,6 +696,7 @@ class BatchedSearch
     size_t query_num_;
     size_t query_dim_;
     diskann::QueryStats *stats_;
+    pipeline_stats_t pipeline_stats_;
 
     faiss::gpu::StandardGpuResources gpu_res_;
 
@@ -599,7 +856,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     // delete MKL buffers from previous runs
     mkl_free_buffers();
 
-    auto s = std::chrono::high_resolution_clock::now();
+    block_counters_t block_before = read_block_counters(opts_.iostat_device);
+    uint64_t process_cpu_start_ns = process_cpu_time_ns();
+    auto s = std::chrono::steady_clock::now();
+    pipeline_stats_t pipeline_stats;
 
     if (opts_.batch_size > 1)
     {
@@ -612,10 +872,13 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
                                         query_aligned_dim_, stats.get());
 
-        // Do not add preparation time to the total time
-        s = std::chrono::high_resolution_clock::now();
+        // Do not add preparation time to the total time.
+        block_before = read_block_counters(opts_.iostat_device);
+        process_cpu_start_ns = process_cpu_time_ns();
+        s = std::chrono::steady_clock::now();
 
         bs.search(flash_index_.get(), L, SL, recall_at, beamwidth, result_dists, result_ids_64, use_reorder_data);
+        pipeline_stats = bs.pipeline_stats();
     }
     else
     {
@@ -658,11 +921,19 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         }
     }
 
-    auto e = std::chrono::high_resolution_clock::now();
+    auto e = std::chrono::steady_clock::now();
+    const uint64_t process_cpu_end_ns = process_cpu_time_ns();
+    const block_counters_t block_after = read_block_counters(opts_.iostat_device);
     std::chrono::duration<double> diff = e - s;
 
     search_result_t result;
-    result.qps = (1.0 * query_num_) / (1.0 * diff.count());
+    result.query_count = query_num_;
+    result.elapsed_seconds = diff.count();
+    result.qps = result.elapsed_seconds > 0 ? result.query_count / result.elapsed_seconds : 0;
+    result.cpu.process_cpu_seconds = (process_cpu_end_ns - process_cpu_start_ns) / 1e9;
+    result.cpu.cpu_us_per_query = query_num_ > 0 ? result.cpu.process_cpu_seconds * 1e6 / query_num_ : 0;
+    result.cpu.average_cores = result.elapsed_seconds > 0 ? result.cpu.process_cpu_seconds / result.elapsed_seconds : 0;
+    result.pipeline = pipeline_stats;
 
     // convert uint64 ids → uint32 for recall calculation
     result_ids_u32_.assign((size_t)recall_at * query_num_, 0);
@@ -677,20 +948,30 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result.mean_cpu_us = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.cpu_us; });
 
-    result.mean_precompute_wait_us = diskann::get_mean_stats<float>(
-        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.precompute_wait_us; });
-
-    result.mean_search_wait_us = diskann::get_mean_stats<float>(
-        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.search_wait_us; });
-
-    result.mean_precompute_cpu_us = diskann::get_mean_stats<float>(
-        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.batch_precompute_us; });
-
     result.mean_io_us = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.io_us; });
 
     result.mean_cache_hits = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_cache_hits; });
+
+    uint64_t logical_read_bytes = 0;
+    double total_query_work_us = 0;
+    for (size_t i = 0; i < query_num_; ++i)
+    {
+        logical_read_bytes += stats[i].read_size;
+        total_query_work_us += stats[i].total_us;
+        result.stages.query_prepare_work_us += stats[i].query_prepare_us;
+        result.stages.distance_compute_work_us += stats[i].distance_compute_us;
+        result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
+        result.stages.rerank_work_us += stats[i].rerank_us;
+    }
+    const double measured_stage_work_us = result.stages.query_prepare_work_us +
+                                          result.stages.distance_compute_work_us +
+                                          result.stages.graph_io_wait_work_us + result.stages.rerank_work_us;
+    result.stages.uninstrumented_work_us = std::max(0.0, total_query_work_us - measured_stage_work_us);
+    result.logical_read_kib_per_query = query_num_ > 0 ? logical_read_bytes / 1024.0 / query_num_ : 0;
+    result.block_io =
+        calculate_block_io_stats(block_before, block_after, result.elapsed_seconds, query_num_, logical_read_bytes);
 
     if (calc_recall_)
     {

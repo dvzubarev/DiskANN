@@ -27,11 +27,18 @@ struct QueryStats
     float precompute_wait_us = 0; //Time that spent on waiting free slots for precomputing LUT
     float search_wait_us = 0; //Time that spent waiting on new query range with precomputed LUT
 
+    // Coarse accumulated-worker wall-time stages. They partition total_us
+    // (apart from small timer-boundary error); they are not critical-path time.
+    float query_prepare_us = 0;
+    float distance_compute_us = 0;
+    float graph_io_us = 0;
+    float rerank_us = 0;
+
     unsigned n_4k = 0;         // # of 4kB reads
     unsigned n_8k = 0;         // # of 8kB reads
     unsigned n_12k = 0;        // # of 12kB reads
     unsigned n_ios = 0;        // total # of IOs issued
-    unsigned read_size = 0;    // total # of bytes read
+    uint64_t read_size = 0;    // total # of bytes requested from the index reader
     unsigned n_cmps_saved = 0; // # cmps saved
     unsigned n_cmps = 0;       // # cmps
     unsigned n_cache_hits = 0; // # cache_hits

@@ -52,7 +52,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     std::vector<std::vector<search_result_t>> all_results;
     for (int run_num = 0; run_num < extra_opts.runs_cnt; ++run_num)
     {
-        std::vector<search_result_t> run_results;
+        std::vector<search_result_t> run_results(Lvec.size());
         for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
         {
             prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index", extra_opts);
@@ -83,7 +83,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             best_recall = std::max(result.recall, best_recall);
             if (starters_diversification == -1)
                 starters_diversification = result.starters_diversification;
-            run_results.push_back(result);
+            run_results[test_id] = result;
         }
         all_results.push_back(run_results);
     }
@@ -93,14 +93,11 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     diskann::cout.precision(2);
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
-    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits" << std::setw(16) << "QPS" << std::setw(19)
-                  << "Mean Latency (μs)" << std::setw(16) << "Mean IOs" << std::setw(20) << "Precompute (μs)"
-                  << std::setw(16) << "CPU (μs)";
+    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits" << std::setw(14) << "Pooled QPS"
+                  << std::setw(8) << "Runs" << std::setw(19) << "Mean Latency (μs)" << std::setw(16) << "Mean IOs"
+                  << std::setw(18) << "Logical KiB/q" << std::setw(16) << "CPU (μs)";
     if (print_io_time)
-    {
-        diskann::cout << std::setw(16) << "IO (μs)" << std::setw(20) << "Precomp wait (μs)" << std::setw(20)
-                      << "Search wait (μs)";
-    }
+        diskann::cout << std::setw(16) << "IO (μs)";
     if (searcher.has_ground_truth())
     {
         diskann::cout << std::setw(16) << recall_string;
@@ -111,47 +108,184 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                      "============================"
                   << std::endl;
 
-    for (int level = 0; level < Lvec.size(); ++level)
+    std::vector<search_result_t> aggregated_results(Lvec.size());
+    for (size_t level = 0; level < Lvec.size(); ++level)
     {
         std::list<search_result_t> level_results;
         for (const auto &run_results : all_results)
         {
-            if (level < (int)run_results.size())
+            if (run_results[level].query_count != 0)
                 level_results.push_back(run_results[level]);
         }
         if (level_results.empty())
             continue;
         auto ar = aggregate_run_results(extra_opts.runs_aggregate_strategy, level_results);
-        diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << ar.mean_cache_hits << std::setw(16) << ar.qps
-                      << std::setw(16) << ar.mean_latency << std::setw(16) << ar.mean_ios << std::setw(20)
-                      << ar.mean_precompute_cpu_us << std::setw(16) << ar.mean_cpu_us;
+        aggregated_results[level] = ar;
+        diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << ar.mean_cache_hits << std::setw(14) << ar.qps
+                      << std::setw(8) << ar.runs << std::setw(19) << ar.mean_latency << std::setw(16) << ar.mean_ios
+                      << std::setw(18) << ar.logical_read_kib_per_query << std::setw(16) << ar.mean_cpu_us;
         if (print_io_time)
-        {
-            diskann::cout << std::setw(16) << ar.mean_io_us << std::setw(20) << ar.mean_precompute_wait_us
-                          << std::setw(20) << ar.mean_search_wait_us;
-        }
+            diskann::cout << std::setw(16) << ar.mean_io_us;
         if (searcher.has_ground_truth())
-        {
             diskann::cout << std::setw(16) << ar.recall;
-        }
         diskann::cout << std::endl;
+    }
+
+    if (extra_opts.runs_cnt > 1)
+    {
+        diskann::cout << "\nRun-to-run variability over selected runs (Var is sample variance):\n";
+        diskann::cout << std::setw(6) << "L" << std::setw(24) << "Metric" << std::setw(16) << "Mean"
+                      << std::setw(16) << "Min" << std::setw(16) << "Max" << std::setw(16) << "StdDev"
+                      << std::setw(14) << "CV (%)" << std::setw(18) << "Variance" << std::endl;
+        auto print_variation = [](uint32_t L, const std::string &name, const metric_variation_t &v,
+                                  double scale = 1.0)
+        {
+            diskann::cout << std::setw(6) << L << std::setw(24) << name << std::setw(16) << v.mean / scale
+                          << std::setw(16) << v.min / scale << std::setw(16) << v.max / scale << std::setw(16)
+                          << v.stddev / scale << std::setw(14) << v.cv_percent << std::setw(18)
+                          << v.variance / (scale * scale) << std::endl;
+        };
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &ar = aggregated_results[level];
+            if (ar.query_count == 0)
+                continue;
+            const auto &v = ar.variation;
+            print_variation(Lvec[level], "QPS", v.qps);
+            if (searcher.has_ground_truth())
+                print_variation(Lvec[level], recall_string, v.recall);
+            print_variation(Lvec[level], "Mean latency (us)", v.mean_latency);
+            print_variation(Lvec[level], "Mean logical IOs", v.mean_ios);
+            print_variation(Lvec[level], "Mean CPU (us)", v.mean_cpu_us);
+            if (print_io_time)
+                print_variation(Lvec[level], "Mean IO time (us)", v.mean_io_us);
+            print_variation(Lvec[level], "Mean cache hits", v.mean_cache_hits);
+            print_variation(Lvec[level], "Prepare work (ms)", v.query_prepare_work_us, 1000.0);
+            print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
+            print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
+            print_variation(Lvec[level], "Rerank work (ms)", v.rerank_work_us, 1000.0);
+            print_variation(Lvec[level], "Uninstrumented work(ms)", v.uninstrumented_work_us, 1000.0);
+            print_variation(Lvec[level], "Logical KiB/query", v.logical_read_kib_per_query);
+            print_variation(Lvec[level], "Process CPU (s)", v.process_cpu_seconds);
+            print_variation(Lvec[level], "Process CPU (us/query)", v.cpu_us_per_query);
+            print_variation(Lvec[level], "Average CPU cores", v.average_cores);
+            if (ar.block_io.available)
+            {
+                print_variation(Lvec[level], "Physical KiB/query", v.physical_read_kib_per_query);
+                print_variation(Lvec[level], "Read amplification", v.read_amplification);
+                print_variation(Lvec[level], "Device reads/s", v.reads_per_second);
+                print_variation(Lvec[level], "Device read MiB/s", v.read_mib_per_second);
+                print_variation(Lvec[level], "Device read await (ms)", v.read_await_ms);
+                print_variation(Lvec[level], "Device read request KiB", v.average_read_kib);
+                print_variation(Lvec[level], "Device average queue", v.average_queue_depth);
+                print_variation(Lvec[level], "Device utilization (%)", v.utilization_percent);
+            }
+            if (ar.starters_diversification >= 0)
+                print_variation(Lvec[level], "Starter diversification", v.starters_diversification);
+            if (extra_opts.batch_size > 1)
+            {
+                print_variation(Lvec[level], "Precompute wall (ms)", v.precompute_wall_us, 1000.0);
+                print_variation(Lvec[level], "Producer blocked (ms)", v.producer_blocked_us, 1000.0);
+                print_variation(Lvec[level], "Consumer idle (ms)", v.consumer_idle_us, 1000.0);
+                print_variation(Lvec[level], "Precompute thread CPU(ms)", v.precompute_thread_cpu_us, 1000.0);
+            }
+        }
+    }
+
+    diskann::cout << "\nCoarse search stages (accumulated worker wall time across selected runs; stages add up to Query work):\n";
+    diskann::cout << std::setw(6) << "L" << std::setw(16) << "Query work s" << std::setw(14) << "Prepare s"
+                  << std::setw(15) << "Distance s" << std::setw(15) << "Graph IO s" << std::setw(14)
+                  << "Rerank s" << std::setw(18) << "Uninstrumented s" << std::setw(12) << "Dist %"
+                  << std::setw(12) << "IO %" << std::setw(16) << "Work/run wall" << std::endl;
+    for (size_t level = 0; level < Lvec.size(); ++level)
+    {
+        const auto &ar = aggregated_results[level];
+        if (ar.query_count == 0)
+            continue;
+        const auto &s = ar.stages;
+        const double query_work_us = s.query_prepare_work_us + s.distance_compute_work_us +
+                                     s.graph_io_wait_work_us + s.rerank_work_us + s.uninstrumented_work_us;
+        const double wall_us = ar.elapsed_seconds * 1e6;
+        diskann::cout << std::setw(6) << Lvec[level] << std::setw(16) << query_work_us / 1e6 << std::setw(14)
+                      << s.query_prepare_work_us / 1e6 << std::setw(15) << s.distance_compute_work_us / 1e6
+                      << std::setw(15) << s.graph_io_wait_work_us / 1e6 << std::setw(14) << s.rerank_work_us / 1e6
+                      << std::setw(18) << s.uninstrumented_work_us / 1e6 << std::setw(12)
+                      << (query_work_us > 0 ? 100.0 * s.distance_compute_work_us / query_work_us : 0) << std::setw(12)
+                      << (query_work_us > 0 ? 100.0 * s.graph_io_wait_work_us / query_work_us : 0) << std::setw(16)
+                      << (wall_us > 0 ? query_work_us / wall_us : 0) << std::endl;
+    }
+
+    diskann::cout << "\nCPU diagnostics (totals/pooled values across selected runs):\n";
+    diskann::cout << std::setw(6) << "L" << std::setw(20) << "Process CPU (s)" << std::setw(22)
+                  << "Process CPU (us/q)" << std::setw(18) << "Average cores" << std::endl;
+    for (size_t level = 0; level < Lvec.size(); ++level)
+    {
+        const auto &ar = aggregated_results[level];
+        if (ar.query_count == 0)
+            continue;
+        diskann::cout << std::setw(6) << Lvec[level] << std::setw(20) << ar.cpu.process_cpu_seconds << std::setw(22)
+                      << ar.cpu.cpu_us_per_query << std::setw(18) << ar.cpu.average_cores << std::endl;
+    }
+
+    if (!extra_opts.iostat_device.empty())
+    {
+        diskann::cout << "\nBlock-device diagnostics (device-wide counters; concurrent IO contaminates these values):\n";
+        diskann::cout << std::setw(6) << "L" << std::setw(12) << "Device" << std::setw(14) << "Reads/s"
+                      << std::setw(16) << "Read MiB/s" << std::setw(14) << "Await ms" << std::setw(14)
+                      << "Req KiB" << std::setw(12) << "Avg QD" << std::setw(12) << "Util %" << std::setw(18)
+                      << "Physical KiB/q" << std::setw(17) << "Logical KiB/q" << std::setw(12) << "Read amp"
+                      << std::setw(12) << "Writes" << std::setw(12) << "Discards" << std::endl;
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &ar = aggregated_results[level];
+            if (ar.query_count == 0 || !ar.block_io.available)
+                continue;
+            const auto &io = ar.block_io;
+            diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << io.device << std::setw(14)
+                          << io.reads_per_second << std::setw(16) << io.read_mib_per_second << std::setw(14)
+                          << io.read_await_ms << std::setw(14) << io.average_read_kib << std::setw(12)
+                          << io.average_queue_depth << std::setw(12) << io.utilization_percent << std::setw(18)
+                          << io.physical_read_kib_per_query << std::setw(17) << io.logical_read_kib_per_query
+                          << std::setw(12) << io.read_amplification << std::setw(12) << io.writes << std::setw(12)
+                          << io.discards << std::endl;
+        }
+    }
+
+    if (extra_opts.batch_size > 1)
+    {
+        diskann::cout << "\nBatched pipeline diagnostics (totals across selected runs; waits are pipeline stalls, not latency):\n";
+        diskann::cout << std::setw(6) << "L" << std::setw(18) << "Precompute (ms)" << std::setw(22)
+                      << "Producer blocked (ms)" << std::setw(20) << "Consumer idle (ms)" << std::setw(14)
+                      << "Precomp CPU (ms)" << std::setw(14) << "Batches" << std::setw(14) << "Queries" << std::endl;
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &ar = aggregated_results[level];
+            if (ar.query_count == 0)
+                continue;
+            diskann::cout << std::setw(6) << Lvec[level] << std::setw(18) << ar.pipeline.precompute_wall_us / 1000.0
+                          << std::setw(22) << ar.pipeline.producer_blocked_us / 1000.0 << std::setw(20)
+                          << ar.pipeline.consumer_idle_us / 1000.0 << std::setw(20)
+                          << ar.pipeline.precompute_thread_cpu_us / 1000.0 << std::setw(14) << ar.pipeline.batches
+                          << std::setw(14) << ar.pipeline.queries << std::endl;
+        }
     }
 
     diskann::cout << "Starters diversification across all queries: " << starters_diversification << std::endl;
 
     // --- save results -----------------------------------------------------
     diskann::cout << "Done searching. Now saving results " << std::endl;
-    uint64_t test_id = 0;
-    for (auto L : Lvec)
+    for (size_t test_id = 0; test_id < Lvec.size(); ++test_id)
     {
-        if (L < recall_at)
+        const uint32_t L = Lvec[test_id];
+        const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[test_id];
+        if (L + SL < recall_at)
             continue;
 
         std::string cur_result_path = result_output_prefix + "_" + std::to_string(L) + "_idx_uint32.bin";
         diskann::save_bin<uint32_t>(cur_result_path, query_result_ids[test_id].data(), query_num, recall_at);
 
         cur_result_path = result_output_prefix + "_" + std::to_string(L) + "_dists_float.bin";
-        diskann::save_bin<float>(cur_result_path, query_result_dists[test_id++].data(), query_num, recall_at);
+        diskann::save_bin<float>(cur_result_path, query_result_dists[test_id].data(), query_num, recall_at);
     }
 
     return best_recall >= fail_if_recall_below ? 0 : -1;
@@ -224,9 +358,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("runs_cnt", po::value<uint32_t>(&extra_opts.runs_cnt)->default_value(extra_opts.runs_cnt),
                                        "If runs_cnt > 1 launch specified number of runs and aggregate results according to --runs_aggregate_strategy.");
         optional_configs.add_options()("runs_aggregate_strategy", po::value<std::string>(&extra_opts.runs_aggregate_strategy)->default_value(extra_opts.runs_aggregate_strategy),
-                                       "Runs aggregation strategy (avg by default)."
-                                       "Possible values: avg - average all metrics; drop_minmax_avg_rest - drop runs with min/max QPS and average the rest;"
-                                       " min - select the run with minimal QPS.");
+                                       "Runs aggregation strategy (avg by default). "
+                                       "QPS is always pooled as total queries / total elapsed time over selected runs. "
+                                       "Possible values: avg - use all runs; drop_minmax_avg_rest - drop runs with min/max QPS; "
+                                       "min - select the run with minimal QPS.");
 
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
                                        "Process queries in batches. It has effect only when using with faiss indices.");
@@ -254,6 +389,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("os_page_cache_loading_rate", po::value<double>(&extra_opts.os_page_cache_loading_rate)->default_value(extra_opts.os_page_cache_loading_rate),
                                        "When use_os_page_cache is true, preload a portion of pages before search."
                                        "When this value is 0, drop cache for all pages, when 1 load all pages sequentially.");
+        optional_configs.add_options()("iostat_device", po::value<std::string>(&extra_opts.iostat_device)->default_value(""),
+                                       "Linux block device whose /sys/class/block/<device>/stat counters are sampled "
+                                       "around each run (for example nvme3n1 or /dev/nvme3n1).");
         optional_configs.add_options()("faiss_gpu_pinned_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_pinned_mem_gb)->default_value(extra_opts.faiss_gpu_pinned_mem_gb),
                                        "Propagated to faiss::gpu::StandardGpuResources::setPinnedMemory()");
         optional_configs.add_options()("faiss_gpu_temp_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_temp_mem_gb)->default_value(extra_opts.faiss_gpu_temp_mem_gb),
