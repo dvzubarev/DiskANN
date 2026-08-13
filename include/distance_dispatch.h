@@ -46,17 +46,24 @@ using L2FloatKernel = float (*)(const float *a, const float *b, uint32_t size);
 using IPFloatKernel = float (*)(const float *a, const float *b, uint32_t size);
 using L2Float16Kernel = float (*)(const float16_t *a, const float16_t *b, uint32_t length);
 using L2UInt8Kernel = float (*)(const uint8_t *a, const uint8_t *b, uint32_t size);
+using NormalizeFloatKernel = void (*)(const float *source, float *target, uint32_t size);
+using PQPreprocessFloatKernel = void (*)(float *query, const float *centroid, const float *rotation,
+                                         float *rotation_scratch, uint32_t size);
 
 // ------------------------------------------------------------------
 // AVX2 baseline kernels (src/distance.cpp). Always linked; the fallback.
 // ------------------------------------------------------------------
 float l2_float_avx2(const float *a, const float *b, uint32_t size);
 float ip_float_avx2(const float *a, const float *b, uint32_t size);
-// Scalar loop — the historical SlowDistanceL2<float16_t> body, unchanged.
+// F16C-vectorized float16 baseline with a scalar tail.
 float l2_float16_avx2(const float16_t *a, const float16_t *b, uint32_t length);
 // uint8 L2: widen to int16, subtract, _mm256_madd_epi16 squares pairs to int32.
 // 16 bytes/iter; scalar tail for size % 16.
 float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size);
+// Normalize source into target. Source and target may be the same buffer.
+void normalize_float_avx2(const float *source, float *target, uint32_t size);
+void pq_preprocess_float_avx2(float *query, const float *centroid, const float *rotation,
+                              float *rotation_scratch, uint32_t size);
 
 // ------------------------------------------------------------------
 // AVX512 kernels (src/distance_avx512.cpp). 512-bit fp32 + F16C-style fp16.
@@ -66,6 +73,9 @@ float ip_float_avx512(const float *a, const float *b, uint32_t size);
 float l2_float16_avx512(const float16_t *a, const float16_t *b, uint32_t length);
 // uint8 L2: 32 bytes/iter via _mm512_cvtepu8_epi16 + _mm512_madd_epi16.
 float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size);
+void normalize_float_avx512(const float *source, float *target, uint32_t size);
+void pq_preprocess_float_avx512(float *query, const float *centroid, const float *rotation,
+                                float *rotation_scratch, uint32_t size);
 
 // ------------------------------------------------------------------
 // AVX512_SPR kernels (src/distance_avx512_spr.cpp). Native fp16 math.
@@ -86,11 +96,16 @@ L2FloatKernel pick_l2_float_kernel();
 IPFloatKernel pick_ip_float_kernel();
 L2Float16Kernel pick_l2_float16_kernel();
 L2UInt8Kernel pick_l2_uint8_kernel();
+NormalizeFloatKernel pick_normalize_float_kernel();
+PQPreprocessFloatKernel pick_pq_preprocess_float_kernel();
 
 float l2_float_dispatch(const float *a, const float *b, uint32_t size);
 float ip_float_dispatch(const float *a, const float *b, uint32_t size);
 float l2_float16_dispatch(const float16_t *a, const float16_t *b, uint32_t length);
 float l2_uint8_dispatch(const uint8_t *a, const uint8_t *b, uint32_t size);
+void normalize_float_dispatch(const float *source, float *target, uint32_t size);
+void pq_preprocess_float_dispatch(float *query, const float *centroid, const float *rotation,
+                                  float *rotation_scratch, uint32_t size);
 
 template <typename T>
 inline float l2_dist(const T *a, const T *b, uint32_t size)

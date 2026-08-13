@@ -25,6 +25,8 @@
 
 #include <immintrin.h>
 
+#include <cmath>
+
 #include "distance_dispatch.h"
 
 namespace diskann
@@ -139,6 +141,114 @@ float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size)
         result += d * d;
     }
     return (float)result;
+}
+
+// ------------------------------------------------------------------
+// PQ query centering and optional OPQ rotation. The rotation matrix is laid
+// out by input dimension, so this SAXPY-style traversal reads every matrix row
+// contiguously and accumulates 16 output dimensions at a time. This avoids the
+// cache-hostile strided matrix reads in the original output-major scalar loop.
+// ------------------------------------------------------------------
+void pq_preprocess_float_avx512(float *query, const float *centroid, const float *rotation,
+                                float *rotation_scratch, uint32_t size)
+{
+    uint32_t i = 0;
+    for (; i + 16 <= size; i += 16)
+    {
+        _mm512_storeu_ps(query + i,
+                         _mm512_sub_ps(_mm512_loadu_ps(query + i), _mm512_loadu_ps(centroid + i)));
+    }
+    if (i < size)
+    {
+        const __mmask16 mask = (__mmask16)((1u << (size - i)) - 1u);
+        _mm512_mask_storeu_ps(query + i, mask,
+                              _mm512_sub_ps(_mm512_maskz_loadu_ps(mask, query + i),
+                                            _mm512_maskz_loadu_ps(mask, centroid + i)));
+    }
+
+    if (rotation == nullptr)
+    {
+        return;
+    }
+
+    i = 0;
+    for (; i + 16 <= size; i += 16)
+    {
+        _mm512_storeu_ps(rotation_scratch + i, _mm512_setzero_ps());
+    }
+    for (; i < size; ++i)
+    {
+        rotation_scratch[i] = 0.0f;
+    }
+
+    for (uint32_t input = 0; input < size; ++input)
+    {
+        const __m512 value = _mm512_set1_ps(query[input]);
+        const float *row = rotation + static_cast<size_t>(input) * size;
+        uint32_t output = 0;
+        for (; output + 16 <= size; output += 16)
+        {
+            const __m512 accumulated = _mm512_loadu_ps(rotation_scratch + output);
+            _mm512_storeu_ps(rotation_scratch + output,
+                             _mm512_fmadd_ps(value, _mm512_loadu_ps(row + output), accumulated));
+        }
+        if (output < size)
+        {
+            const __mmask16 mask = (__mmask16)((1u << (size - output)) - 1u);
+            const __m512 accumulated = _mm512_maskz_loadu_ps(mask, rotation_scratch + output);
+            const __m512 coefficients = _mm512_maskz_loadu_ps(mask, row + output);
+            _mm512_mask_storeu_ps(rotation_scratch + output, mask,
+                                  _mm512_fmadd_ps(value, coefficients, accumulated));
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// fp32 normalization: vectorized sum-of-squares followed by scale/copy.
+// Unaligned loads/stores and a masked tail support arbitrary query buffers
+// and dimensions. A zero vector remains zero.
+// ------------------------------------------------------------------
+void normalize_float_avx512(const float *source, float *target, uint32_t size)
+{
+    __m512 sum = _mm512_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 16 <= size; i += 16)
+    {
+        const __m512 values = _mm512_loadu_ps(source + i);
+        sum = _mm512_fmadd_ps(values, values, sum);
+    }
+    if (i < size)
+    {
+        const __mmask16 mask = (__mmask16)((1u << (size - i)) - 1u);
+        const __m512 values = _mm512_maskz_loadu_ps(mask, source + i);
+        sum = _mm512_fmadd_ps(values, values, sum);
+    }
+    const float norm_squared = _mm512_reduce_add_ps(sum);
+
+    if (norm_squared == 0.0f)
+    {
+        for (i = 0; i + 16 <= size; i += 16)
+        {
+            _mm512_storeu_ps(target + i, _mm512_setzero_ps());
+        }
+        for (; i < size; ++i)
+        {
+            target[i] = 0.0f;
+        }
+        return;
+    }
+
+    const __m512 inverse_norm = _mm512_set1_ps(1.0f / std::sqrt(norm_squared));
+    for (i = 0; i + 16 <= size; i += 16)
+    {
+        _mm512_storeu_ps(target + i, _mm512_mul_ps(_mm512_loadu_ps(source + i), inverse_norm));
+    }
+    if (i < size)
+    {
+        const __mmask16 mask = (__mmask16)((1u << (size - i)) - 1u);
+        const __m512 values = _mm512_maskz_loadu_ps(mask, source + i);
+        _mm512_mask_storeu_ps(target + i, mask, _mm512_mul_ps(values, inverse_norm));
+    }
 }
 
 } // namespace diskann

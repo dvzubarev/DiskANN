@@ -12,6 +12,7 @@
 
 #include "simd_utils.h"
 #include <cosine_similarity.h>
+#include <cmath>
 #include <iostream>
 
 #include "distance.h"
@@ -265,7 +266,101 @@ float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size)
 #endif
 }
 
-// ==================================================================
+// ---- PQ query preprocessing --------------------------------------
+// Center the query and, when requested, multiply by the transposed OPQ
+// rotation matrix using contiguous matrix reads and AVX2 FMA.
+void pq_preprocess_float_avx2(float *query, const float *centroid, const float *rotation,
+                              float *rotation_scratch, uint32_t size)
+{
+    uint32_t i = 0;
+    for (; i + 8 <= size; i += 8)
+    {
+        _mm256_storeu_ps(query + i,
+                         _mm256_sub_ps(_mm256_loadu_ps(query + i), _mm256_loadu_ps(centroid + i)));
+    }
+    for (; i < size; ++i)
+    {
+        query[i] -= centroid[i];
+    }
+
+    if (rotation == nullptr)
+    {
+        return;
+    }
+
+    i = 0;
+    for (; i + 8 <= size; i += 8)
+    {
+        _mm256_storeu_ps(rotation_scratch + i, _mm256_setzero_ps());
+    }
+    for (; i < size; ++i)
+    {
+        rotation_scratch[i] = 0.0f;
+    }
+
+    // rotmat_tr stores one contiguous output row for each input dimension.
+    // Broadcasting each query value lets us accumulate eight outputs at once.
+    for (uint32_t input = 0; input < size; ++input)
+    {
+        const __m256 value = _mm256_set1_ps(query[input]);
+        const float *row = rotation + static_cast<size_t>(input) * size;
+        uint32_t output = 0;
+        for (; output + 8 <= size; output += 8)
+        {
+            const __m256 accumulated = _mm256_loadu_ps(rotation_scratch + output);
+            _mm256_storeu_ps(rotation_scratch + output,
+                             _mm256_fmadd_ps(value, _mm256_loadu_ps(row + output), accumulated));
+        }
+        for (; output < size; ++output)
+        {
+            rotation_scratch[output] += query[input] * row[output];
+        }
+    }
+}
+
+// ---- fp32 normalization ------------------------------------------
+// Two vectorized passes: accumulate sum-of-squares, then scale and copy.
+// A zero vector is kept zero instead of producing NaNs by dividing by zero.
+void normalize_float_avx2(const float *source, float *target, uint32_t size)
+{
+    __m256 sum = _mm256_setzero_ps();
+    uint32_t i = 0;
+    for (; i + 8 <= size; i += 8)
+    {
+        const __m256 values = _mm256_loadu_ps(source + i);
+        sum = _mm256_fmadd_ps(values, values, sum);
+    }
+    float norm_squared = _mm256_reduce_add_ps(sum);
+    for (; i < size; ++i)
+    {
+        norm_squared += source[i] * source[i];
+    }
+
+    if (norm_squared == 0.0f)
+    {
+        for (i = 0; i + 8 <= size; i += 8)
+        {
+            _mm256_storeu_ps(target + i, _mm256_setzero_ps());
+        }
+        for (; i < size; ++i)
+        {
+            target[i] = 0.0f;
+        }
+        return;
+    }
+
+    const __m256 inverse_norm = _mm256_set1_ps(1.0f / std::sqrt(norm_squared));
+    for (i = 0; i + 8 <= size; i += 8)
+    {
+        _mm256_storeu_ps(target + i, _mm256_mul_ps(_mm256_loadu_ps(source + i), inverse_norm));
+    }
+    const float scalar_inverse_norm = _mm_cvtss_f32(_mm256_castps256_ps128(inverse_norm));
+    for (; i < size; ++i)
+    {
+        target[i] = source[i] * scalar_inverse_norm;
+    }
+}
+
 // ==================================================================
 // Runtime dispatch initializer + wrappers.
 //
@@ -343,6 +438,33 @@ float l2_uint8_dispatch(const uint8_t *a, const uint8_t *b, uint32_t size)
 {
     static const L2UInt8Kernel kernel = pick_l2_uint8_kernel();
     return kernel(a, b, size);
+}
+
+NormalizeFloatKernel pick_normalize_float_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return normalize_float_avx512;
+    return normalize_float_avx2;
+}
+
+void normalize_float_dispatch(const float *source, float *target, uint32_t size)
+{
+    static const NormalizeFloatKernel kernel = pick_normalize_float_kernel();
+    kernel(source, target, size);
+}
+
+PQPreprocessFloatKernel pick_pq_preprocess_float_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return pq_preprocess_float_avx512;
+    return pq_preprocess_float_avx2;
+}
+
+void pq_preprocess_float_dispatch(float *query, const float *centroid, const float *rotation,
+                                  float *rotation_scratch, uint32_t size)
+{
+    static const PQPreprocessFloatKernel kernel = pick_pq_preprocess_float_kernel();
+    kernel(query, centroid, rotation, rotation_scratch, size);
 }
 
 //
@@ -847,12 +969,7 @@ void AVXNormalizedCosineDistanceFloat::preprocess_query(const float *query_vec, 
 void AVXNormalizedCosineDistanceFloat::normalize_and_copy(const float *query_vec, const uint32_t query_dim,
                                                           float *query_target) const
 {
-    float norm = get_norm(query_vec, query_dim);
-
-    for (uint32_t i = 0; i < query_dim; i++)
-    {
-        query_target[i] = query_vec[i] / norm;
-    }
+    normalize_float_dispatch(query_vec, query_target, query_dim);
 }
 
 // Get the right distance function for the given metric.

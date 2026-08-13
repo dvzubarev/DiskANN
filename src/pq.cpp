@@ -6,6 +6,7 @@
 #include "gperftools/malloc_extension.h"
 #endif
 #include "pq.h"
+#include "distance_dispatch.h"
 #include "partition.h"
 #include "math_utils.h"
 #include "tsl/robin_map.h"
@@ -170,22 +171,15 @@ uint32_t FixedChunkPQTable::get_num_chunks()
 
 void FixedChunkPQTable::preprocess_query(float *query_vec)
 {
-    for (uint32_t d = 0; d < ndims; d++)
+    if (!use_rotation)
     {
-        query_vec[d] -= centroid[d];
+        pq_preprocess_float_dispatch(query_vec, centroid, nullptr, nullptr, ndims);
+        return;
     }
-    std::vector<float> tmp(ndims, 0);
-    if (use_rotation)
-    {
-        for (uint32_t d = 0; d < ndims; d++)
-        {
-            for (uint32_t d1 = 0; d1 < ndims; d1++)
-            {
-                tmp[d] += query_vec[d1] * rotmat_tr[d1 * ndims + d];
-            }
-        }
-        std::memcpy(query_vec, tmp.data(), ndims * sizeof(float));
-    }
+
+    std::vector<float> rotated_query(ndims);
+    pq_preprocess_float_dispatch(query_vec, centroid, rotmat_tr, rotated_query.data(), ndims);
+    std::memcpy(query_vec, rotated_query.data(), ndims * sizeof(float));
 }
 
 // assumes pre-processed query
