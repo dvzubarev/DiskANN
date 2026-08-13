@@ -50,12 +50,17 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     double starters_diversification = -1;
 
     std::vector<std::vector<search_result_t>> all_results;
+    bool warmup_complete = !extra_opts.warmup;
     for (int run_num = 0; run_num < extra_opts.runs_cnt; ++run_num)
     {
         std::vector<search_result_t> run_results(Lvec.size());
         for (uint32_t test_id = 0; test_id < Lvec.size(); test_id++)
         {
-            prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index", extra_opts);
+            // In steady-state mode, prepare the cache only before warm-up.
+            // Re-evicting between measured repetitions would undo the warmed state.
+            if (!extra_opts.warmup || !warmup_complete)
+                prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index",
+                                         extra_opts);
 
             uint32_t L = Lvec[test_id];
             uint32_t SL = 0;
@@ -67,6 +72,12 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 diskann::cout << "Ignoring search with L:" << L + SL << " since it's smaller than K:" << recall_at
                               << std::endl;
                 continue;
+            }
+
+            if (!warmup_complete)
+            {
+                searcher.warmup(recall_at, L, SL, optimized_beamwidth, use_reorder_data, query_filters);
+                warmup_complete = true;
             }
 
             query_result_ids[test_id].resize(recall_at * query_num);
@@ -362,6 +373,14 @@ int main(int argc, char **argv)
                                        "QPS is always pooled as total queries / total elapsed time over selected runs. "
                                        "Possible values: avg - use all runs; drop_minmax_avg_rest - drop runs with min/max QPS; "
                                        "min - select the run with minimal QPS.");
+        optional_configs.add_options()("warmup", po::bool_switch(&extra_opts.warmup)->default_value(false),
+                                       "Warm up a deterministic strided query subset before measured runs.");
+        optional_configs.add_options()("warmup_seconds", po::value<double>(&extra_opts.warmup_seconds)->default_value(extra_opts.warmup_seconds),
+                                       "Minimum warm-up elapsed time in seconds.");
+        optional_configs.add_options()("warmup_min_queries", po::value<uint64_t>(&extra_opts.warmup_min_queries)->default_value(extra_opts.warmup_min_queries),
+                                       "Minimum number of warm-up queries completed.");
+        optional_configs.add_options()("warmup_query_fraction", po::value<double>(&extra_opts.warmup_query_fraction)->default_value(extra_opts.warmup_query_fraction),
+                                       "Fraction of evenly spaced queries in each warm-up pass (0 < fraction <= 1).");
 
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
                                        "Process queries in batches. It has effect only when using with faiss indices.");
@@ -451,6 +470,9 @@ int main(int argc, char **argv)
             extra_opts.use_all_cached_orig_vecs = true;
         if (vm["use_os_page_cache"].as<bool>())
             extra_opts.use_os_page_cache = true;
+        if (extra_opts.warmup_seconds < 0 || extra_opts.warmup_query_fraction <= 0 ||
+            extra_opts.warmup_query_fraction > 1)
+            throw std::invalid_argument("warmup_seconds must be non-negative and warmup_query_fraction must be in (0, 1]");
 
     }
     catch (const std::exception &ex)

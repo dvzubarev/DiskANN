@@ -985,6 +985,108 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 }
 
 template <typename T, typename CT, typename LabelT>
+void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth,
+                                               bool use_reorder_data,
+                                               const std::vector<std::string> &query_filters)
+{
+    if (query_num_ == 0)
+        return;
+
+    const bool filtered_search = !query_filters.empty();
+    if (filtered_search && query_filters.size() != 1 && query_filters.size() != query_num_)
+        throw std::runtime_error("Mismatch in number of queries and size of query filters file");
+
+    size_t pass_queries = std::max<size_t>(1, (size_t)std::ceil(query_num_ * opts_.warmup_query_fraction));
+    pass_queries = std::max<size_t>(pass_queries, num_threads_);
+    if (opts_.batch_size > 1)
+        pass_queries = std::max<size_t>(pass_queries, opts_.batch_size);
+    pass_queries = std::min(pass_queries, query_num_);
+
+    std::vector<size_t> source_ids(pass_queries);
+    std::vector<T> warm_queries(pass_queries * query_aligned_dim_);
+    std::vector<CT> warm_compressed;
+    if (compressed_query_)
+        warm_compressed.resize(pass_queries * aligned_compressed_query_dim_);
+    for (size_t j = 0; j < pass_queries; ++j)
+    {
+        const size_t source = j * query_num_ / pass_queries;
+        source_ids[j] = source;
+        std::copy_n(query_ + source * query_aligned_dim_, query_aligned_dim_,
+                    warm_queries.data() + j * query_aligned_dim_);
+        if (compressed_query_)
+            std::copy_n(compressed_query_ + source * aligned_compressed_query_dim_, aligned_compressed_query_dim_,
+                        warm_compressed.data() + j * aligned_compressed_query_dim_);
+    }
+
+    omp_set_num_threads((int)num_threads_);
+    std::vector<uint64_t> ids(pass_queries * recall_at);
+    std::vector<float> dists(pass_queries * recall_at);
+    uint64_t completed = 0;
+    uint64_t passes = 0;
+    const auto start = std::chrono::steady_clock::now();
+
+    diskann::cout << "Warm-up: " << pass_queries << " evenly spaced queries/pass, minimum "
+                  << opts_.warmup_seconds << " s and " << opts_.warmup_min_queries << " queries" << std::endl;
+
+    if (opts_.batch_size > 1)
+    {
+        if (opts_.unpack_faiss_codes)
+            flash_index_->unpack_faiss_codes();
+        auto stats = std::make_unique<diskann::QueryStats[]>(pass_queries);
+        BatchedSearch<T, CT, LabelT> bs(flash_index_->get_faiss_storage(), std::move(starters_copy()), opts_,
+                                        warm_queries.data(), pass_queries, query_aligned_dim_, stats.get());
+        do
+        {
+            bs.search(flash_index_.get(), L, SL, recall_at, beamwidth, dists, ids, use_reorder_data);
+            completed += pass_queries;
+            ++passes;
+        } while (completed < opts_.warmup_min_queries ||
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() <
+                     opts_.warmup_seconds);
+    }
+    else
+    {
+        do
+        {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int64_t j = 0; j < (int64_t)pass_queries; ++j)
+            {
+                diskann::QueryStats stats;
+                if (!filtered_search)
+                {
+                    if (!compressed_query_)
+                        flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_, recall_at, L,
+                                                         ids.data() + j * recall_at, dists.data() + j * recall_at,
+                                                         beamwidth, use_reorder_data, &stats);
+                    else
+                        flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_,
+                                                         warm_compressed.data() + j * aligned_compressed_query_dim_,
+                                                         recall_at, L, ids.data() + j * recall_at,
+                                                         dists.data() + j * recall_at, beamwidth, &stats);
+                }
+                else
+                {
+                    const std::string &filter =
+                        query_filters.size() == 1 ? query_filters[0] : query_filters[source_ids[j]];
+                    LabelT label = flash_index_->get_converted_label(filter);
+                    flash_index_->cached_beam_search(warm_queries.data() + j * query_aligned_dim_, recall_at, L,
+                                                     ids.data() + j * recall_at, dists.data() + j * recall_at,
+                                                     beamwidth, true, label, use_reorder_data, &stats);
+                }
+            }
+            completed += pass_queries;
+            ++passes;
+        } while (completed < opts_.warmup_min_queries ||
+                 std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count() <
+                     opts_.warmup_seconds);
+    }
+
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    diskann::cout << "Warm-up complete: " << completed << " queries in " << elapsed << " s (" << passes
+                  << " passes)" << std::endl;
+}
+
+template <typename T, typename CT, typename LabelT>
 search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uint32_t L, uint32_t SL,
                                                           uint32_t beamwidth, bool use_reorder_data,
                                                           std::vector<uint64_t> &result_ids_64,

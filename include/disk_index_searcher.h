@@ -51,6 +51,13 @@ struct search_disk_extra_opts
     uint32_t runs_cnt = 1;
     std::string runs_aggregate_strategy = "avg";
 
+    // Optional steady-state warm-up. A deterministic strided subset is
+    // repeated until both the duration and query-count requirements are met.
+    bool warmup = false;
+    double warmup_seconds = 5.0;
+    uint64_t warmup_min_queries = 300;
+    double warmup_query_fraction = 0.001;
+
     uint32_t batch_size = 1;
     bool precompute_on_gpu = false;
     bool unpack_faiss_codes = false;
@@ -288,6 +295,10 @@ class DiskIndexSearcher
     search_result_t search(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth,
                            bool use_reorder_data, std::vector<uint64_t> &result_ids_64,
                            std::vector<float> &result_dists);
+
+    /// Exercise deterministic, evenly spaced queries without recording them.
+    void warmup(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth, bool use_reorder_data,
+                const std::vector<std::string> &query_filters);
 
     size_t query_num() const;
     size_t query_dim() const;
