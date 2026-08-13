@@ -8,6 +8,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <limits>
 #include <stdexcept>
 
 #include "utils.h"
@@ -17,7 +18,20 @@ namespace diskann
 
 mmaped_graph_t::mmaped_graph_t(const std::string &filename, size_t expected_num_points)
 {
-    init(filename, expected_num_points);
+    try
+    {
+        init(filename, expected_num_points);
+    }
+    catch (...)
+    {
+        if (buf_)
+        {
+            munmap(buf_, fileSize_);
+            buf_ = nullptr;
+            fileSize_ = 0;
+        }
+        throw;
+    }
 }
 
 mmaped_graph_t::~mmaped_graph_t()
@@ -72,7 +86,12 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
         ::close(fd);
         throw std::runtime_error("mmaped_graph_t: fstat failed");
     }
-    fileSize_ = sb.st_size;
+    if (sb.st_size < 0 || static_cast<uint64_t>(sb.st_size) < kHeaderSize)
+    {
+        ::close(fd);
+        throw std::runtime_error("mmaped_graph_t: graph file is smaller than its header");
+    }
+    fileSize_ = static_cast<size_t>(sb.st_size);
     buf_ = (char *)mmap(NULL, fileSize_, PROT_READ, MAP_PRIVATE, fd, 0);
     ::close(fd);
     if (buf_ == MAP_FAILED)
@@ -104,8 +123,14 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
     // (D+1) uint32_t each (k field + D neighbour ids), then every node must
     // have exactly D neighbours (sum(k_i) == N*D with k_i <= D  =>  all k_i == D).
     // No per-node index is needed in that case; offsets are computed arithmetically.
-    const size_t fixed_stride = sizeof(uint32_t) * (max_observed_degree_ + 1);
-    if (max_observed_degree_ > 0 && expected_num_points > 0 && body_size == expected_num_points * fixed_stride)
+    if (expected_num_points > std::numeric_limits<uint32_t>::max())
+        throw std::overflow_error("mmaped_graph_t: node ids do not fit in uint32_t");
+    if (max_observed_degree_ == std::numeric_limits<uint32_t>::max())
+        throw std::runtime_error("mmaped_graph_t: invalid maximum degree");
+    const size_t fixed_stride = sizeof(uint32_t) * (static_cast<size_t>(max_observed_degree_) + 1);
+    const bool fixed_size_fits = expected_num_points <= std::numeric_limits<size_t>::max() / fixed_stride;
+    if (max_observed_degree_ > 0 && expected_num_points > 0 && fixed_size_fits &&
+        body_size == expected_num_points * fixed_stride)
     {
         fixed_degree_ = max_observed_degree_;
         nodes_read_ = (uint32_t)expected_num_points;
@@ -121,10 +146,17 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
     size_t bytes_read = kHeaderSize;
     while (bytes_read < fileSize_)
     {
+        if (fileSize_ - bytes_read < sizeof(uint32_t))
+            throw std::runtime_error("mmaped_graph_t: truncated node degree");
         const uint32_t *kp = (const uint32_t *)(buf_ + bytes_read);
         uint32_t k = *kp;
+        const size_t record_words = static_cast<size_t>(k) + 1;
+        if (record_words > (fileSize_ - bytes_read) / sizeof(uint32_t))
+            throw std::runtime_error("mmaped_graph_t: truncated neighbor list");
+        if (node_offsets_.size() == std::numeric_limits<uint32_t>::max())
+            throw std::overflow_error("mmaped_graph_t: node ids do not fit in uint32_t");
         node_offsets_.push_back(kp);
-        bytes_read += sizeof(uint32_t) * ((size_t)k + 1);
+        bytes_read += sizeof(uint32_t) * record_words;
         if (k > max_range_of_graph_)
             max_range_of_graph_ = k;
     }
@@ -136,6 +168,8 @@ void mmaped_graph_t::init(const std::string &filename, size_t expected_num_point
 
 std::span<const location_t> mmaped_graph_t::get_neighbours(location_t i) const
 {
+    if (i >= nodes_read_)
+        throw std::out_of_range("mmaped_graph_t::get_neighbours: node id out of range");
     if (fixed_degree_ != 0)
     {
         const uint32_t *neighbors =

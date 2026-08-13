@@ -3,8 +3,7 @@
 #include "utils.h"
 #include "timer.h"
 #include "faiss_gpu_utils.h"
-#include "in_mem_graph_store.h"
-
+#include "mmaped_graph_store.h"
 
 #include <faiss/utils/distances.h>
 #include <faiss/gpu/StandardGpuResources.h>
@@ -12,8 +11,46 @@
 
 #include <unordered_map>
 #include <unordered_set>
+#include <atomic>
+#include <filesystem>
+#include <thread>
+
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 namespace diskann{
+
+namespace
+{
+size_t checked_product(size_t a, size_t b, const char *what)
+{
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a)
+        throw std::overflow_error(std::string("assign_points_to_blocks: size overflow for ") + what);
+    return a * b;
+}
+} // namespace
+
+void blocks_mapping_t::validate() const
+{
+    std::vector<uint8_t> seen(idx2block_.size(), 0);
+    for (size_t block = 0; block < num_blocks(); ++block)
+    {
+        const size_t target = std::min(points_per_block_, idx2block_.size() - block * points_per_block_);
+        for (size_t slot = 0; slot < target; ++slot)
+        {
+            const uint32_t point = block_point(static_cast<uint32_t>(block), static_cast<uint32_t>(slot));
+            if (point == EMPTY || point >= idx2block_.size())
+                throw std::logic_error("blocks_mapping_t: empty or out-of-range live output slot");
+            if (seen[point]++)
+                throw std::logic_error("blocks_mapping_t: duplicate point in block2idx");
+            if (idx_block(point) != block)
+                throw std::logic_error("blocks_mapping_t: idx2block and block2idx disagree");
+        }
+    }
+    if (std::find(seen.begin(), seen.end(), uint8_t{0}) != seen.end())
+        throw std::logic_error("blocks_mapping_t: incomplete point assignment");
+}
 
 struct clust_assign_helper_t{
     static constexpr uint32_t NONP = std::numeric_limits<uint32_t>::max();
@@ -88,7 +125,7 @@ struct clust_assign_helper_t{
         }
         std::partial_sort(std::begin(sorted_cooccs), middle, std::end(sorted_cooccs),
                           [](const auto& p1, const auto& p2){return p1.second > p2.second;});
-        sorted_cooccs.resize(topk_);
+        sorted_cooccs.resize(std::min(topk_, sorted_cooccs.size()));
         //Sort in ascending order, it is more convient to delete elements from the back.
         std::reverse(std::begin(sorted_cooccs), std::end(sorted_cooccs));
 
@@ -242,6 +279,137 @@ auto assign_most_similar_centers_to_vecs(float* center_vecs, size_t centers_num,
 
 
 
+class cluster_assignment_view
+{
+  public:
+    cluster_assignment_view(size_t count, const std::string &tmp_dir)
+    {
+        bytes_ = checked_product(count, sizeof(uint32_t), "cluster assignments");
+        // Keep small assignments in RAM. Large assignments are explicitly
+        // mmap-backed instead of relying on allocation failure.
+        constexpr size_t memory_threshold = size_t{1} << 30;
+        if (bytes_ <= memory_threshold)
+        {
+            memory_.resize(count);
+            data_ = memory_.data();
+            return;
+        }
+
+        std::filesystem::path dir =
+            tmp_dir.empty() ? std::filesystem::temp_directory_path() : std::filesystem::path(tmp_dir);
+        std::filesystem::create_directories(dir);
+        std::string pattern = (dir / "diskann-block-clusters-XXXXXX").string();
+        std::vector<char> writable(pattern.begin(), pattern.end());
+        writable.push_back('\0');
+        fd_ = mkstemp(writable.data());
+        if (fd_ < 0)
+            throw std::runtime_error("assign_points_to_blocks: failed to create cluster temporary file");
+        path_ = writable.data();
+        if (ftruncate(fd_, static_cast<off_t>(bytes_)) != 0)
+        {
+            cleanup();
+            throw std::runtime_error("assign_points_to_blocks: failed to size cluster temporary file");
+        }
+        data_ = static_cast<uint32_t *>(mmap(nullptr, bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd_, 0));
+        if (data_ == MAP_FAILED)
+        {
+            data_ = nullptr;
+            cleanup();
+            throw std::runtime_error("assign_points_to_blocks: failed to mmap cluster temporary file");
+        }
+        diskann::cout << "BlocksAssign: mmap cluster assignments: " << path_ << ", bytes=" << bytes_ << std::endl;
+    }
+
+    ~cluster_assignment_view() { cleanup(); }
+    cluster_assignment_view(const cluster_assignment_view &) = delete;
+    cluster_assignment_view &operator=(const cluster_assignment_view &) = delete;
+    cluster_assignment_view(cluster_assignment_view &&other) noexcept
+        : memory_(std::move(other.memory_)), data_(other.data_), bytes_(other.bytes_), fd_(other.fd_),
+          path_(std::move(other.path_))
+    {
+        if (!memory_.empty())
+            data_ = memory_.data();
+        other.data_ = nullptr;
+        other.bytes_ = 0;
+        other.fd_ = -1;
+        other.path_.clear();
+    }
+
+    uint32_t *data() { return data_; }
+    const uint32_t *data() const { return data_; }
+    std::span<const uint32_t> clusters(size_t point, size_t topk) const
+    {
+        return {data_ + checked_product(point, topk, "cluster lookup"), topk};
+    }
+    size_t temporary_bytes() const { return path_.empty() ? 0 : bytes_; }
+
+  private:
+    void cleanup()
+    {
+        if (data_ && memory_.empty())
+            munmap(data_, bytes_);
+        data_ = nullptr;
+        if (fd_ >= 0)
+            close(fd_);
+        fd_ = -1;
+        if (!path_.empty())
+            unlink(path_.c_str());
+        path_.clear();
+    }
+
+    std::vector<uint32_t> memory_;
+    uint32_t *data_ = nullptr;
+    size_t bytes_ = 0;
+    int fd_ = -1;
+    std::string path_;
+};
+
+template <typename T>
+cluster_assignment_view assign_centers_batched(float *center_vecs, size_t centers_num, uint32_t dim, size_t topk,
+                                               T *base_vecs, size_t base_num,
+                                               const disk_builder_extra_opts_t &opts,
+                                               faiss::gpu::StandardGpuResources *gpu_res)
+{
+    if (topk == 0 || topk > centers_num)
+        throw std::invalid_argument("assign_points_to_blocks: cluster topk must be in [1, centers_num]");
+    const size_t result_count = checked_product(base_num, topk, "N * cluster topk");
+    cluster_assignment_view result(result_count, opts.local_tmp_dir);
+
+    // Bound KNN outputs and non-float conversion to approximately 1 GiB,
+    // while allowing up to 100M points when vectors/results are small.
+    constexpr size_t max_batch_points = 100'000'000;
+    constexpr size_t working_bytes = size_t{6} << 30;
+    const size_t per_point = checked_product(topk, sizeof(float) + sizeof(int64_t), "KNN result bytes") +
+                             (std::is_same_v<T, float> ? 0 : checked_product(dim, sizeof(float), "conversion bytes"));
+    const size_t batch_capacity =
+        std::max<size_t>(1, std::min(max_batch_points, working_bytes / std::max<size_t>(1, per_point)));
+    diskann::cout << "BlocksAssign: cluster KNN batch_points=" << batch_capacity << std::endl;
+
+    for (size_t begin = 0; begin < base_num; begin += batch_capacity)
+    {
+        const size_t count = std::min(batch_capacity, base_num - begin);
+        auto knn_result = assign_most_similar_centers_to_vecs<T>(
+            center_vecs, centers_num, dim, topk, base_vecs + checked_product(begin, dim, "base batch offset"), count,
+            gpu_res);
+        auto &ids = std::get<1>(knn_result);
+        const size_t batch_results = checked_product(count, topk, "batch cluster results");
+        uint32_t *out = result.data() + checked_product(begin, topk, "cluster output offset");
+        const int64_t *id_data = ids.data();
+#pragma omp parallel for
+        for (size_t i = 0; i < batch_results; ++i)
+        {
+            if (id_data[i] < 0 || static_cast<uint64_t>(id_data[i]) >= centers_num ||
+                static_cast<uint64_t>(id_data[i]) >= blocks_mapping_t::EMPTY)
+                out[i] = blocks_mapping_t::EMPTY;
+            else
+                out[i] = static_cast<uint32_t>(id_data[i]);
+        }
+        if (std::find(out, out + batch_results, blocks_mapping_t::EMPTY) != out + batch_results)
+            throw std::runtime_error("assign_points_to_blocks: FAISS returned an invalid cluster id");
+    }
+    return result;
+}
+
 template <typename T>
 blocks_mapping_t clust_assign_algo(const disk_builder_extra_opts_t& opts,
                                    float* center_vecs, size_t centers_num,
@@ -298,14 +466,19 @@ blocks_mapping_t clust_assign_algo(const disk_builder_extra_opts_t& opts,
     diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: main loop") << std::endl;
     timer.reset();
 
-    std::cout<<"avg coocs size="<< (float)helper.coocs_total_sz_ / vecs_num<<std::endl;
-    std::cout<<"avg coocs value="<< (float)helper.coocs_val_total_ / helper.coocs_total_sz_<<std::endl;
+    std::cout << "avg coocs size="
+              << (vecs_num == 0 ? 0.0 : static_cast<double>(helper.coocs_total_sz_) / vecs_num) << std::endl;
+    std::cout << "avg coocs value="
+              << (helper.coocs_total_sz_ == 0 ? 0.0
+                                              : static_cast<double>(helper.coocs_val_total_) / helper.coocs_total_sz_)
+              << std::endl;
 
     return blocks_mapping;
 }
 
+template <typename GraphView>
 blocks_mapping_t nns_simple_assign_algo(const disk_builder_extra_opts_t& opts,
-                                        const InMemGraphStore& graph,
+                                        const GraphView& graph,
                                         size_t points_per_block,
                                         const fbin_file_t& data_file,
                                         faiss::gpu::StandardGpuResources* gpu_res = nullptr)
@@ -342,248 +515,169 @@ blocks_mapping_t nns_simple_assign_algo(const disk_builder_extra_opts_t& opts,
     return blocks_mapping;
 }
 
-struct block_member_cand_t{
-    uint32_t idx;
-    uint32_t nns_inclusion_rating = 0; // how many neighbors of this point are already members of the current block
-    uint32_t point_inclusion_rating = 0; //how many members of the current block have this point as a neighbor
-};
-
-struct nns_max_helper_t{
-    static constexpr uint32_t NONP = std::numeric_limits<uint32_t>::max();
-    static constexpr uint32_t MAX_TOPK = 128;
-
-    nns_max_helper_t(const InMemGraphStore& graph,
-                     size_t points_per_block,
-                     blocks_mapping_t& blocks_mapping,
-                     const std::vector<int64_t>& clust_mapping,
-                     uint32_t clust_topk = 0)
-    :graph_(graph), blocks_mapping_(blocks_mapping),
-    clust_mapping_(clust_mapping), clust_topk_(clust_topk)
-    {
-        candidates_.reserve(points_per_block * 64);
-        reset();
-    }
-
-    bool point_belongs_to_block_clusters(uint32_t idx){
-        if (clust_topk_ == 0)
-            return true;
-
-        if(clust_topk_ == 1){
-            return cur_block_clusters_[0] == clust_mapping_[idx];
-        }else if( clust_topk_ == 2 and cur_block_clusters_sz_ == 2 ){
-            const int t = idx * clust_topk_;
-            return (
-                    cur_block_clusters_[0] == clust_mapping_[t] ||
-                    cur_block_clusters_[0] == clust_mapping_[t+1] ||
-                    cur_block_clusters_[1] == clust_mapping_[t] ||
-                    cur_block_clusters_[1] == clust_mapping_[t+1]
-                    );
-        }else{
-            for (int i = 0; i < cur_block_clusters_sz_; ++i) {
-               for (int j =0; j < clust_topk_; ++j) {
-                   if (cur_block_clusters_[i] == clust_mapping_[idx * clust_topk_ +j]) {
-                       return true;
-                   }
-
-               } 
-            }
-        }
-        return false;
-    }
-
-    void add_new_point(uint32_t idx){
-        blocks_mapping_.assign(idx, cur_block_idx_, cur_block_sz_);
-        ++cur_block_sz_;
-
-        if (clust_topk_) {
-            if (cur_block_clusters_sz_ == 0){
-                //init clusters for the current block
-                for ( int i=0; i<clust_topk_; ++i) {
-                    cur_block_clusters_[i] = clust_mapping_[idx * clust_topk_ + i];
-                    ++cur_block_clusters_sz_;
-                }
-            }else{
-                for ( int i=0; i<clust_topk_ and cur_block_clusters_sz_ < MAX_TOPK-1; ++i) {
-                    auto clust = clust_mapping_[idx * clust_topk_ + i];
-                    auto end = std::begin(cur_block_clusters_) + cur_block_clusters_sz_;
-                    auto pos = std::find(std::begin(cur_block_clusters_),  end, clust);
-                    if (pos != end) {
-                        cur_block_clusters_[cur_block_clusters_sz_++] = clust;
-                    }
-                }
-
-            }
-        }
-
-        const auto& new_nns = graph_.get_neighbours(idx);
-        for (auto new_nn : new_nns){
-            if (blocks_mapping_.is_assigned(new_nn) or not point_belongs_to_block_clusters(new_nn)) {
-                continue;
-            }
-            auto& freq = cur_block_nns_freq_[new_nn];
-            freq += 1;
-            if (freq == 1)
-                //push new candidate
-                candidates_.push_back({.idx = new_nn});
-        }
-
-
-        //update current candidate ratings
-        for (auto& cand : candidates_){
-            cand.point_inclusion_rating = cur_block_nns_freq_[cand.idx];
-
-            const auto& cand_nns = graph_.get_neighbours(cand.idx);
-            uint32_t nns_inclusion_rating = 0;
-            for (auto cand_nn : cand_nns){
-                if (blocks_mapping_.idx_block(cand_nn) == cur_block_idx_) {
-                    nns_inclusion_rating += 1;
-                }
-            }
-            cand.nns_inclusion_rating = nns_inclusion_rating;
-        }
-
-    }
-
-    uint32_t select_next_point(){
-        if (candidates_.empty()) {
-            reset();
-            return NONP;
-        }
-
-        auto pos = std::max_element(std::begin(candidates_), std::end(candidates_),
-                                    [](const block_member_cand_t& bc1, const block_member_cand_t& bc2){
-                                        return bc1.nns_inclusion_rating + bc1.point_inclusion_rating < bc2.nns_inclusion_rating + bc2.point_inclusion_rating;
-                                    });
-        uint32_t selected_cand = pos->idx;
-        candidates_.erase(pos);
-        return selected_cand;
-    }
-
-    void reset(){
-        candidates_.clear();
-        cur_block_nns_freq_.clear();
-        std::fill(std::begin(cur_block_clusters_), std::end(cur_block_clusters_), NONP);
-        cur_block_clusters_sz_ = 0;
-    }
-
-    void open_new_block(){
-        cur_block_idx_ += 1;
-        cur_block_sz_ = 0;
-        reset();
-    }
-
-    uint32_t block_size(){
-        return cur_block_sz_;
-    }
-
-    uint32_t cur_block_idx_ = 0;
-    uint32_t cur_block_sz_ = 0;
-
-    const InMemGraphStore& graph_;
-    blocks_mapping_t& blocks_mapping_;
-    std::vector<block_member_cand_t> candidates_;
-    //mapping from idx to frequency of being a neighbor in the current block
-    std::unordered_map<uint32_t, uint32_t> cur_block_nns_freq_;
-
-    std::array<uint32_t, MAX_TOPK> cur_block_clusters_;
-    size_t cur_block_clusters_sz_ = 0;
-    const std::vector<int64_t>& clust_mapping_;
-    uint32_t clust_topk_;
-
-};
-
-blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t& opts,
-                                     const InMemGraphStore& graph,
-                                     size_t points_per_block,
-                                     const fbin_file_t& data_file,
-                                     faiss::gpu::StandardGpuResources* gpu_res = nullptr)
+template <typename GraphView>
+blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_per_block,
+                                          const fbin_file_t &data_file,
+                                          const cluster_assignment_view *cluster_mapping = nullptr,
+                                          uint32_t cluster_topk = 0)
 {
-    blocks_mapping_t blocks_mapping{data_file.num_points, points_per_block};
+    blocks_mapping_t mapping(data_file.num_points, points_per_block);
+    if (data_file.num_points == 0)
+        return mapping;
+
+    std::atomic<size_t> seed_cursor{0};
+    std::atomic<uint64_t> contention_losses{0};
+    std::atomic<uint64_t> fallback_seeds{0};
+    std::atomic<uint64_t> candidate_size_sum{0};
+    std::atomic<uint64_t> candidate_size_samples{0};
+    std::atomic<bool> builder_failed{false};
+    const size_t block_count = mapping.num_blocks();
+    const size_t max_candidate_reserve =
+        checked_product(points_per_block, graph.max_observed_degree(), "candidate reserve");
+    if (cluster_topk != 0)
+        checked_product(points_per_block, cluster_topk, "block cluster reserve");
 
     Timer timer;
-    std::vector<int64_t> dummy_clust;
-    nns_max_helper_t helper(graph, points_per_block, blocks_mapping, dummy_clust);
+    // Parallel ordering is intentionally nondeterministic: ownership races
+    // decide which block wins a candidate. OMP_NUM_THREADS/the process OpenMP
+    // setting controls worker count; one-thread execution remains supported.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t block_number = 0; block_number < block_count; ++block_number)
+    {
+        const uint32_t block = static_cast<uint32_t>(block_number);
+        const size_t target = std::min(points_per_block, data_file.num_points - block_number * points_per_block);
+        uint32_t block_size = 0;
+        std::unordered_map<uint32_t, uint32_t> candidates; // member -> candidate edge count
+        candidates.reserve(std::min(max_candidate_reserve, data_file.num_points));
+        std::unordered_set<uint32_t> block_clusters;
+        if (cluster_topk != 0)
+            block_clusters.reserve(checked_product(target, cluster_topk, "block cluster reserve"));
 
-    for (uint32_t i=0; i < data_file.num_points; ++i) {
-        if (blocks_mapping.is_assigned(i)) {
-            continue;
-        }
+        auto belongs_to_clusters = [&](uint32_t point) {
+            if (cluster_topk == 0 || block_clusters.empty())
+                return true;
+            for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
+                if (block_clusters.find(cluster) != block_clusters.end())
+                    return true;
+            return false;
+        };
 
-        helper.add_new_point(i);
+        auto publish_claimed = [&](uint32_t point) {
+            ++block_size;
+            if (cluster_topk != 0)
+                for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
+                    block_clusters.insert(cluster);
+            for (uint32_t neighbor : graph.get_neighbours(point))
+            {
+                if (neighbor >= data_file.num_points)
+                    continue;
+                if (!mapping.is_assigned(neighbor) && belongs_to_clusters(neighbor))
+                    ++candidates[neighbor];
+            }
+            candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
+            candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
+        };
 
-        while(helper.block_size() < points_per_block){
+        auto claim_fallback = [&]() -> bool {
+            for (;;)
+            {
+                const size_t seed = seed_cursor.fetch_add(1, std::memory_order_relaxed);
+                if (seed >= data_file.num_points)
+                    return false;
+                if (mapping.try_claim(static_cast<uint32_t>(seed), block, block_size))
+                {
+                    fallback_seeds.fetch_add(1, std::memory_order_relaxed);
+                    publish_claimed(static_cast<uint32_t>(seed));
+                    return true;
+                }
+            }
+        };
 
-            uint32_t next_idx = helper.select_next_point();
+        while (block_size < target)
+        {
+            uint32_t best = blocks_mapping_t::EMPTY;
+            uint64_t best_score = 0;
+            for (auto it = candidates.begin(); it != candidates.end();)
+            {
+                const uint32_t point = it->first;
+                if (mapping.is_assigned(point) || !belongs_to_clusters(point))
+                {
+                    it = candidates.erase(it);
+                    continue;
+                }
+                uint32_t reverse_score = 0;
+                for (uint32_t neighbor : graph.get_neighbours(point))
+                    reverse_score += neighbor < data_file.num_points && mapping.idx_block(neighbor) == block;
+                const uint64_t score = static_cast<uint64_t>(it->second) + reverse_score;
+                if (best == blocks_mapping_t::EMPTY || score > best_score || (score == best_score && point < best))
+                {
+                    best = point;
+                    best_score = score;
+                }
+                ++it;
+            }
 
-            if (next_idx == clust_assign_helper_t::NONP) {
+            if (best != blocks_mapping_t::EMPTY)
+            {
+                candidates.erase(best);
+                if (mapping.try_claim(best, block, block_size))
+                {
+                    publish_claimed(best);
+                    continue;
+                }
+                contention_losses.fetch_add(1, std::memory_order_relaxed);
+                continue;
+            }
+            if (!claim_fallback())
+            {
+                builder_failed.store(true, std::memory_order_relaxed);
                 break;
             }
-            helper.add_new_point(next_idx);
-        }
-
-        if (helper.block_size() >= points_per_block) {
-            helper.open_new_block();
         }
     }
 
-    diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: main loop") << std::endl;
-    return blocks_mapping;
+    diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: parallel block construction") << std::endl;
+    if (builder_failed.load(std::memory_order_relaxed))
+        throw std::logic_error("BlocksAssign: seed cursor exhausted before all block slots were filled");
+    const uint64_t samples = candidate_size_samples.load(std::memory_order_relaxed);
+    diskann::cout << "BlocksAssign: blocks=" << block_count
+                  << ", final_occupancy=" << (data_file.num_points - (block_count - 1) * points_per_block)
+                  << ", contention_losses=" << contention_losses.load(std::memory_order_relaxed)
+                  << ", fallback_seeds=" << fallback_seeds.load(std::memory_order_relaxed)
+                  << ", avg_candidate_set="
+                  << (samples == 0 ? 0.0 : static_cast<double>(candidate_size_sum.load(std::memory_order_relaxed)) / samples)
+                  << std::endl;
+
+    Timer validation_timer;
+    mapping.validate();
+    diskann::cout << validation_timer.elapsed_seconds_for_step("BlocksAssign: final validation") << std::endl;
+    return mapping;
+}
+
+blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t &, const mmaped_graph_t &graph,
+                                     size_t points_per_block, const fbin_file_t &data_file,
+                                     faiss::gpu::StandardGpuResources * = nullptr)
+{
+    return parallel_nns_assign_algo(graph, points_per_block, data_file);
 }
 
 template <typename T>
-blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t& opts,
-                                             float* center_vecs, size_t centers_num,
-                                             const InMemGraphStore& graph,
-                                             size_t points_per_block,
-                                             const fbin_file_t& data_file,
-                                             faiss::gpu::StandardGpuResources* gpu_res = nullptr)
+blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &opts, float *center_vecs,
+                                             size_t centers_num, const mmaped_graph_t &graph,
+                                             size_t points_per_block, const fbin_file_t &data_file,
+                                             faiss::gpu::StandardGpuResources *gpu_res = nullptr)
 {
+    const size_t topk = opts.block_assigning_clust_topk;
+    if (topk == 0 || topk > 128 || topk > centers_num)
+        throw std::invalid_argument("assign_points_to_blocks: nns_max_clust topk must be in [1, min(128, centers_num)]");
+
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    T* base_vecs = mmaped_data_file.buf_as<T>();
-    size_t vecs_num = data_file.num_points;
-    size_t topk = opts.block_assigning_clust_topk;
-    if (topk > nns_max_helper_t::MAX_TOPK) {
-        throw diskann::ANNException("Unsupported topk : " + std::to_string(topk), -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
-
     Timer timer;
-    diskann::cout<<"assign_most_similar_centers_to_vecs: centers_num="<<centers_num<<", vecs_num="<<vecs_num<<", topk="<<topk<<std::endl;
-    auto [dist, sim_centers_idxs] = assign_most_similar_centers_to_vecs<T>(center_vecs, centers_num, data_file.dim,
-                                                                            topk, base_vecs, vecs_num, gpu_res);
-    dist.resize(0);
-    dist.shrink_to_fit();
-    diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: assign centers to points") << std::endl;
-    timer.reset();
-
-    blocks_mapping_t blocks_mapping{data_file.num_points, points_per_block};
-
-    nns_max_helper_t helper(graph, points_per_block, blocks_mapping, sim_centers_idxs, topk);
-
-    for (uint32_t i=0; i < data_file.num_points; ++i) {
-        if (blocks_mapping.is_assigned(i)) {
-            continue;
-        }
-
-        helper.add_new_point(i);
-
-        while(helper.block_size() < points_per_block){
-
-            uint32_t next_idx = helper.select_next_point();
-
-            if (next_idx == clust_assign_helper_t::NONP) {
-                break;
-            }
-            helper.add_new_point(next_idx);
-        }
-
-        if (helper.block_size() >= points_per_block) {
-            helper.open_new_block();
-        }
-    }
-
-    diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: main loop") << std::endl;
-
-    return blocks_mapping;
+    auto assignments = assign_centers_batched<T>(center_vecs, centers_num, data_file.dim, topk,
+                                                  mmaped_data_file.buf_as<T>(), data_file.num_points, opts, gpu_res);
+    diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: batched cluster assignment")
+                  << ", temporary_file_bytes=" << assignments.temporary_bytes() << std::endl;
+    return parallel_nns_assign_algo(graph, points_per_block, data_file, &assignments, static_cast<uint32_t>(topk));
 }
 
 template <typename T>
@@ -595,10 +689,12 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
                                           const disk_builder_extra_opts_t& opts,
                                           bool use_gpu)
 {
-
-    InMemGraphStore graph(data_file.num_points, 0);
-    auto [temp_num, medoid_u32, vamana_frozen_num] = graph.load(mem_index_file, data_file.num_points);
-    assert (temp_num == data_file.num_points);
+    if (points_per_block == 0)
+        throw std::invalid_argument("assign_points_to_blocks: points_per_block must be non-zero");
+    if (data_file.num_points == 0)
+        throw std::invalid_argument("assign_points_to_blocks: empty input is not supported");
+    if (data_file.num_points > static_cast<size_t>(blocks_mapping_t::EMPTY))
+        throw std::overflow_error("assign_points_to_blocks: point ids do not fit in uint32_t");
 
     std::unique_ptr<faiss::gpu::StandardGpuResources> gpu_res;
     if (use_gpu and gpu_avail()){
@@ -608,8 +704,8 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
             diskann::cout << "Gpu is not available, so assign_points_to_blocks may take some time."<<std::endl;
         }
     }
-    size_t centers_num, center_dim;
-    float* center_vecs;
+    size_t centers_num = 0, center_dim = 0;
+    float* center_vecs = nullptr;
     std::unique_ptr<float[]> center_vecs_guard;
 
     if (opts.block_assigning_algo == "clust" or opts.block_assigning_algo == "nns_max_clust"){
@@ -626,15 +722,23 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
     }
 
     if (opts.block_assigning_algo == "clust") {
+        // The cluster-only algorithm deliberately never opens the graph.
         return clust_assign_algo<T>(opts, center_vecs, centers_num, points_per_block,
                                     data_file, gpu_res.get());
 
-    }else if (opts.block_assigning_algo == "nns_simple"){
-        return nns_simple_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
-    }else if (opts.block_assigning_algo == "nns_max"){
-        return nns_max_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
-    }else if (opts.block_assigning_algo == "nns_max_clust"){
-        return nns_max_w_clust_assign_algo<T>(opts, center_vecs, centers_num, graph, points_per_block, data_file);
+    }else if (opts.block_assigning_algo == "nns_simple" || opts.block_assigning_algo == "nns_max" ||
+              opts.block_assigning_algo == "nns_max_clust"){
+        Timer graph_timer;
+        mmaped_graph_t graph(mem_index_file, data_file.num_points);
+        if (graph.num_nodes() != data_file.num_points)
+            throw std::runtime_error("assign_points_to_blocks: graph node count does not match data point count");
+        diskann::cout << graph_timer.elapsed_seconds_for_step("BlocksAssign: graph mmap/index setup") << std::endl;
+        if (opts.block_assigning_algo == "nns_simple")
+            return nns_simple_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
+        if (opts.block_assigning_algo == "nns_max")
+            return nns_max_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
+        return nns_max_w_clust_assign_algo<T>(opts, center_vecs, centers_num, graph, points_per_block,
+                                              data_file, gpu_res.get());
     }
     else{
         throw diskann::ANNException("assign_points_to_blocks: Unknown assign algo: " + opts.block_assigning_algo,
