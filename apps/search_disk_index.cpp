@@ -3,6 +3,7 @@
 
 #include "common_includes.h"
 #include <boost/program_options.hpp>
+#include <fstream>
 
 #include "disk_index_searcher.h"
 #include "program_options_utils.hpp"
@@ -24,7 +25,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                       const uint32_t beamwidth, const uint32_t num_nodes_to_cache,
                       const uint32_t search_io_limit, const std::vector<uint32_t> &Lvec,
                       const float fail_if_recall_below, const std::vector<std::string> &query_filters,
-                      const bool use_reorder_data = false, const bool print_io_time = false,
+                      const bool use_reorder_data = false,
                       const search_disk_extra_opts &extra_opts = search_disk_extra_opts())
 {
     (void)search_io_limit; // unused — kept for API compatibility
@@ -104,11 +105,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     diskann::cout.precision(2);
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
-    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits" << std::setw(14) << "Pooled QPS"
-                  << std::setw(8) << "Runs" << std::setw(19) << "Mean Latency (μs)" << std::setw(16) << "Mean IOs"
-                  << std::setw(18) << "Logical KiB/q" << std::setw(16) << "CPU (μs)";
-    if (print_io_time)
-        diskann::cout << std::setw(16) << "IO (μs)";
+    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits/q" << std::setw(14) << "Pooled QPS"
+                  << std::setw(8) << "Runs" << std::setw(22) << "Mean query wall (μs)" << std::setw(22)
+                  << "Logical read reqs/q" << std::setw(18) << "Logical KiB/q" << std::setw(26)
+                  << "Traversal wall (μs/q)";
     if (searcher.has_ground_truth())
     {
         diskann::cout << std::setw(16) << recall_string;
@@ -133,10 +133,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         auto ar = aggregate_run_results(extra_opts.runs_aggregate_strategy, level_results);
         aggregated_results[level] = ar;
         diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << ar.mean_cache_hits << std::setw(14) << ar.qps
-                      << std::setw(8) << ar.runs << std::setw(19) << ar.mean_latency << std::setw(16) << ar.mean_ios
-                      << std::setw(18) << ar.logical_read_kib_per_query << std::setw(16) << ar.mean_cpu_us;
-        if (print_io_time)
-            diskann::cout << std::setw(16) << ar.mean_io_us;
+                      << std::setw(8) << ar.runs << std::setw(22) << ar.mean_latency << std::setw(22) << ar.mean_ios
+                      << std::setw(18) << ar.logical_read_kib_per_query << std::setw(26) << ar.mean_cpu_us;
         if (searcher.has_ground_truth())
             diskann::cout << std::setw(16) << ar.recall;
         diskann::cout << std::endl;
@@ -165,12 +163,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             print_variation(Lvec[level], "QPS", v.qps);
             if (searcher.has_ground_truth())
                 print_variation(Lvec[level], recall_string, v.recall);
-            print_variation(Lvec[level], "Mean latency (us)", v.mean_latency);
-            print_variation(Lvec[level], "Mean logical IOs", v.mean_ios);
-            print_variation(Lvec[level], "Mean CPU (us)", v.mean_cpu_us);
-            if (print_io_time)
-                print_variation(Lvec[level], "Mean IO time (us)", v.mean_io_us);
-            print_variation(Lvec[level], "Mean cache hits", v.mean_cache_hits);
+            print_variation(Lvec[level], "Mean query wall (us/q)", v.mean_latency);
+            print_variation(Lvec[level], "Logical read requests/q", v.mean_ios);
+            print_variation(Lvec[level], "Traversal wall (us/q)", v.mean_cpu_us);
+            print_variation(Lvec[level], "Cache hits/query", v.mean_cache_hits);
             print_variation(Lvec[level], "Prepare work (ms)", v.query_prepare_work_us, 1000.0);
             print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
             print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
@@ -288,6 +284,103 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
 
     diskann::cout << "Starters diversification across all queries: " << starters_diversification << std::endl;
 
+    if (!extra_opts.stats_csv.empty())
+    {
+        std::ofstream csv(extra_opts.stats_csv);
+        if (!csv)
+            throw std::runtime_error("Unable to open statistics CSV: " + extra_opts.stats_csv);
+        csv << "l,selected_runs,device,metric,unit,value,run_mean,run_min,run_max,run_stddev,run_cv_percent,"
+               "run_sample_variance\n";
+        csv << std::setprecision(17);
+        auto emit = [&csv](uint32_t L, const search_result_t &ar, const char *metric, const char *unit,
+                           double value, const metric_variation_t *v = nullptr)
+        {
+            csv << L << ',' << ar.runs << ',' << ar.block_io.device << ',' << metric << ',' << unit << ',' << value;
+            if (v)
+                csv << ',' << v->mean << ',' << v->min << ',' << v->max << ',' << v->stddev << ',' << v->cv_percent
+                    << ',' << v->variance;
+            else
+                csv << ",,,,,,";
+            csv << '\n';
+        };
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &ar = aggregated_results[level];
+            if (ar.query_count == 0)
+                continue;
+            const auto &v = ar.variation;
+            const auto &s = ar.stages;
+            const double query_work_us = s.query_prepare_work_us + s.distance_compute_work_us +
+                                         s.graph_io_wait_work_us + s.full_vector_distance_work_us +
+                                         s.uninstrumented_work_us;
+            emit(Lvec[level], ar, "pooled_qps", "queries_per_second", ar.qps, &v.qps);
+            if (searcher.has_ground_truth())
+                emit(Lvec[level], ar, "recall", "percent", ar.recall, &v.recall);
+            emit(Lvec[level], ar, "query_count_total", "queries", ar.query_count);
+            emit(Lvec[level], ar, "run_wall_time_total", "seconds", ar.elapsed_seconds);
+            emit(Lvec[level], ar, "mean_query_wall_time", "microseconds_per_query", ar.mean_latency,
+                 &v.mean_latency);
+            emit(Lvec[level], ar, "logical_read_requests_mean", "requests_per_query", ar.mean_ios, &v.mean_ios);
+            emit(Lvec[level], ar, "logical_read_volume_mean", "kibibytes_per_query",
+                 ar.logical_read_kib_per_query, &v.logical_read_kib_per_query);
+            emit(Lvec[level], ar, "cache_hits_mean", "hits_per_query", ar.mean_cache_hits, &v.mean_cache_hits);
+            emit(Lvec[level], ar, "traversal_wall_time_mean", "microseconds_per_query", ar.mean_cpu_us,
+                 &v.mean_cpu_us);
+            emit(Lvec[level], ar, "query_worker_wall_time_total", "microseconds", query_work_us);
+            emit(Lvec[level], ar, "query_prepare_worker_wall_time_total", "microseconds",
+                 s.query_prepare_work_us, &v.query_prepare_work_us);
+            emit(Lvec[level], ar, "pq_distance_worker_wall_time_total", "microseconds",
+                 s.distance_compute_work_us, &v.distance_compute_work_us);
+            emit(Lvec[level], ar, "graph_io_wait_worker_wall_time_total", "microseconds",
+                 s.graph_io_wait_work_us, &v.graph_io_wait_work_us);
+            emit(Lvec[level], ar, "full_vector_distance_worker_wall_time_total", "microseconds",
+                 s.full_vector_distance_work_us, &v.full_vector_distance_work_us);
+            emit(Lvec[level], ar, "uninstrumented_worker_wall_time_total", "microseconds",
+                 s.uninstrumented_work_us, &v.uninstrumented_work_us);
+            emit(Lvec[level], ar, "process_cpu_time_total", "seconds", ar.cpu.process_cpu_seconds,
+                 &v.process_cpu_seconds);
+            emit(Lvec[level], ar, "process_cpu_time_mean", "microseconds_per_query", ar.cpu.cpu_us_per_query,
+                 &v.cpu_us_per_query);
+            emit(Lvec[level], ar, "process_cpu_average_cores", "cores", ar.cpu.average_cores, &v.average_cores);
+            if (ar.block_io.available)
+            {
+                const auto &io = ar.block_io;
+                emit(Lvec[level], ar, "device_reads", "requests", io.reads);
+                emit(Lvec[level], ar, "device_reads_rate", "requests_per_second", io.reads_per_second,
+                     &v.reads_per_second);
+                emit(Lvec[level], ar, "device_read_throughput", "mebibytes_per_second", io.read_mib_per_second,
+                     &v.read_mib_per_second);
+                emit(Lvec[level], ar, "device_read_await", "milliseconds", io.read_await_ms, &v.read_await_ms);
+                emit(Lvec[level], ar, "device_read_request_size_mean", "kibibytes", io.average_read_kib,
+                     &v.average_read_kib);
+                emit(Lvec[level], ar, "device_queue_depth_mean", "requests", io.average_queue_depth,
+                     &v.average_queue_depth);
+                emit(Lvec[level], ar, "device_utilization", "percent", io.utilization_percent,
+                     &v.utilization_percent);
+                emit(Lvec[level], ar, "physical_read_volume_mean", "kibibytes_per_query",
+                     io.physical_read_kib_per_query, &v.physical_read_kib_per_query);
+                emit(Lvec[level], ar, "physical_to_logical_read_amplification", "ratio", io.read_amplification,
+                     &v.read_amplification);
+                emit(Lvec[level], ar, "device_writes", "requests", io.writes);
+                emit(Lvec[level], ar, "device_discards", "requests", io.discards);
+            }
+            if (extra_opts.batch_size > 1)
+            {
+                emit(Lvec[level], ar, "pipeline_precompute_wall_time_total", "microseconds",
+                     ar.pipeline.precompute_wall_us, &v.precompute_wall_us);
+                emit(Lvec[level], ar, "pipeline_producer_blocked_wall_time_total", "microseconds",
+                     ar.pipeline.producer_blocked_us, &v.producer_blocked_us);
+                emit(Lvec[level], ar, "pipeline_consumer_idle_wall_time_total", "microseconds",
+                     ar.pipeline.consumer_idle_us, &v.consumer_idle_us);
+                emit(Lvec[level], ar, "precompute_thread_cpu_time_total", "microseconds",
+                     ar.pipeline.precompute_thread_cpu_us, &v.precompute_thread_cpu_us);
+                emit(Lvec[level], ar, "pipeline_batches_total", "batches", ar.pipeline.batches);
+                emit(Lvec[level], ar, "pipeline_queries_total", "queries", ar.pipeline.queries);
+            }
+        }
+        diskann::cout << "Wrote structured statistics to " << extra_opts.stats_csv << std::endl;
+    }
+
     // --- save results -----------------------------------------------------
     diskann::cout << "Done searching. Now saving results " << std::endl;
     for (size_t test_id = 0; test_id < Lvec.size(); ++test_id)
@@ -313,7 +406,7 @@ int main(int argc, char **argv)
         label_type, query_filters_file, query_file, gt_file;
     uint32_t num_threads, K, W, num_nodes_to_cache, search_io_limit;
     std::vector<uint32_t> Lvec, SLvec;
-    bool use_reorder_data = false, print_io_time = false;
+    bool use_reorder_data = false;
     float fail_if_recall_below = 0.0f;
     search_disk_extra_opts extra_opts;
     std::string base_path;
@@ -416,6 +509,8 @@ int main(int argc, char **argv)
         optional_configs.add_options()("iostat_device", po::value<std::string>(&extra_opts.iostat_device)->default_value(""),
                                        "Linux block device whose /sys/class/block/<device>/stat counters are sampled "
                                        "around each run (for example nvme3n1 or /dev/nvme3n1).");
+        optional_configs.add_options()("stats_csv", po::value<std::string>(&extra_opts.stats_csv)->default_value(""),
+                                       "Write aggregate metrics and run-to-run variation as tidy CSV.");
         optional_configs.add_options()("faiss_gpu_pinned_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_pinned_mem_gb)->default_value(extra_opts.faiss_gpu_pinned_mem_gb),
                                        "Propagated to faiss::gpu::StandardGpuResources::setPinnedMemory()");
         optional_configs.add_options()("faiss_gpu_temp_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_temp_mem_gb)->default_value(extra_opts.faiss_gpu_temp_mem_gb),
@@ -444,10 +539,6 @@ int main(int argc, char **argv)
         optional_configs.add_options()("fail_if_recall_below",
                                        po::value<float>(&fail_if_recall_below)->default_value(0.0f),
                                        program_options_utils::FAIL_IF_RECALL_BELOW);
-        optional_configs.add_options()("print_io_time", po::bool_switch()->default_value(false),
-                                       "Print time spent in IO");
-
-
         // Merge required and optional parameters
         desc.add(required_configs).add(optional_configs);
 
@@ -461,8 +552,6 @@ int main(int argc, char **argv)
         po::notify(vm);
         if (vm["use_reorder_data"].as<bool>())
             use_reorder_data = true;
-        if (vm["print_io_time"].as<bool>())
-            print_io_time = true;
         if (vm["precompute_on_gpu"].as<bool>())
             extra_opts.precompute_on_gpu = true;
         if (vm["unpack_faiss_codes"].as<bool>())
@@ -602,22 +691,22 @@ int main(int argc, char **argv)
                 return search_disk_index<float, float, uint16_t>(
                     metric, artifacts, result_path_prefix, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, print_io_time, extra_opts);
+                    use_reorder_data, extra_opts);
             else if (data_type == std::string("float16"))
                 return search_disk_index<diskann::float16_t, diskann::float16_t, uint16_t>(
                     metric, artifacts, result_path_prefix, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, print_io_time, extra_opts);
+                    use_reorder_data, extra_opts);
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t, int8_t, uint16_t>(
                     metric, artifacts, result_path_prefix, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, print_io_time, extra_opts);
+                    use_reorder_data, extra_opts);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t, uint8_t, uint16_t>(
                     metric, artifacts, result_path_prefix, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, print_io_time, extra_opts);
+                    use_reorder_data, extra_opts);
             else
             {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
@@ -632,14 +721,14 @@ int main(int argc, char **argv)
                                                            num_threads, K, W, num_nodes_to_cache,
                                                            search_io_limit, Lvec,
                                                            fail_if_recall_below, query_filters,
-                                                           use_reorder_data, print_io_time, extra_opts);
+                                                           use_reorder_data, extra_opts);
                 else if (comp_data_type == std::string("uint8"))
                     return search_disk_index<float, uint8_t>(metric, artifacts,
                                                              result_path_prefix,
                                                              num_threads, K, W, num_nodes_to_cache,
                                                              search_io_limit, Lvec,
                                                              fail_if_recall_below, query_filters,
-                                                             use_reorder_data, print_io_time, extra_opts);
+                                                             use_reorder_data, extra_opts);
                 else {
                     std::cerr << "Unsupported comp data type. Use float or uint8" << std::endl;
                     return -1;
@@ -649,18 +738,18 @@ int main(int argc, char **argv)
                 return search_disk_index<diskann::float16_t>(
                     metric, artifacts, result_path_prefix, num_threads, K, W,
                     num_nodes_to_cache, search_io_limit, Lvec, fail_if_recall_below, query_filters,
-                    use_reorder_data, print_io_time, extra_opts);
+                    use_reorder_data, extra_opts);
 
             else if (data_type == std::string("int8"))
                 return search_disk_index<int8_t>(metric, artifacts, result_path_prefix,
                                                  num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                  fail_if_recall_below, query_filters, use_reorder_data,
-                                                 print_io_time, extra_opts);
+                                                 extra_opts);
             else if (data_type == std::string("uint8"))
                 return search_disk_index<uint8_t>(metric, artifacts, result_path_prefix,
                                                   num_threads, K, W, num_nodes_to_cache, search_io_limit, Lvec,
                                                   fail_if_recall_below, query_filters, use_reorder_data,
-                                                  print_io_time, extra_opts);
+                                                  extra_opts);
             else {
                 std::cerr << "Unsupported data type. Use float or int8 or uint8" << std::endl;
                 return -1;

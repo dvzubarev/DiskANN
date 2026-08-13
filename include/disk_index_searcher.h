@@ -77,6 +77,10 @@ struct search_disk_extra_opts
     // "/dev/nvme3n1") whose kernel counters are sampled around each run.
     std::string iostat_device;
 
+    // Optional tidy CSV containing one aggregate metric per row and its
+    // run-to-run variation. Empty disables structured statistics output.
+    std::string stats_csv;
+
     uint32_t faiss_gpu_pinned_mem_gb = 0;
     uint32_t faiss_gpu_temp_mem_gb = 0;
 
@@ -175,7 +179,6 @@ struct run_variation_t
     metric_variation_t mean_latency;
     metric_variation_t mean_ios;
     metric_variation_t mean_cpu_us;
-    metric_variation_t mean_io_us;
     metric_variation_t mean_cache_hits;
     metric_variation_t query_prepare_work_us;
     metric_variation_t distance_compute_work_us;
@@ -210,9 +213,8 @@ struct search_result_t
     uint64_t runs = 1;
 
     double mean_latency = 0;
-    double mean_ios = 0;
-    double mean_cpu_us = 0;
-    double mean_io_us = 0;
+    double mean_ios = 0; // mean logical read requests issued per query
+    double mean_cpu_us = 0; // legacy traversal wall-time accumulator per query
     double mean_cache_hits = 0;
     double logical_read_kib_per_query = 0;
     double starters_diversification = -1;

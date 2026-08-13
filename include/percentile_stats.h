@@ -21,8 +21,7 @@ namespace diskann
 struct QueryStats
 {
     float total_us = 0; // total time to process query in micros
-    float io_us = 0;    // total time spent in IO
-    float cpu_us = 0;   // total time spent in CPU
+    float cpu_us = 0;   // legacy accumulated traversal wall time (not CPU time)
     float batch_precompute_us = 0;   // total time spent in CPU while precomputing batch
     float precompute_wait_us = 0; //Time that spent on waiting free slots for precomputing LUT
     float search_wait_us = 0; //Time that spent waiting on new query range with precomputed LUT

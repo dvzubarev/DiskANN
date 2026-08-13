@@ -247,7 +247,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.mean_latency += res.mean_latency / count;
         result.mean_ios += res.mean_ios / count;
         result.mean_cpu_us += res.mean_cpu_us / count;
-        result.mean_io_us += res.mean_io_us / count;
         result.mean_cache_hits += res.mean_cache_hits / count;
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
         result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
@@ -314,7 +313,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     v.mean_latency = summarize_metric(selected, [](const search_result_t &r) { return r.mean_latency; });
     v.mean_ios = summarize_metric(selected, [](const search_result_t &r) { return r.mean_ios; });
     v.mean_cpu_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cpu_us; });
-    v.mean_io_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_io_us; });
     v.mean_cache_hits = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cache_hits; });
     v.query_prepare_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.query_prepare_work_us; });
@@ -948,9 +946,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
     result.mean_cpu_us = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.cpu_us; });
-
-    result.mean_io_us = diskann::get_mean_stats<float>(
-        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.io_us; });
 
     result.mean_cache_hits = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_cache_hits; });

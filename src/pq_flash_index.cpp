@@ -2152,7 +2152,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             if (stats != nullptr)
             {
                 const float elapsed_us = (float)io_timer.elapsed();
-                stats->io_us += elapsed_us;
                 stats->graph_io_us += elapsed_us;
             }
         }
@@ -2413,17 +2412,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             }
         }
 
-        io_timer.reset();
 #ifdef USE_BING_INFRA
         reader->read(vec_read_reqs, ctx, true); // async reader windows.
 #else
         reader->read(vec_read_reqs, ctx); // synchronous IO linux
 #endif
-        if (stats != nullptr)
-        {
-            stats->io_us += io_timer.elapsed();
-        }
-
         for (size_t i = 0; i < full_retset.size(); ++i)
         {
             auto id = full_retset[i].id;
