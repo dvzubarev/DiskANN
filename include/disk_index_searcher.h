@@ -119,7 +119,7 @@ struct stage_stats_t
     double query_prepare_work_us = 0;
     double distance_compute_work_us = 0;
     double graph_io_wait_work_us = 0;
-    double rerank_work_us = 0;
+    double full_vector_distance_work_us = 0;
     double uninstrumented_work_us = 0;
 };
 
@@ -180,7 +180,7 @@ struct run_variation_t
     metric_variation_t query_prepare_work_us;
     metric_variation_t distance_compute_work_us;
     metric_variation_t graph_io_wait_work_us;
-    metric_variation_t rerank_work_us;
+    metric_variation_t full_vector_distance_work_us;
     metric_variation_t uninstrumented_work_us;
     metric_variation_t logical_read_kib_per_query;
     metric_variation_t process_cpu_seconds;

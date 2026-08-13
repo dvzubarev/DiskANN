@@ -174,7 +174,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             print_variation(Lvec[level], "Prepare work (ms)", v.query_prepare_work_us, 1000.0);
             print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
             print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
-            print_variation(Lvec[level], "Rerank work (ms)", v.rerank_work_us, 1000.0);
+            print_variation(Lvec[level], "Full-vector dist (ms)", v.full_vector_distance_work_us, 1000.0);
             print_variation(Lvec[level], "Uninstrumented work(ms)", v.uninstrumented_work_us, 1000.0);
             print_variation(Lvec[level], "Logical KiB/query", v.logical_read_kib_per_query);
             print_variation(Lvec[level], "Process CPU (s)", v.process_cpu_seconds);
@@ -205,9 +205,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
 
     diskann::cout << "\nCoarse search stages (accumulated worker wall time across selected runs; stages add up to Query work):\n";
     diskann::cout << std::setw(6) << "L" << std::setw(16) << "Query work s" << std::setw(14) << "Prepare s"
-                  << std::setw(15) << "Distance s" << std::setw(15) << "Graph IO s" << std::setw(14)
-                  << "Rerank s" << std::setw(18) << "Uninstrumented s" << std::setw(12) << "Dist %"
-                  << std::setw(12) << "IO %" << std::setw(16) << "Work/run wall" << std::endl;
+                  << std::setw(15) << "PQ distance s" << std::setw(15) << "Graph IO s" << std::setw(18)
+                  << "Full-vector s" << std::setw(18) << "Uninstrumented s" << std::setw(12) << "PQ dist %"
+                  << std::setw(12) << "Fullvec %" << std::setw(12) << "IO %" << std::setw(16) << "Work/run wall"
+                  << std::endl;
     for (size_t level = 0; level < Lvec.size(); ++level)
     {
         const auto &ar = aggregated_results[level];
@@ -215,13 +216,17 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             continue;
         const auto &s = ar.stages;
         const double query_work_us = s.query_prepare_work_us + s.distance_compute_work_us +
-                                     s.graph_io_wait_work_us + s.rerank_work_us + s.uninstrumented_work_us;
+                                     s.graph_io_wait_work_us + s.full_vector_distance_work_us +
+                                     s.uninstrumented_work_us;
         const double wall_us = ar.elapsed_seconds * 1e6;
         diskann::cout << std::setw(6) << Lvec[level] << std::setw(16) << query_work_us / 1e6 << std::setw(14)
                       << s.query_prepare_work_us / 1e6 << std::setw(15) << s.distance_compute_work_us / 1e6
-                      << std::setw(15) << s.graph_io_wait_work_us / 1e6 << std::setw(14) << s.rerank_work_us / 1e6
-                      << std::setw(18) << s.uninstrumented_work_us / 1e6 << std::setw(12)
+                      << std::setw(15) << s.graph_io_wait_work_us / 1e6 << std::setw(18)
+                      << s.full_vector_distance_work_us / 1e6 << std::setw(18)
+                      << s.uninstrumented_work_us / 1e6 << std::setw(12)
                       << (query_work_us > 0 ? 100.0 * s.distance_compute_work_us / query_work_us : 0) << std::setw(12)
+                      << (query_work_us > 0 ? 100.0 * s.full_vector_distance_work_us / query_work_us : 0)
+                      << std::setw(12)
                       << (query_work_us > 0 ? 100.0 * s.graph_io_wait_work_us / query_work_us : 0) << std::setw(16)
                       << (wall_us > 0 ? query_work_us / wall_us : 0) << std::endl;
     }

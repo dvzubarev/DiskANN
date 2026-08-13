@@ -252,7 +252,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
         result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
         result.stages.graph_io_wait_work_us += res.stages.graph_io_wait_work_us;
-        result.stages.rerank_work_us += res.stages.rerank_work_us;
+        result.stages.full_vector_distance_work_us += res.stages.full_vector_distance_work_us;
         result.stages.uninstrumented_work_us += res.stages.uninstrumented_work_us;
         result.logical_read_kib_per_query += res.logical_read_kib_per_query / count;
         result.starters_diversification += (res.starters_diversification + 1.0) / count;
@@ -322,7 +322,8 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.distance_compute_work_us; });
     v.graph_io_wait_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.graph_io_wait_work_us; });
-    v.rerank_work_us = summarize_metric(selected, [](const search_result_t &r) { return r.stages.rerank_work_us; });
+    v.full_vector_distance_work_us =
+        summarize_metric(selected, [](const search_result_t &r) { return r.stages.full_vector_distance_work_us; });
     v.uninstrumented_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.uninstrumented_work_us; });
     v.logical_read_kib_per_query =
@@ -963,11 +964,12 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.stages.query_prepare_work_us += stats[i].query_prepare_us;
         result.stages.distance_compute_work_us += stats[i].distance_compute_us;
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
-        result.stages.rerank_work_us += stats[i].rerank_us;
+        result.stages.full_vector_distance_work_us += stats[i].full_vector_distance_us;
     }
     const double measured_stage_work_us = result.stages.query_prepare_work_us +
                                           result.stages.distance_compute_work_us +
-                                          result.stages.graph_io_wait_work_us + result.stages.rerank_work_us;
+                                          result.stages.graph_io_wait_work_us +
+                                          result.stages.full_vector_distance_work_us;
     result.stages.uninstrumented_work_us = std::max(0.0, total_query_work_us - measured_stage_work_us);
     result.logical_read_kib_per_query = query_num_ > 0 ? logical_read_bytes / 1024.0 / query_num_ : 0;
     result.block_io =

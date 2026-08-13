@@ -2044,6 +2044,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         if (stats)
             stats->distance_compute_us += (float)timer.elapsed();
     };
+    auto timed_full_vector_distance = [this, aligned_query_T, stats](const T *coords, uint32_t dim)
+    {
+        Timer timer;
+        const float distance = _dist_cmp->compare(aligned_query_T, coords, dim);
+        if (stats)
+            stats->full_vector_distance_us += (float)timer.elapsed();
+        return distance;
+    };
 
     init_search_starters(query_scratch, timed_compute_dists, stats,
                          use_filter, filter_label, extra_args);
@@ -2157,7 +2165,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             float cur_expanded_dist;
             if (!_use_disk_index_pq)
             {
-                cur_expanded_dist = _dist_cmp->compare(aligned_query_T, node_fp_coords_copy, (uint32_t)_aligned_dim);
+                cur_expanded_dist = timed_full_vector_distance(node_fp_coords_copy, (uint32_t)_aligned_dim);
             }
             else
             {
@@ -2259,7 +2267,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                     }else{
                         cpu_timer.reset();
                         if (visited.insert(bidx).second) {
-                            auto distance = _dist_cmp->compare(aligned_query_T, (const T*)block, (uint32_t)this->_data_dim);
+                            auto distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
                             full_retset.push_back(Neighbor(bidx, distance));
                         }
                         const uint32_t* nntemp = (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
@@ -2293,7 +2301,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             float cur_expanded_dist;
             if (!_use_disk_index_pq)
             {
-                cur_expanded_dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+                cur_expanded_dist = timed_full_vector_distance(data_buf, (uint32_t)_aligned_dim);
             }
             else
             {
@@ -2360,7 +2368,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             auto fit = seen.find(cur_idx);
             if (fit == std::end(seen)) {
                 memcpy(data_buf, cache_it->second, _disk_bytes_per_point);
-                auto dist = _dist_cmp->compare(aligned_query_T, data_buf, (uint32_t)_aligned_dim);
+                auto dist = timed_full_vector_distance(data_buf, (uint32_t)_aligned_dim);
                 full_retset.push_back(Neighbor(cur_idx, dist));
                 ++cmps;
             }
@@ -2378,7 +2386,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     if (use_reorder_data)
     {
-        Timer rerank_timer;
         if (!(this->_reorder_data_exists))
         {
             throw ANNException("Requested use of reordering data which does "
@@ -2422,12 +2429,10 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             auto id = full_retset[i].id;
             // MULTISECTORFIX
             auto location = (sector_scratch + i * defaults::SECTOR_LEN) + VECTOR_SECTOR_OFFSET(id);
-            full_retset[i].distance = _dist_cmp->compare(aligned_query_T, (T *)location, (uint32_t)this->_data_dim);
+            full_retset[i].distance = timed_full_vector_distance((T *)location, (uint32_t)this->_data_dim);
         }
 
         std::sort(full_retset.begin(), full_retset.end());
-        if (stats)
-            stats->rerank_us += (float)rerank_timer.elapsed();
     }
 
     // copy k_search values

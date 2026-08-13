@@ -32,7 +32,10 @@ struct QueryStats
     float query_prepare_us = 0;
     float distance_compute_us = 0;
     float graph_io_us = 0;
-    float rerank_us = 0;
+    // Exact distance calculations against full-dimensional original vectors.
+    // For a non-disk-PQ index these happen as graph nodes are read/expanded,
+    // rather than in a separate final reranking pass.
+    float full_vector_distance_us = 0;
 
     unsigned n_4k = 0;         // # of 4kB reads
     unsigned n_8k = 0;         // # of 8kB reads
