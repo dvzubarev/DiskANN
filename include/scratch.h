@@ -26,6 +26,7 @@ template <typename T>
 struct cache_t{
 
     cache_t(size_t dim, uint32_t degree);
+    void resize(size_t max_sz, bool cache_coordinates);
 
     std::span<const T> lookup_coord(uint32_t idx) const;
     std::span<const uint32_t> lookup_nns(uint32_t idx) const;

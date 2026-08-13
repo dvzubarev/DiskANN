@@ -2256,7 +2256,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
 
     SSDQueryScratch<T> *scratch = &req_data->scratch;
     cache_t<T> &cache = req_data->cache;
-    cache.max_sz_ = extra_args.local_cache_max_size;
+    cache.resize(extra_args.local_cache_max_size, false);
     NeighborPriorityQueue &retset = scratch->retset;
     retset.reserve(l_search);
     auto &visited = scratch->visited;
@@ -2477,7 +2477,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     SSDQueryScratch<T>* query_scratch = &(req_data->scratch);
     cache_t<T>& cache = req_data->cache;
-    cache.max_sz_ = extra_args.local_cache_max_size;
+    cache.resize(extra_args.local_cache_max_size, true);
     assert (cache.cached_ == 0);
 
     T *aligned_query_T = query_scratch->aligned_query_T();

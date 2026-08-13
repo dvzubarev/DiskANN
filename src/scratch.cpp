@@ -12,11 +12,17 @@ namespace diskann
 
 template <typename T>
 cache_t<T>::cache_t(size_t dim, uint32_t degree)
-:max_sz_(3000), cached_(0), dim_(dim), degree_(degree){
+    : max_sz_(0), cached_(0), dim_(dim), degree_(degree)
+{}
 
-    nhood_cache_buf_.resize(max_sz_ * degree);
-    coord_cache_buf_.resize(max_sz_ * dim, 0);
+template <typename T> void cache_t<T>::resize(size_t max_sz, bool cache_coordinates)
+{
+    clear();
+    max_sz_ = max_sz;
+    nhood_cache_buf_.resize(max_sz_ * degree_);
+    coord_cache_buf_.resize(cache_coordinates ? max_sz_ * dim_ : 0);
 }
+
 template <typename T>
 void cache_t<T>::clear(){
     coord_cache_.clear();
@@ -25,7 +31,7 @@ void cache_t<T>::clear(){
 }
 template <typename T>
 bool cache_t<T>::insert(uint32_t idx, const T* coord, uint32_t coord_dim, const uint32_t* nns, uint32_t nns_num){
-    if (cached_ >= max_sz_)
+    if (cached_ >= max_sz_ || coord_dim > dim_ || nns_num > degree_ || coord_cache_buf_.empty())
         return false;
     auto fit = coord_cache_.find(idx);
     if (fit != std::end(coord_cache_)) {

@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
+#include <algorithm>
+
 #include <boost/test/unit_test.hpp>
 
 #if defined(__clang__)
@@ -21,8 +23,8 @@ BOOST_AUTO_TEST_CASE(float16_insert_copies_only_the_coordinate)
     constexpr diskann::float16_t sentinel = static_cast<diskann::float16_t>(-123.0f);
 
     diskann::cache_t<diskann::float16_t> cache(dim, degree);
-    cache.max_sz_ = 1;
-    cache.coord_cache_buf_.assign(2 * dim, sentinel);
+    cache.resize(2, true);
+    std::fill(cache.coord_cache_buf_.begin(), cache.coord_cache_buf_.end(), sentinel);
 
     // Keep a second coordinate's worth of readable source memory so this
     // test detects an oversized copy by checking the destination guard.
