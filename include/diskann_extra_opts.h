@@ -95,6 +95,7 @@ struct disk_builder_extra_opts_t{
     uint32_t graph_cagra_intermediate_graph_degree = 0;
     uint32_t graph_cagra_ivfpq_nprobes = 0;
     uint32_t graph_cagra_ivfpq_pq_dim = 0;
+    uint32_t graph_cagra_ivfpq_pq_bits = 0;
     uint32_t graph_cagra_ivfpq_nlists = 0;
     // 0 uses the cuVS heuristic from ivf_pq_params(dataset_extents).
     double graph_cagra_ivfpq_training_fraction = 0;

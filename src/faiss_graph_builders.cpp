@@ -99,6 +99,8 @@ cuvs::neighbors::cagra::index_params resolve_cagra_index_params(
             build.build_params.n_lists = opts.graph_cagra_ivfpq_nlists;
         if (opts.graph_cagra_ivfpq_pq_dim != 0)
             build.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
+        if (opts.graph_cagra_ivfpq_pq_bits != 0)
+            build.build_params.pq_bits = opts.graph_cagra_ivfpq_pq_bits;
         if (opts.graph_cagra_ivfpq_training_fraction > 0)
             build.build_params.kmeans_trainset_fraction = opts.graph_cagra_ivfpq_training_fraction;
         params.graph_build_params = build;

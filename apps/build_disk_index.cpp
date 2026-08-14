@@ -105,6 +105,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_cagra_ivfpq_pq_dim",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_pq_dim)->default_value(extra_opts.graph_cagra_ivfpq_pq_dim),
                                        "This flag has effect when cagra build type == ivfpq. It is PQ dim in IVF-PQ method.");
+        optional_configs.add_options()("graph_cagra_ivfpq_pq_bits",
+                                       po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_pq_bits)->default_value(extra_opts.graph_cagra_ivfpq_pq_bits),
+                                       "This flag has effect when cagra build type == ivfpq. It is PQ nbits in IVF-PQ method.");
         optional_configs.add_options()("graph_cagra_ivfpq_nlists",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_nlists)->default_value(extra_opts.graph_cagra_ivfpq_nlists),
                                        "This flag has effect when cagra build type == ivfpq. It is number of centroids in IVF indexing method. "
