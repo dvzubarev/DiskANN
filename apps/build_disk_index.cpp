@@ -112,6 +112,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.graph_cagra_ivfpq_nlists)->default_value(extra_opts.graph_cagra_ivfpq_nlists),
                                        "This flag has effect when cagra build type == ivfpq. It is number of centroids in IVF indexing method. "
                                        "By default it will be determined based on the dataset size.");
+        optional_configs.add_options()("graph_cagra_ivfpq_refinement_rate",
+                                       po::value<double>(&extra_opts.graph_cagra_ivfpq_refinement_rate)->default_value(extra_opts.graph_cagra_ivfpq_refinement_rate),
+                                       "IVF-PQ candidates to exact-refine relative to intermediate_graph_degree. Values above 1 improve graph quality at additional build cost.");
         optional_configs.add_options()("graph_cagra_ivfpq_training_fraction",
                                        po::value<double>(&extra_opts.graph_cagra_ivfpq_training_fraction)->default_value(extra_opts.graph_cagra_ivfpq_training_fraction),
                                        "Fraction of rows used to train IVF-PQ. 0 uses the cuVS dataset-size heuristic.");
@@ -123,10 +126,10 @@ int main(int argc, char **argv)
                                        "Overrides CAGRA intermediate_graph_degree. If 0 (default), use max(128, ceil(1.5*R))."),
         optional_configs.add_options()("graph_cagra_num_devices",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_num_devices)->default_value(extra_opts.graph_cagra_num_devices),
-                                       "Number of GPUs available to each CAGRA shard build. Required when --graph=cagra."),
+                                       "Number of GPUs reported by the caller. Each DiskANN outer shard is built on one GPU; capacities are not aggregated."),
         optional_configs.add_options()("graph_cagra_device_memory_gb",
                                        po::value<std::vector<double>>(&extra_opts.graph_cagra_device_memory_gb)->multitoken(),
-                                       "Available memory in GiB for each CAGRA GPU, in rank order. The number of values must equal --graph_cagra_num_devices."),
+                                       "Available memory in GiB for each CAGRA GPU. Partition planning uses the smallest value so every shard fits one GPU."),
         optional_configs.add_options()("graph_vamana_gpu_max_fraction",
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
@@ -295,6 +298,8 @@ int main(int argc, char **argv)
                             extra_opts.graph_cagra_device_memory_gb.end(),
                             [](double gb) { return gb <= 0; }))
                 throw std::runtime_error("all --graph_cagra_device_memory_gb values must be positive");
+            if (extra_opts.graph_cagra_ivfpq_refinement_rate < 1)
+                throw std::runtime_error("--graph_cagra_ivfpq_refinement_rate must be at least 1");
             if (extra_opts.graph_cagra_ivfpq_training_fraction < 0 ||
                 extra_opts.graph_cagra_ivfpq_training_fraction > 1)
                 throw std::runtime_error("--graph_cagra_ivfpq_training_fraction must be in [0, 1]");

@@ -97,10 +97,14 @@ struct disk_builder_extra_opts_t{
     uint32_t graph_cagra_ivfpq_pq_dim = 0;
     uint32_t graph_cagra_ivfpq_pq_bits = 0;
     uint32_t graph_cagra_ivfpq_nlists = 0;
+    // Number of approximate IVF-PQ candidates to exact-refine, relative to
+    // intermediate_graph_degree. 1 uses the cuVS default.
+    double graph_cagra_ivfpq_refinement_rate = 1.0;
     // 0 uses the cuVS heuristic from ivf_pq_params(dataset_extents).
     double graph_cagra_ivfpq_training_fraction = 0;
-    // Planning limits supplied by the caller. These deliberately do not query
-    // the machine running partition planning.
+    // Planning limits supplied by the caller. Every outer shard must fit one
+    // GPU; capacities are not aggregated. Using the smallest reported budget
+    // also permits outer shard jobs to be scheduled on any configured GPU.
     uint32_t graph_cagra_num_devices = 0;
     std::vector<double> graph_cagra_device_memory_gb;
 

@@ -9,8 +9,6 @@
 #include <cuvs/neighbors/cagra.hpp>
 #include <raft/core/host_mdarray.hpp>
 #include <raft/core/device_resources.hpp>
-#include <raft/core/device_resources_snmg.hpp>
-#include <raft/core/resource/multi_gpu.hpp>
 
 
 
@@ -101,6 +99,7 @@ cuvs::neighbors::cagra::index_params resolve_cagra_index_params(
             build.build_params.pq_dim = opts.graph_cagra_ivfpq_pq_dim;
         if (opts.graph_cagra_ivfpq_pq_bits != 0)
             build.build_params.pq_bits = opts.graph_cagra_ivfpq_pq_bits;
+        build.refinement_rate = static_cast<float>(opts.graph_cagra_ivfpq_refinement_rate);
         if (opts.graph_cagra_ivfpq_training_fraction > 0)
             build.build_params.kmeans_trainset_fraction = opts.graph_cagra_ivfpq_training_fraction;
         params.graph_build_params = build;
@@ -253,7 +252,9 @@ cagra_device_memory_t cagra_device_memory(const cuvs::neighbors::cagra::index_pa
 
         const size_t query_rows = std::min<size_t>(
             num_points, ivfpq.search_params.max_internal_batch_size);
-        const size_t top_k = std::min(num_points, intermediate_degree + 1);
+        const size_t refined_candidates = static_cast<size_t>(
+            std::ceil(intermediate_degree * static_cast<double>(ivfpq.refinement_rate)));
+        const size_t top_k = std::min(num_points, std::max(intermediate_degree + 1, refined_candidates));
         const size_t search_io = query_rows *
                                  (static_cast<size_t>(dim) * data_size +
                                   2 * (sizeof(float) + sizeof(int64_t)) * top_k);
@@ -279,16 +280,19 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
         throw std::runtime_error("FaissIndexBuilding:cagra: provide one GPU memory budget for every CAGRA device");
 
     cagra_memory_plan_t plan;
-    const size_t used_devices = std::min<size_t>(num_points, opts.graph_cagra_num_devices);
-    plan.device_ids.resize(used_devices);
-    plan.available_device_ram_bytes.resize(used_devices);
-    for (size_t rank = 0; rank < used_devices; ++rank) {
-        if (opts.graph_cagra_device_memory_gb[rank] <= 0)
-            throw std::runtime_error("FaissIndexBuilding:cagra: GPU memory budgets must be positive");
-        plan.device_ids[rank] = static_cast<int>(rank);
-        plan.available_device_ram_bytes[rank] = gib_to_bytes(opts.graph_cagra_device_memory_gb[rank]);
-    }
-    plan.local_num_points = (num_points + used_devices - 1) / used_devices;
+    // A cuVS SHARDED multi-GPU index is a federation of independent graphs,
+    // not one graph distributed across device memory. DiskANN needs one
+    // connected graph per outer partition, so size every partition for one GPU
+    // and build it on logical device 0. Multiple GPUs can still build different
+    // outer partitions concurrently in separate processes.
+    plan.device_ids = {0};
+    const auto smallest_device_budget =
+        *std::min_element(opts.graph_cagra_device_memory_gb.begin(),
+                          opts.graph_cagra_device_memory_gb.end());
+    if (smallest_device_budget <= 0)
+        throw std::runtime_error("FaissIndexBuilding:cagra: GPU memory budgets must be positive");
+    plan.available_device_ram_bytes = {gib_to_bytes(smallest_device_budget)};
+    plan.local_num_points = num_points;
     plan.device_headroom_fraction = opts.graph_cagra_build_type == "ivfpq"
                                         ? kCagraIvfPqHeadroomFraction
                                         : kCagraNnDescentHeadroomFraction;
@@ -301,7 +305,7 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
         opts, plan.local_num_points, dim, graph_degree, plan.intermediate_graph_degree);
     const auto memory = cagra_device_memory(resolved_params, plan.local_num_points, dim, data_size,
                                             plan.device_headroom_fraction);
-    plan.device_ram_bytes.assign(used_devices, memory.peak);
+    plan.device_ram_bytes = {memory.peak};
     const std::string headroom_suffix = " (including " +
         std::to_string(plan.device_headroom_fraction * 100.0) + "% KNN scratch reserve)";
     plan.device_memory_components = {{opts.graph_cagra_build_type == "ivfpq"
@@ -482,16 +486,18 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
         throw std::runtime_error(
             "FaissIndexBuilding:cagra: selected shard fits the configured plan but not the GPUs currently available on this server");
     }
-    raft::device_resources_snmg clique(memory_plan.device_ids);
+    auto gpu_res = get_faiss_gpu_res(0);
+    const raft::device_resources& raft_handle = _init_raft_handle(gpu_res.get());
 
     auto index_params = resolve_cagra_index_params(opts, memory_plan.local_num_points, dim,
                                                    params.max_degree,
                                                    memory_plan.intermediate_graph_degree);
 
-    diskann::cout << "Cagra: GPUs=" << memory_plan.device_ids.size()
+    diskann::cout << "Cagra: GPUs_per_shard=1"
+                  << ", configured_GPUs=" << opts.graph_cagra_num_devices
                   << ", graph_degree=" << params.max_degree
                   << ", resolved_intermediate_degree=" << index_params.intermediate_graph_degree
-                  << ", local_points_per_GPU=" << memory_plan.local_num_points << std::endl;
+                  << ", points_on_GPU_build=" << memory_plan.local_num_points << std::endl;
     runtime_memory_usage.log_device_memory_plan("Cagra plan:");
     constexpr double gib = static_cast<double>(1ull << 30);
     for (size_t rank = 0; rank < current_free_bytes.size(); ++rank) {
@@ -510,54 +516,35 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
         using cuvs_t = std::remove_const_t<typename std::remove_pointer_t<decltype(cuvs_vecs)>>;
         auto dataset = raft::make_host_matrix_view<const cuvs_t, int64_t>(cuvs_vecs, num_vecs, (size_t)dim);
 
-        // CUVS's SNMG implementation shards consecutive vector ranges across
-        // all ranks. Keep the same layout when exporting the per-rank graphs
-        // into DiskANN's single host graph.
-        auto multi_gpu_params =
-            cuvs::neighbors::mg_index_params<cuvs::neighbors::cagra::index_params>(index_params);
-        multi_gpu_params.mode = cuvs::neighbors::SHARDED;
-        auto multi_gpu_index = cuvs::neighbors::cagra::build(clique, multi_gpu_params, dataset);
+        auto index = cuvs::neighbors::cagra::build(raft_handle, index_params, dataset);
         diskann::cout << timer.elapsed_seconds_for_step("build_graph_sec") << std::endl;
 
-        if (multi_gpu_index.ann_interfaces_.size() != memory_plan.device_ids.size())
-            throw std::runtime_error("FaissIndexBuilding:cagra: CUVS returned an unexpected number of GPU ranks");
-
-        size_t graph_offset = 0;
-        for (size_t rank = 0; rank < multi_gpu_index.ann_interfaces_.size(); ++rank) {
-            const auto& raft_handle = raft::resource::set_current_device_to_rank(clique, static_cast<int>(rank));
-            const auto& interface = multi_gpu_index.ann_interfaces_[rank];
-            if (!interface.index_.has_value())
-                throw std::runtime_error("FaissIndexBuilding:cagra: CUVS did not build a graph for GPU rank " +
-                                         std::to_string(rank));
-            const auto& index = interface.index_.value();
-            if (params.max_degree != index.graph_degree())
-                throw std::runtime_error("FaissIndexBuilding:cagra: built graph degree does not match params.max_degree");
-
-            auto device_graph = index.graph();
-            auto graph = raft::make_host_matrix<uint32_t, int64_t, raft::row_major>(
-                device_graph.extent(0), device_graph.extent(1));
-            raft::copy(graph.data_handle(), device_graph.data_handle(), device_graph.size(),
-                       raft::resource::get_cuda_stream(raft_handle));
-            raft::resource::sync_stream(raft_handle);
-
-            std::vector<location_t> nns;
-            nns.reserve(params.max_degree);
-            for (size_t i = 0; i < static_cast<size_t>(index.size()); ++i) {
-                for (size_t j = 0; j < params.max_degree; ++j) {
-                    const auto nn = graph(i, j);
-                    if (nn == raft::upper_bound<uint32_t>())
-                        continue;
-                    if (nn >= index.size())
-                        throw std::runtime_error("FaissIndexBuilding:cagra: GPU graph contains an invalid neighbor");
-                    nns.push_back(static_cast<location_t>(graph_offset + nn));
-                }
-                out_graph.set_neighbours(graph_offset + i, nns);
-                nns.clear();
-            }
-            graph_offset += index.size();
-        }
-        if (graph_offset != num_vecs)
+        if (index.size() != num_vecs)
             throw std::runtime_error("FaissIndexBuilding:cagra: built index size does not match input num_vecs");
+        if (params.max_degree != index.graph_degree())
+            throw std::runtime_error("FaissIndexBuilding:cagra: built graph degree does not match params.max_degree");
+
+        auto device_graph = index.graph();
+        auto graph = raft::make_host_matrix<uint32_t, int64_t, raft::row_major>(
+            device_graph.extent(0), device_graph.extent(1));
+        raft::copy(graph.data_handle(), device_graph.data_handle(), device_graph.size(),
+                   raft::resource::get_cuda_stream(raft_handle));
+        raft::resource::sync_stream(raft_handle);
+
+        std::vector<location_t> nns;
+        nns.reserve(params.max_degree);
+        for (size_t i = 0; i < num_vecs; ++i) {
+            for (size_t j = 0; j < params.max_degree; ++j) {
+                const auto nn = graph(i, j);
+                if (nn == raft::upper_bound<uint32_t>())
+                    continue;
+                if (nn >= index.size())
+                    throw std::runtime_error("FaissIndexBuilding:cagra: GPU graph contains an invalid neighbor");
+                nns.push_back(nn);
+            }
+            out_graph.set_neighbours(i, nns);
+            nns.clear();
+        }
 
         entry_point = calculate_medoid(vecs, num_vecs, dim);
     } catch (std::bad_alloc& e) {
