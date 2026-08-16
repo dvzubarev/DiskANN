@@ -1,5 +1,7 @@
 #include "starters_utils.h"
 
+#include <algorithm>
+
 #include "utils.h"
 #include "timer.h"
 #include "faiss_gpu_utils.h"
@@ -89,7 +91,8 @@ template <typename T>
 void cuvs_clusterize(T* vecs, size_t num_train, uint32_t dim,
                      const diskann::Metric compareMetric,
                      const disk_builder_extra_opts_t& opts,
-                     const std::string& out_file, bool use_gpu = true)
+                     const std::string& out_file, bool use_gpu = true,
+                     float* output_centroids = nullptr)
 {
     if (not use_gpu) {
         throw diskann::ANNException("Kmeans++ or balanced kmeans works only on GPU.", -1, __FUNCSIG__, __FILE__, __LINE__);
@@ -199,7 +202,22 @@ void cuvs_clusterize(T* vecs, size_t num_train, uint32_t dim,
     raft::resource::sync_stream(raft_handle);
 
 
-    diskann::save_bin(out_file, host_centrs.data_handle(), opts.create_n_starters, dim);
+    if (output_centroids != nullptr) {
+        std::copy_n(host_centrs.data_handle(), host_centrs.size(), output_centroids);
+    }
+    if (!out_file.empty()) {
+        diskann::save_bin(out_file, host_centrs.data_handle(), opts.create_n_starters, dim);
+    }
+}
+
+void cuvs_balanced_kmeans(float *vecs, size_t num_train, uint32_t dim,
+                          uint32_t num_clusters, float *centroids)
+{
+    disk_builder_extra_opts_t opts;
+    opts.create_n_starters = num_clusters;
+    opts.starters_clusterize_algo = "bal-kmeans";
+    cuvs_clusterize(vecs, num_train, dim, diskann::Metric::L2, opts,
+                    std::string(), true, centroids);
 }
 
 template <typename T>

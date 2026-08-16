@@ -147,7 +147,7 @@ void compute_closest_centers_in_block(const float *const data, const size_t num_
 
 void compute_closest_centers(float *data, size_t num_points, size_t dim, float *pivot_data, size_t num_centers,
                              size_t k, uint32_t *closest_centers_ivf, std::vector<size_t> *inverted_index,
-                             float *pts_norms_squared)
+                             float *pts_norms_squared, const float *center_biases)
 {
     if (k > num_centers)
     {
@@ -168,6 +168,15 @@ void compute_closest_centers(float *data, size_t num_points, size_t dim, float *
     if (!is_norm_given_for_pts)
         math_utils::compute_vecs_l2sq(pts_norms_squared, data, num_points, dim);
     math_utils::compute_vecs_l2sq(pivs_norms_squared, pivot_data, num_centers, dim);
+    // Adding a per-center value to its squared norm is equivalent to ranking
+    // centers by squared L2 distance plus that value.  This implements a
+    // weighted Voronoi (power-diagram) assignment without changing the
+    // centroids themselves.
+    if (center_biases != NULL)
+    {
+        for (size_t center = 0; center < num_centers; ++center)
+            pivs_norms_squared[center] += center_biases[center];
+    }
     uint32_t *closest_centers = new uint32_t[PAR_BLOCK_SIZE * k];
     float *distance_matrix = new float[num_centers * PAR_BLOCK_SIZE];
 

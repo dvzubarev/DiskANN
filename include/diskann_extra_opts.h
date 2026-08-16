@@ -110,6 +110,10 @@ struct disk_builder_extra_opts_t{
 
     float graph_vamana_gpu_max_fraction = 0.06;
 
+    // Use GPU-backed cuVS balanced k-means for partition centroids and a
+    // weighted nearest-centroid assignment to keep the resulting shards even.
+    // Centroid fitting falls back to CPU k-means if no GPU is available.
+    bool partition_balanced_kmeans = false;
     // Shard number handled by a WM_PARTITION_BUILD_INDEX invocation.
     uint32_t partition_num = 0;
     // Upper bound on the number of shards expected by the caller. Defaults to

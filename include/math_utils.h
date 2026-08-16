@@ -41,11 +41,12 @@ void compute_closest_centers_in_block(const float *const data, const size_t num_
 // return inverted index for each center Additionally, if pts_norms_squared is
 // not null, then it will assume that point norms are pre-computed and use
 // those
-// values
+// values. If center_biases is non-null, centers are ranked by squared L2
+// distance + center_biases[center].
 
 void compute_closest_centers(float *data, size_t num_points, size_t dim, float *pivot_data, size_t num_centers,
                              size_t k, uint32_t *closest_centers_ivf, std::vector<size_t> *inverted_index = NULL,
-                             float *pts_norms_squared = NULL);
+                             float *pts_norms_squared = NULL, const float *center_biases = NULL);
 
 // if to_subtract is 1, will subtract nearest center from each row. Else will
 // add. Output will be in data_load iself.

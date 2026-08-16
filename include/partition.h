@@ -41,7 +41,8 @@ void gen_random_slice(const T *inputdata, size_t npts, size_t ndims, double p_va
                       size_t &slice_size);
 
 int estimate_cluster_sizes(float *test_data_float, size_t num_test, float *pivots, const size_t num_centers,
-                           const size_t dim, const size_t k_base, std::vector<size_t> &cluster_sizes);
+                           const size_t dim, const size_t k_base, std::vector<size_t> &cluster_sizes,
+                           const float *center_biases = nullptr);
 
 template <typename T>
 int shard_data_into_clusters(const std::string data_file, float *pivots, const size_t num_centers, const size_t dim,
@@ -49,7 +50,8 @@ int shard_data_into_clusters(const std::string data_file, float *pivots, const s
 
 template <typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots, const size_t num_centers,
-                                      const size_t dim, const size_t k_base, std::string prefix_path);
+                                      const size_t dim, const size_t k_base, std::string prefix_path,
+                                      const float *center_biases = nullptr);
 
 // Same as the file-path overload above, but respects data_file.num_points
 // (which may be < num_points_total_ when only a prefix of the base file is
@@ -57,7 +59,8 @@ int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots
 // clusters.
 template <typename T>
 int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers,
-                                       const size_t dim, const size_t k_base, std::string prefix_path);
+                                       const size_t dim, const size_t k_base, std::string prefix_path,
+                                       const float *center_biases = nullptr);
 
 template <typename T>
 int retrieve_shard_data_from_ids(const std::string data_file, std::string idmap_filename, std::string data_filename);

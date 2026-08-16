@@ -1,10 +1,12 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <numeric>
 #include <sstream>
 #include <string>
 
@@ -22,7 +24,9 @@
 #include "parameters.h"
 #include "memory_mapper.h"
 #include "partition.h"
+#include "faiss_gpu_utils.h"
 #include "faiss_graph_builders.h"
+#include "starters_utils.h"
 #ifdef _WINDOWS
 #include <xmmintrin.h>
 #endif
@@ -206,8 +210,125 @@ void gen_random_slice(const diskann::fbin_file_t &data_file, double p_val, float
     gen_random_slice_with_seed<T>(data_file, p_val, sampled_data, slice_size, ndims, 42u);
 }
 
+// Find additive center costs which make top-k nearest-center assignment balanced
+// on a sample. cuVS balanced k-means balances labels while fitting, but its
+// returned centroids are subsequently used with ordinary nearest-center
+// prediction, which does not preserve that balance. These costs define a
+// weighted Voronoi diagram that can be applied consistently to another sample
+// and while streaming the full base set.
+static std::vector<float> compute_balanced_center_biases(float *sample_data, size_t num_sample,
+                                                          size_t dim, float *pivots, size_t num_centers,
+                                                          size_t k_base)
+{
+    std::vector<float> biases(num_centers, 0.0f);
+    if (num_sample == 0 || k_base == 0 || k_base >= num_centers)
+        return biases;
+
+    // Keep the temporary sample-to-center distance matrix bounded. One million
+    // rows provide much better precision than is needed to distinguish 100M
+    // point shards while using only 4 * num_centers MB for the matrix.
+    constexpr size_t MAX_BALANCING_SAMPLE = 1000000;
+    const size_t num_points = std::min(num_sample, MAX_BALANCING_SAMPLE);
+    std::vector<float> point_norms(num_points);
+    std::vector<float> center_norms(num_centers);
+    std::vector<float> distances(num_points * num_centers);
+    std::vector<uint32_t> ignored_assignments(num_points * k_base);
+    math_utils::compute_vecs_l2sq(point_norms.data(), sample_data, num_points, dim);
+    math_utils::compute_vecs_l2sq(center_norms.data(), pivots, num_centers, dim);
+    math_utils::compute_closest_centers_in_block(sample_data, num_points, dim, pivots, num_centers,
+                                                 point_norms.data(), center_norms.data(),
+                                                 ignored_assignments.data(), distances.data(), k_base);
+
+    const size_t ranks = k_base + 1;
+    std::vector<float> ranked_scores(num_points * ranks);
+    std::vector<uint32_t> ranked_centers(num_points * ranks);
+    std::vector<size_t> counts(num_centers);
+    std::vector<size_t> desired(num_centers, (num_points * k_base) / num_centers);
+    for (size_t center = 0; center < (num_points * k_base) % num_centers; ++center)
+        ++desired[center];
+
+    auto rank_centers = [&]() {
+        std::fill(counts.begin(), counts.end(), 0);
+#pragma omp parallel for schedule(static, 8192)
+        for (int64_t point = 0; point < static_cast<int64_t>(num_points); ++point)
+        {
+            float *best_scores = ranked_scores.data() + point * ranks;
+            uint32_t *best_centers = ranked_centers.data() + point * ranks;
+            std::fill_n(best_scores, ranks, std::numeric_limits<float>::max());
+            for (size_t center = 0; center < num_centers; ++center)
+            {
+                const float score = distances[point * num_centers + center] + biases[center];
+                if (score >= best_scores[k_base])
+                    continue;
+                size_t position = k_base;
+                while (position > 0 && score < best_scores[position - 1])
+                {
+                    best_scores[position] = best_scores[position - 1];
+                    best_centers[position] = best_centers[position - 1];
+                    --position;
+                }
+                best_scores[position] = score;
+                best_centers[position] = static_cast<uint32_t>(center);
+            }
+        }
+        for (size_t point = 0; point < num_points; ++point)
+            for (size_t rank = 0; rank < k_base; ++rank)
+                ++counts[ranked_centers[point * ranks + rank]];
+    };
+
+    std::vector<float> thresholds(num_points);
+    constexpr size_t MAX_ITERS = 40;
+    constexpr float DAMPING = 0.5f;
+    const size_t tolerance = std::max<size_t>(4, (num_points * k_base) / num_centers / 1000);
+    size_t iteration = 0;
+    for (; iteration < MAX_ITERS; ++iteration)
+    {
+        rank_centers();
+        size_t max_error = 0;
+        for (size_t center = 0; center < num_centers; ++center)
+            max_error = std::max(max_error, counts[center] > desired[center]
+                                                ? counts[center] - desired[center]
+                                                : desired[center] - counts[center]);
+        if (max_error <= tolerance)
+            break;
+
+        std::vector<float> new_biases(num_centers);
+        // Holding all other center costs fixed, a point chooses `center` iff
+        // its cost is below this threshold. The desired quantile is therefore
+        // the exact coordinate-wise solution. Damping the simultaneous updates
+        // prevents centers from swapping between over- and under-full states.
+        for (size_t center = 0; center < num_centers; ++center)
+        {
+#pragma omp parallel for schedule(static, 8192)
+            for (int64_t point = 0; point < static_cast<int64_t>(num_points); ++point)
+            {
+                const uint32_t *best_centers = ranked_centers.data() + point * ranks;
+                bool selected = false;
+                for (size_t rank = 0; rank < k_base; ++rank)
+                    selected = selected || best_centers[rank] == center;
+                const float competing_score = ranked_scores[point * ranks + (selected ? k_base : k_base - 1)];
+                thresholds[point] = competing_score - distances[point * num_centers + center];
+            }
+            const size_t quantile = num_points - desired[center];
+            std::nth_element(thresholds.begin(), thresholds.begin() + quantile, thresholds.end());
+            new_biases[center] = thresholds[quantile];
+        }
+        const float mean_bias = std::accumulate(new_biases.begin(), new_biases.end(), 0.0f) / num_centers;
+        for (size_t center = 0; center < num_centers; ++center)
+            biases[center] = (1.0f - DAMPING) * biases[center] + DAMPING * (new_biases[center] - mean_bias);
+    }
+
+    rank_centers();
+    diskann::cout << "Balanced assignment sample sizes after " << iteration << " iterations: ";
+    for (size_t count : counts)
+        diskann::cout << count << " ";
+    diskann::cout << std::endl;
+    return biases;
+}
+
 int estimate_cluster_sizes(float *test_data_float, size_t num_test, float *pivots, const size_t num_centers,
-                           const size_t test_dim, const size_t k_base, std::vector<size_t> &cluster_sizes)
+                           const size_t test_dim, const size_t k_base, std::vector<size_t> &cluster_sizes,
+                           const float *center_biases)
 {
     cluster_sizes.clear();
 
@@ -233,7 +354,7 @@ int estimate_cluster_sizes(float *test_data_float, size_t num_test, float *pivot
         block_data_float = test_data_float + start_id * test_dim;
 
         math_utils::compute_closest_centers(block_data_float, cur_blk_size, test_dim, pivots, num_centers, k_base,
-                                            block_closest_centers);
+                                            block_closest_centers, nullptr, nullptr, center_biases);
 
         for (size_t p = 0; p < cur_blk_size; p++)
         {
@@ -352,13 +473,14 @@ int shard_data_into_clusters(const std::string data_file, float *pivots, const s
 // each shard, and retrieve the actual vectors on demand.
 template <typename T>
 int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots, const size_t num_centers,
-                                      const size_t dim, const size_t k_base, std::string prefix_path)
+                                      const size_t dim, const size_t k_base, std::string prefix_path,
+                                      const float *center_biases)
 {
     // Construct a full-file fbin_file_t (num_points == num_points_total_) and
     // delegate to the fbin-based core overload, which is the single source of
     // truth for the partitioning body.
     return shard_data_into_clusters_only_ids<T>(diskann::fbin_file_t{data_file}, pivots, num_centers, dim, k_base,
-                                                prefix_path);
+                                                prefix_path, center_biases);
 }
 
 // Same as the file-path overload above, but takes a high-level fbin_file_t and
@@ -367,7 +489,8 @@ int shard_data_into_clusters_only_ids(const std::string data_file, float *pivots
 // partitioning matches the (possibly partial) base set the caller is using.
 template <typename T>
 int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers,
-                                       const size_t dim, const size_t k_base, std::string prefix_path)
+                                       const size_t dim, const size_t k_base, std::string prefix_path,
+                                       const float *center_biases)
 {
     size_t read_blk_size = 64 * 1024 * 1024;
     // open_cached_ifstream reads & skips the (npts, dim) header and positions
@@ -410,7 +533,7 @@ int shard_data_into_clusters_only_ids(const diskann::fbin_file_t &data_file, flo
         diskann::convert_types<T, float>(block_data_T.get(), block_data_float.get(), cur_blk_size, dim);
 
         math_utils::compute_closest_centers(block_data_float.get(), cur_blk_size, dim, pivots, num_centers, k_base,
-                                            block_closest_centers.get());
+                                            block_closest_centers.get(), nullptr, nullptr, center_biases);
 
         for (size_t p = 0; p < cur_blk_size; p++)
         {
@@ -708,6 +831,33 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
 
     output_file = cur_file + "_centroids.bin";
 
+    const bool use_balanced_kmeans = extra_opts.partition_balanced_kmeans && diskann::gpu_avail();
+    if (extra_opts.partition_balanced_kmeans && !use_balanced_kmeans)
+    {
+        diskann::cout << "Balanced partition k-means requested, but GPU is not available; "
+                         "falling back to CPU k-means."
+                      << std::endl;
+    }
+
+    // Do not start at three and walk only odd partition counts. Start at the
+    // true lower bound implied by an exactly even distribution of the k_base
+    // copies. In particular, 2B assignments with a 100M-vector limit must get
+    // a chance to use 20 partitions rather than jumping from 19 to 21.
+    const size_t total_assignments = data_file.num_points * k_base;
+    while (true)
+    {
+        const size_t even_shard_size = DIV_ROUND_UP(total_assignments, static_cast<size_t>(num_parts));
+        const auto even_shard_memory = diskann::estimate_index_memory_usage(
+            extra_opts, even_shard_size, static_cast<uint32_t>(train_dim), sizeof(T),
+            static_cast<uint32_t>(graph_degree));
+        if (even_shard_memory.host_ram_bytes <= 1024 * 1024 * 1024 * ram_budget &&
+            even_shard_memory.fits_in_device_memory())
+            break;
+        ++num_parts;
+    }
+    diskann::cout << "Minimum partition count for evenly sized shards: " << num_parts << std::endl;
+
+    std::vector<float> center_biases;
     while (!fit_in_ram)
     {
         fit_in_ram = true;
@@ -720,17 +870,32 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
             delete[] pivot_data;
 
         pivot_data = new float[num_parts * train_dim];
-        // Process Global k-means for kmeans_partitioning Step
-        diskann::cout << "Processing global k-means (kmeans_partitioning Step)" << std::endl;
-        kmeans::kmeanspp_selecting_pivots(train_data_float, num_train, train_dim, pivot_data, num_parts);
+        if (use_balanced_kmeans)
+        {
+            diskann::cuvs_balanced_kmeans(train_data_float, num_train, static_cast<uint32_t>(train_dim),
+                                          static_cast<uint32_t>(num_parts), pivot_data);
+        }
+        else
+        {
+            diskann::cout << "Processing global k-means (kmeans_partitioning Step)" << std::endl;
+            kmeans::kmeanspp_selecting_pivots(train_data_float, num_train, train_dim, pivot_data, num_parts);
+            kmeans::run_lloyds(train_data_float, num_train, train_dim, pivot_data, num_parts, max_k_means_reps, NULL,
+                               NULL);
+        }
 
-        kmeans::run_lloyds(train_data_float, num_train, train_dim, pivot_data, num_parts, max_k_means_reps, NULL, NULL);
-
-        // now pivots are ready. need to stream base points and assign them to
-        // closest clusters.
+        // Balanced fitting alone is insufficient: cuVS predict (and DiskANN's
+        // sharder) still use an unconstrained nearest-centroid assignment. Fit
+        // additive center costs on the independent training sample, then
+        // validate them on the test sample and use the same costs for sharding.
+        center_biases.clear();
+        if (extra_opts.partition_balanced_kmeans)
+            center_biases = compute_balanced_center_biases(train_data_float, num_train, train_dim, pivot_data,
+                                                            num_parts, k_base);
+        const float *biases = center_biases.empty() ? nullptr : center_biases.data();
 
         std::vector<size_t> cluster_sizes;
-        estimate_cluster_sizes(test_data_float, num_test, pivot_data, num_parts, train_dim, k_base, cluster_sizes);
+        estimate_cluster_sizes(test_data_float, num_test, pivot_data, num_parts, train_dim, k_base, cluster_sizes,
+                               biases);
 
         for (auto &p : cluster_sizes)
         {
@@ -759,14 +924,18 @@ int partition_with_ram_budget(const diskann::fbin_file_t &data_file, const doubl
                 largest_failing_usage.log_device_memory_plan("CAGRA memory plan:");
             }
             fit_in_ram = false;
-            num_parts += 2;
+            // Trying every count is important here: skipping by two can skip
+            // the minimum feasible count, and balanced assignment makes the
+            // next count very likely to fit.
+            ++num_parts;
         }
     }
 
     diskann::cout << "Saving global k-center pivots" << std::endl;
     diskann::save_bin<float>(output_file, pivot_data, (size_t)num_parts, train_dim);
 
-    shard_data_into_clusters_only_ids<T>(data_file, pivot_data, num_parts, train_dim, k_base, prefix_path);
+    shard_data_into_clusters_only_ids<T>(data_file, pivot_data, num_parts, train_dim, k_base, prefix_path,
+                                         center_biases.empty() ? nullptr : center_biases.data());
     delete[] pivot_data;
     delete[] train_data_float;
     delete[] test_data_float;
@@ -877,19 +1046,18 @@ INSTANTIATE_INDEX_SHARD_RETRIEVAL(int8_t);
 INSTANTIATE_INDEX_SHARD_RETRIEVAL(diskann::float16_t);
 #undef INSTANTIATE_INDEX_SHARD_RETRIEVAL
 
-template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<int8_t>(const diskann::fbin_file_t &data_file, float *pivots,
-                                                                            const size_t num_centers, const size_t dim,
-                                                                            const size_t k_base, std::string prefix_path);
-template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<uint8_t>(const diskann::fbin_file_t &data_file, float *pivots,
-                                                                             const size_t num_centers, const size_t dim,
-                                                                             const size_t k_base, std::string prefix_path);
-template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<float>(const diskann::fbin_file_t &data_file, float *pivots,
-                                                                           const size_t num_centers, const size_t dim,
-                                                                           const size_t k_base, std::string prefix_path);
-template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<diskann::float16_t>(const diskann::fbin_file_t &data_file,
-                                                                                      float *pivots, const size_t num_centers,
-                                                                                      const size_t dim, const size_t k_base,
-                                                                                      std::string prefix_path);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<int8_t>(
+    const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers, const size_t dim,
+    const size_t k_base, std::string prefix_path, const float *center_biases);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<uint8_t>(
+    const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers, const size_t dim,
+    const size_t k_base, std::string prefix_path, const float *center_biases);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<float>(
+    const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers, const size_t dim,
+    const size_t k_base, std::string prefix_path, const float *center_biases);
+template DISKANN_DLLEXPORT int shard_data_into_clusters_only_ids<diskann::float16_t>(
+    const diskann::fbin_file_t &data_file, float *pivots, const size_t num_centers, const size_t dim,
+    const size_t k_base, std::string prefix_path, const float *center_biases);
 
 template DISKANN_DLLEXPORT int partition_with_ram_budget<int8_t>(
     const diskann::fbin_file_t &data_file, const double sampling_rate, double ram_budget, size_t graph_degree,

@@ -132,6 +132,11 @@ int main(int argc, char **argv)
                                        "Maximum fraction of dataset inserted per batch.");
 
         //partitioned builds
+        optional_configs.add_options()("partition_balanced_kmeans",
+                                       po::bool_switch(&extra_opts.partition_balanced_kmeans)->default_value(false),
+                                       "Use balanced k-means centroids and weighted assignment to produce even "
+                                       "partition sizes. Centroid fitting falls back to CPU k-means when no GPU "
+                                       "is available.");
         optional_configs.add_options()("partition_num",
                                        po::value<uint32_t>(&extra_opts.partition_num),
                                        "Shard number handled by a WM_PARTITION_BUILD_INDEX invocation");

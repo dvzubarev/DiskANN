@@ -9,6 +9,11 @@
 
 namespace diskann{
 
+// Runs cuVS balanced k-means on a GPU and writes num_clusters * dim
+// row-major float centroids to `centroids`. Throws if a GPU is unavailable.
+void cuvs_balanced_kmeans(float *vecs, size_t num_train, uint32_t dim,
+                          uint32_t num_clusters, float *centroids);
+
 uint32_t create_or_prepend_starters
 (
  //it is train data or base data
