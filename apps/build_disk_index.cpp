@@ -124,12 +124,9 @@ int main(int argc, char **argv)
         optional_configs.add_options()("graph_cagra_intermediate_graph_degree",
                                        po::value<uint32_t>(&extra_opts.graph_cagra_intermediate_graph_degree)->default_value(extra_opts.graph_cagra_intermediate_graph_degree),
                                        "Overrides CAGRA intermediate_graph_degree. If 0 (default), use max(128, ceil(1.5*R))."),
-        optional_configs.add_options()("graph_cagra_num_devices",
-                                       po::value<uint32_t>(&extra_opts.graph_cagra_num_devices)->default_value(extra_opts.graph_cagra_num_devices),
-                                       "Number of GPUs reported by the caller. Each DiskANN outer shard is built on one GPU; capacities are not aggregated."),
         optional_configs.add_options()("graph_cagra_device_memory_gb",
                                        po::value<std::vector<double>>(&extra_opts.graph_cagra_device_memory_gb)->multitoken(),
-                                       "Available memory in GiB for each CAGRA GPU. Partition planning uses the smallest value so every shard fits one GPU."),
+                                       "Available memory in GiB for each CAGRA GPU. Partition planning uses this value so every shard fits one GPU."),
         optional_configs.add_options()("graph_vamana_gpu_max_fraction",
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
