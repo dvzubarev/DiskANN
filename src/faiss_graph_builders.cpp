@@ -56,6 +56,7 @@ struct cagra_memory_plan_t {
     std::vector<size_t> available_device_ram_bytes;
     std::vector<std::pair<std::string, size_t>> device_memory_components;
     double device_headroom_fraction = 0;
+    double optimize_memory_reserve_fraction = 0;
 };
 
 struct cagra_device_memory_t {
@@ -291,7 +292,10 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
                           opts.graph_cagra_device_memory_gb.end());
     if (smallest_device_budget <= 0)
         throw std::runtime_error("FaissIndexBuilding:cagra: GPU memory budgets must be positive");
-    plan.available_device_ram_bytes = {gib_to_bytes(smallest_device_budget)};
+    if (opts.graph_cagra_optimize_memory_reserve_fraction < 0 ||
+        opts.graph_cagra_optimize_memory_reserve_fraction >= 1)
+        throw std::runtime_error(
+            "FaissIndexBuilding:cagra: optimization memory reserve fraction must be in [0, 1)");
     plan.local_num_points = num_points;
     plan.device_headroom_fraction = opts.graph_cagra_build_type == "ivfpq"
                                         ? kCagraIvfPqHeadroomFraction
@@ -306,8 +310,20 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
     const auto memory = cagra_device_memory(resolved_params, plan.local_num_points, dim, data_size,
                                             plan.device_headroom_fraction);
     plan.device_ram_bytes = {memory.peak};
+    // KNN phases already include their algorithm-specific scratch reserve.
+    // When optimization is the peak, instead keep a small fraction of the
+    // configured total capacity available for CUDA contexts and cuVS/RMM state
+    // omitted from the analytical optimization estimate. Runtime checks use
+    // actual currently-free memory and do not deduct this reserve again.
+    if (memory.optimize == memory.peak)
+        plan.optimize_memory_reserve_fraction = opts.graph_cagra_optimize_memory_reserve_fraction;
+    plan.available_device_ram_bytes = {gib_to_bytes(
+        smallest_device_budget * (1.0 - plan.optimize_memory_reserve_fraction))};
     const std::string headroom_suffix = " (including " +
         std::to_string(plan.device_headroom_fraction * 100.0) + "% KNN scratch reserve)";
+    const std::string optimize_suffix = plan.optimize_memory_reserve_fraction > 0
+                                            ? " (covered by configured GPU budget reserve)"
+                                            : "";
     plan.device_memory_components = {{opts.graph_cagra_build_type == "ivfpq"
                                           ? "compressed IVF-PQ index"
                                           : "resident dataset",
@@ -318,7 +334,7 @@ cagra_memory_plan_t make_cagra_memory_plan(const disk_builder_extra_opts_t& opts
                                       memory.knn_build},
                                      {"IVF-PQ index + batched-search phase" + headroom_suffix,
                                       memory.knn_search},
-                                     {"CAGRA pruning/optimization phase (no KNN scratch reserve)",
+                                     {"CAGRA pruning/optimization phase" + optimize_suffix,
                                       memory.optimize}};
 
     const double host_dataset = static_cast<double>(num_points) * dim * data_size;
@@ -374,9 +390,18 @@ void index_memory_usage_t::log_device_memory_plan(const std::string& prefix,
     diskann::cout << prefix << "   KNN-stage scratch reserve="
                   << device_headroom_fraction * 100.0
                   << "% (not applied to pruning/optimization)" << std::endl;
+    if (optimize_memory_reserve_fraction > 0)
+        diskann::cout << prefix << "   optimization-phase configured GPU budget reserve="
+                      << optimize_memory_reserve_fraction * 100.0
+                      << "% (runtime checks use actual currently-free memory)" << std::endl;
+    const bool configured_budget = available_memory_label == "configured available";
+    const std::string effective_available_label =
+        configured_budget && optimize_memory_reserve_fraction > 0
+            ? "configured usable after optimization reserve"
+            : available_memory_label;
     for (size_t rank = 0; rank < device_ram_bytes.size(); ++rank) {
         diskann::cout << prefix << "   GPU rank " << rank << ": estimated peak="
-                      << device_ram_bytes[rank] / gib << " GiB, " << available_memory_label << "="
+                      << device_ram_bytes[rank] / gib << " GiB, " << effective_available_label << "="
                       << free_device_ram_bytes[rank] / gib << " GiB -> "
                       << (device_ram_bytes[rank] <= free_device_ram_bytes[rank]
                               ? "fits"
@@ -389,12 +414,12 @@ index_memory_usage_t estimate_index_memory_usage(const disk_builder_extra_opts_t
                                                  uint32_t dim, uint32_t data_size, uint32_t graph_degree)
 {
     if (opts.graph != "cagra")
-        return {estimate_diskann_ram_usage(num_points, dim, data_size, graph_degree), {}, {}, {}, 0, 0};
+        return {estimate_diskann_ram_usage(num_points, dim, data_size, graph_degree), {}, {}, {}, 0, 0, 0};
 
     const auto plan = make_cagra_memory_plan(opts, num_points, dim, data_size, graph_degree);
     return {plan.host_ram_bytes, plan.device_ram_bytes, plan.available_device_ram_bytes,
             plan.device_memory_components, plan.device_headroom_fraction,
-            plan.intermediate_graph_degree};
+            plan.optimize_memory_reserve_fraction, plan.intermediate_graph_degree};
 }
 
 // CUVS fp16 <-> half helper (cuvs_ptr) and the layout static_asserts live in
@@ -480,7 +505,7 @@ void build_cagra_index(T* vecs, size_t num_vecs, uint32_t dim,
     const index_memory_usage_t runtime_memory_usage{
         memory_plan.host_ram_bytes, memory_plan.device_ram_bytes, current_free_bytes,
         memory_plan.device_memory_components, memory_plan.device_headroom_fraction,
-        memory_plan.intermediate_graph_degree};
+        memory_plan.optimize_memory_reserve_fraction, memory_plan.intermediate_graph_degree};
     if (!runtime_memory_usage.fits_in_device_memory()) {
         runtime_memory_usage.log_device_memory_plan("Cagra runtime:", "currently free");
         throw std::runtime_error(

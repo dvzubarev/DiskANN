@@ -25,6 +25,7 @@ struct index_memory_usage_t {
     std::vector<size_t> free_device_ram_bytes;
     std::vector<std::pair<std::string, size_t>> device_memory_components;
     double device_headroom_fraction = 0;
+    double optimize_memory_reserve_fraction = 0;
     size_t cagra_intermediate_graph_degree = 0;
 
     [[nodiscard]] bool fits_in_device_memory() const;

@@ -126,7 +126,10 @@ int main(int argc, char **argv)
                                        "Overrides CAGRA intermediate_graph_degree. If 0 (default), use max(128, ceil(1.5*R))."),
         optional_configs.add_options()("graph_cagra_device_memory_gb",
                                        po::value<std::vector<double>>(&extra_opts.graph_cagra_device_memory_gb)->multitoken(),
-                                       "Available memory in GiB for each CAGRA GPU. Partition planning uses this value so every shard fits one GPU."),
+                                       "Total memory budget in GiB for each CAGRA GPU. Partition planning may reserve graph_cagra_optimize_memory_reserve_fraction from this value."),
+        optional_configs.add_options()("graph_cagra_optimize_memory_reserve_fraction",
+                                       po::value<double>(&extra_opts.graph_cagra_optimize_memory_reserve_fraction)->default_value(extra_opts.graph_cagra_optimize_memory_reserve_fraction),
+                                       "Fraction of each configured CAGRA GPU budget reserved when pruning/optimization is the peak phase."),
         optional_configs.add_options()("graph_vamana_gpu_max_fraction",
                                        po::value<float>(&extra_opts.graph_vamana_gpu_max_fraction)->default_value(extra_opts.graph_vamana_gpu_max_fraction),
                                        "Maximum fraction of dataset inserted per batch.");
@@ -300,6 +303,9 @@ int main(int argc, char **argv)
                             extra_opts.graph_cagra_device_memory_gb.end(),
                             [](double gb) { return gb <= 0; }))
                 throw std::runtime_error("all --graph_cagra_device_memory_gb values must be positive");
+            if (extra_opts.graph_cagra_optimize_memory_reserve_fraction < 0 ||
+                extra_opts.graph_cagra_optimize_memory_reserve_fraction >= 1)
+                throw std::runtime_error("--graph_cagra_optimize_memory_reserve_fraction must be in [0, 1)");
             if (extra_opts.graph_cagra_ivfpq_refinement_rate < 1)
                 throw std::runtime_error("--graph_cagra_ivfpq_refinement_rate must be at least 1");
             if (extra_opts.graph_cagra_ivfpq_training_fraction < 0 ||

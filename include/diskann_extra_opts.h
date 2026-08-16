@@ -107,6 +107,9 @@ struct disk_builder_extra_opts_t{
     // GPU. 
     uint32_t graph_cagra_num_devices = 1;
     std::vector<double> graph_cagra_device_memory_gb;
+    // Fraction of each configured GPU budget kept free for CUDA/cuVS runtime
+    // allocations when pruning/optimization is the estimated peak phase.
+    double graph_cagra_optimize_memory_reserve_fraction = 0.05;
 
     float graph_vamana_gpu_max_fraction = 0.06;
 
