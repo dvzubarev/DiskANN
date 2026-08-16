@@ -26,6 +26,7 @@
 
 #include <mkl.h>
 
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -396,7 +397,7 @@ class BatchedSearch
                   const T *query, size_t query_num, size_t dim, diskann::QueryStats *stats)
         : opts_(opts), batch_size_(opts.batch_size), query_(query), query_num_(query_num), query_dim_(dim),
           stats_(stats), max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
-          starter_dists_slots_(max_lut_slots_), cbs_on_dev_ptr_(nullptr)
+          starter_dists_slots_(max_lut_slots_), slot_queries_remaining_(max_lut_slots_), cbs_on_dev_ptr_(nullptr)
     {
         if constexpr (std::is_same_v<float, T>)
         {
@@ -616,13 +617,22 @@ class BatchedSearch
 
             pipeline_stats_.batches++;
             pipeline_stats_.queries += i1 - i0;
-            std::lock_guard lg(search_queue_access_);
-            search_queue_.push({i0, i1, precomp_slot});
-            search_queue_cond_.notify_one();
+            if (precomp_slot >= 0)
+            {
+                assert(slot_queries_remaining_[precomp_slot].load(std::memory_order_relaxed) == 0);
+                slot_queries_remaining_[precomp_slot].store(i1 - i0, std::memory_order_release);
+            }
+            {
+                std::lock_guard lg(search_queue_access_);
+                search_queue_.push({i0, i1, i0, precomp_slot});
+            }
+            search_queue_cond_.notify_all();
         }
-        std::lock_guard lg(search_queue_access_);
-        search_queue_.push({0, 0, 0});
-        search_queue_cond_.notify_one();
+        {
+            std::lock_guard lg(search_queue_access_);
+            search_queue_.push({0, 0, 0, -1});
+        }
+        search_queue_cond_.notify_all();
         pipeline_stats_.precompute_thread_cpu_us = (thread_cpu_time_ns() - cpu_start_ns) / 1000.0;
     }
 
@@ -631,35 +641,59 @@ class BatchedSearch
                 std::vector<uint64_t> &query_result_ids_64, const bool use_reorder_data)
     {
         std::thread precomp_thread(&BatchedSearch::precomp_thread_func, this);
+        float *result_dists = query_result_dists.data();
+        uint64_t *result_ids = query_result_ids_64.data();
 
-        size_t i0, i1, precomp_slot;
-        while (true)
+        // Keep one OpenMP team alive for the whole search. Workers pull
+        // individual queries from prepared batches, so they can continue into
+        // the next batch without draining the search and I/O pipelines at an
+        // implicit barrier. The final worker using a slot returns it to the
+        // producer.
+#pragma omp parallel
         {
+            while (true)
             {
-                diskann::Timer wait_timer;
+                size_t i = 0;
+                size_t batch_i0 = 0;
+                int precomp_slot = -1;
+                bool stop = false;
+                {
+                    diskann::Timer wait_timer;
+                    std::unique_lock lk(search_queue_access_);
+                    search_queue_cond_.wait(lk, [this] { return !search_queue_.empty(); });
 
-                std::unique_lock lk(search_queue_access_);
-                search_queue_cond_.wait(lk, [this] { return !search_queue_.empty(); });
-                std::tie(i0, i1, precomp_slot) = search_queue_.front();
-                search_queue_.pop();
+                    auto &batch = search_queue_.front();
+                    const size_t i1 = std::get<1>(batch);
+                    if (std::get<0>(batch) == 0 && i1 == 0)
+                    {
+                        // Leave the sentinel in place for the other workers.
+                        stop = true;
+                    }
+                    else
+                    {
+                        batch_i0 = std::get<0>(batch);
+                        i = std::get<2>(batch)++;
+                        precomp_slot = std::get<3>(batch);
+                        if (std::get<2>(batch) == i1)
+                            search_queue_.pop();
+                    }
 
-                pipeline_stats_.consumer_idle_us += wait_timer.elapsed();
-            }
-            if (i0 == 0 && i1 == 0)
-                break;
+                    // Serialized by search_queue_access_. This is now the sum
+                    // of idle time across all persistent search workers.
+                    pipeline_stats_.consumer_idle_us += wait_timer.elapsed();
+                }
+                if (stop)
+                    break;
 
-#pragma omp parallel for schedule(dynamic, 1)
-            for (int64_t i = i0; i < i1; i++)
-            {
-                diskann::search_extra_args args;
+                diskann::search_extra_args args{};
                 if (precompute_lut_)
-                    args.LUT = std::span(lut_slots_[precomp_slot].data() + (i - i0) * NCb_, NCb_);
+                    args.LUT = std::span(lut_slots_[precomp_slot].data() + (i - batch_i0) * NCb_, NCb_);
                 if (compute_starters_)
                 {
-                    args.centr_idxs =
-                        std::span(starter_idxs_slots_[precomp_slot].data() + (i - i0) * starters_topk_, starters_topk_);
-                    args.centr_dists =
-                        std::span(starter_dists_slots_[precomp_slot].data() + (i - i0) * starters_topk_, starters_topk_);
+                    args.centr_idxs = std::span(
+                        starter_idxs_slots_[precomp_slot].data() + (i - batch_i0) * starters_topk_, starters_topk_);
+                    args.centr_dists = std::span(
+                        starter_dists_slots_[precomp_slot].data() + (i - batch_i0) * starters_topk_, starters_topk_);
                     args.starters_max_degree = opts_.starters_degree;
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
@@ -667,18 +701,31 @@ class BatchedSearch
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
                 args.SL = SL;
 
-                flash_index->faiss_cached_beam_search(query_ + (i * query_dim_), recall_at, L,
-                                                      query_result_ids_64.data() + (i * recall_at),
-                                                      query_result_dists.data() + (i * recall_at), optimized_beamwidth,
-                                                      stats_ + i, args);
-            }
+                flash_index->faiss_cached_beam_search(
+                    query_ + (i * query_dim_), recall_at, L, result_ids + (i * recall_at),
+                    result_dists + (i * recall_at), optimized_beamwidth, stats_ + i, args);
 
-            std::lock_guard lg(free_slots_access_);
-            free_precomp_slots_.push(precomp_slot);
-            free_precom_slots_cond_.notify_one();
+                release_slot_after_query(precomp_slot);
+            }
         }
 
         precomp_thread.join();
+    }
+
+    void release_slot_after_query(int precomp_slot)
+    {
+        if (precomp_slot < 0)
+            return;
+
+        const size_t previous =
+            slot_queries_remaining_[precomp_slot].fetch_sub(1, std::memory_order_acq_rel);
+        assert(previous > 0);
+        if (previous != 1)
+            return;
+
+        std::lock_guard lg(free_slots_access_);
+        free_precomp_slots_.push(precomp_slot);
+        free_precom_slots_cond_.notify_one();
     }
 
     const pipeline_stats_t &pipeline_stats() const
@@ -716,12 +763,14 @@ class BatchedSearch
     std::vector<std::vector<float>> lut_slots_;
     std::vector<starter_idxs_t> starter_idxs_slots_;
     std::vector<std::vector<float>> starter_dists_slots_;
+    std::vector<std::atomic<size_t>> slot_queries_remaining_;
 
-    std::queue<std::tuple<size_t, size_t, int>> search_queue_;
+    // (batch begin, batch end, next unclaimed query, precompute slot)
+    std::queue<std::tuple<size_t, size_t, size_t, int>> search_queue_;
     std::mutex search_queue_access_;
     std::condition_variable search_queue_cond_;
 
-    std::queue<size_t> free_precomp_slots_;
+    std::queue<int> free_precomp_slots_;
     std::mutex free_slots_access_;
     std::condition_variable free_precom_slots_cond_;
 

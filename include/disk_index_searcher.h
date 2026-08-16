@@ -110,6 +110,7 @@ struct pipeline_stats_t
     // attributed to individual queries: precompute and search overlap.
     double precompute_wall_us = 0;
     double producer_blocked_us = 0;
+    // Sum of time persistent search workers wait for a prepared query batch.
     double consumer_idle_us = 0;
     double precompute_thread_cpu_us = 0;
     uint64_t batches = 0;

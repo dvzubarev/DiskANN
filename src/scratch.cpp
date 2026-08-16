@@ -33,7 +33,7 @@ bool cache_t<T>::insert(uint32_t idx, const T* coord, uint32_t coord_dim, const 
     }
     //dim_ is aligned_dim
     T* cb = coord_cache_buf_.data() + cached_ * dim_;
-    std::memcpy(cb, coord, coord_dim * sizeof(float));
+    std::memcpy(cb, coord, coord_dim * sizeof(T));
     uint32_t* nb = nhood_cache_buf_.data() + cached_ * degree_;
     std::memcpy(nb, nns, nns_num * sizeof(uint32_t));
 
