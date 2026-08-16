@@ -8,6 +8,7 @@
 #include "pq_scratch.h"
 #include "pq_flash_index.h"
 #include "cosine_similarity.h"
+#include "distance_dispatch.h"
 #include "in_mem_data_store.h"
 #include "faiss_io.h"
 
@@ -1719,19 +1720,30 @@ float dist_from_LUT_unpack_codes(faiss::AdditiveQuantizer* aq, const uint8_t* co
     return norm - 2 * accu;
 }
 
+inline float rq_decode_norm(const faiss::AdditiveQuantizer* aq, uint8_t norm_i){
+    return (static_cast<uint32_t>(norm_i) + 0.5f) / 256.0f * (aq->norm_max - aq->norm_min) + aq->norm_min;
+}
+
 template <typename CodeT>
 float dist_from_LUT(faiss::AdditiveQuantizer* aq, const CodeT* code, uint8_t norm_i, const float* code_lut){
-    //calc IP
-    float accu = 0;
-    const auto nbit = aq->nbits[0];
-    for (int m = 0; m < aq->M; m++) {
-        accu += code_lut[code[m]];
-        code_lut += (uint64_t)1 << nbit;
-    }
-    //reconstruct norm of the encoded vector
-    float norm2 = ((uint32_t)norm_i + 0.5) / 256 * (aq->norm_max - aq->norm_min) + aq->norm_min;
+    // Calculate the query/code inner product from the per-stage LUT. Codes are
+    // unpacked by unpack_faiss_codes(), which makes these independent gathers
+    // vectorizable despite their non-contiguous LUT addresses.
+    const uint32_t lut_stride = uint32_t{1} << aq->nbits[0];
+    const float accu = rq_lut_distance_dispatch(code, code_lut, static_cast<uint32_t>(aq->M), lut_stride);
+    return rq_decode_norm(aq, norm_i) - 2.0f * accu;
+}
 
-    return norm2 - 2 * accu;
+template <typename CodeT>
+void dist_from_LUT_4(faiss::AdditiveQuantizer* aq, const CodeT* code0, const CodeT* code1,
+                     const CodeT* code2, const CodeT* code3, const uint8_t* norms, const float* code_lut,
+                     float* distances){
+    const uint32_t lut_stride = uint32_t{1} << aq->nbits[0];
+    rq_lut_distances_4_dispatch(code0, code1, code2, code3, code_lut, static_cast<uint32_t>(aq->M),
+                                lut_stride, distances);
+    for (uint32_t j = 0; j < 4; ++j){
+        distances[j] = rq_decode_norm(aq, norms[j]) - 2.0f * distances[j];
+    }
 }
 
 
@@ -1802,19 +1814,39 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
         } else if (_faiss_codes8){
             dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
                 faiss::AdditiveQuantizer* aq = iaq->aq;
-                for (int i = 0; i < n_ids; ++i){
-                    const uint8_t* code = _faiss_codes8.get() + ids[i] * aq->M;
-                    float partial_dist = dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
-                    *(dists_out + i) = norm_q + partial_dist;
+                uint64_t i = 0;
+                for (; i + 4 <= n_ids; i += 4){
+                    const uint8_t* code0 = _faiss_codes8.get() + static_cast<size_t>(ids[i]) * aq->M;
+                    const uint8_t* code1 = _faiss_codes8.get() + static_cast<size_t>(ids[i + 1]) * aq->M;
+                    const uint8_t* code2 = _faiss_codes8.get() + static_cast<size_t>(ids[i + 2]) * aq->M;
+                    const uint8_t* code3 = _faiss_codes8.get() + static_cast<size_t>(ids[i + 3]) * aq->M;
+                    const uint8_t norms[4] = {_faiss_norms[ids[i]], _faiss_norms[ids[i + 1]],
+                                              _faiss_norms[ids[i + 2]], _faiss_norms[ids[i + 3]]};
+                    dist_from_LUT_4(aq, code0, code1, code2, code3, norms, LUT, dists_out + i);
+                    for (uint32_t j = 0; j < 4; ++j) dists_out[i + j] += norm_q;
+                }
+                for (; i < n_ids; ++i){
+                    const uint8_t* code = _faiss_codes8.get() + static_cast<size_t>(ids[i]) * aq->M;
+                    dists_out[i] = norm_q + dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
                 }
             };
         } else {
             dist_func = [this, iaq, norm_q, LUT](const uint32_t *ids, const uint64_t n_ids, float *dists_out) {
                 faiss::AdditiveQuantizer* aq = iaq->aq;
-                for (int i = 0; i < n_ids; ++i){
-                    const uint16_t* code = _faiss_codes16.get() + ids[i] * aq->M;
-                    float partial_dist = dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
-                    *(dists_out + i) = norm_q + partial_dist;
+                uint64_t i = 0;
+                for (; i + 4 <= n_ids; i += 4){
+                    const uint16_t* code0 = _faiss_codes16.get() + static_cast<size_t>(ids[i]) * aq->M;
+                    const uint16_t* code1 = _faiss_codes16.get() + static_cast<size_t>(ids[i + 1]) * aq->M;
+                    const uint16_t* code2 = _faiss_codes16.get() + static_cast<size_t>(ids[i + 2]) * aq->M;
+                    const uint16_t* code3 = _faiss_codes16.get() + static_cast<size_t>(ids[i + 3]) * aq->M;
+                    const uint8_t norms[4] = {_faiss_norms[ids[i]], _faiss_norms[ids[i + 1]],
+                                              _faiss_norms[ids[i + 2]], _faiss_norms[ids[i + 3]]};
+                    dist_from_LUT_4(aq, code0, code1, code2, code3, norms, LUT, dists_out + i);
+                    for (uint32_t j = 0; j < 4; ++j) dists_out[i + j] += norm_q;
+                }
+                for (; i < n_ids; ++i){
+                    const uint16_t* code = _faiss_codes16.get() + static_cast<size_t>(ids[i]) * aq->M;
+                    dists_out[i] = norm_q + dist_from_LUT(aq, code, _faiss_norms[ids[i]], LUT);
                 }
             };
         }

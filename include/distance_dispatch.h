@@ -49,6 +49,16 @@ using L2UInt8Kernel = float (*)(const uint8_t *a, const uint8_t *b, uint32_t siz
 using NormalizeFloatKernel = void (*)(const float *source, float *target, uint32_t size);
 using PQPreprocessFloatKernel = void (*)(float *query, const float *centroid, const float *rotation,
                                          float *rotation_scratch, uint32_t size);
+using RQLUTDistanceUInt8Kernel = float (*)(const uint8_t *code, const float *lut, uint32_t M,
+                                           uint32_t lut_stride);
+using RQLUTDistanceUInt16Kernel = float (*)(const uint16_t *code, const float *lut, uint32_t M,
+                                            uint32_t lut_stride);
+using RQLUTDistances4UInt8Kernel = void (*)(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                            const uint8_t *code3, const float *lut, uint32_t M,
+                                            uint32_t lut_stride, float *results);
+using RQLUTDistances4UInt16Kernel = void (*)(const uint16_t *code0, const uint16_t *code1,
+                                             const uint16_t *code2, const uint16_t *code3, const float *lut,
+                                             uint32_t M, uint32_t lut_stride, float *results);
 
 // ------------------------------------------------------------------
 // AVX2 baseline kernels (src/distance.cpp). Always linked; the fallback.
@@ -64,6 +74,15 @@ float l2_uint8_avx2(const uint8_t *a, const uint8_t *b, uint32_t size);
 void normalize_float_avx2(const float *source, float *target, uint32_t size);
 void pq_preprocess_float_avx2(float *query, const float *centroid, const float *rotation,
                               float *rotation_scratch, uint32_t size);
+// RQ LUT accumulation: sum(lut[m * lut_stride + code[m]]).
+float rq_lut_distance_uint8_avx2(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+float rq_lut_distance_uint16_avx2(const uint16_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+void rq_lut_distances_4_uint8_avx2(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                    const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                    float *results);
+void rq_lut_distances_4_uint16_avx2(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                     const uint16_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                     float *results);
 
 // ------------------------------------------------------------------
 // AVX512 kernels (src/distance_avx512.cpp). 512-bit fp32 + F16C-style fp16.
@@ -76,6 +95,14 @@ float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size);
 void normalize_float_avx512(const float *source, float *target, uint32_t size);
 void pq_preprocess_float_avx512(float *query, const float *centroid, const float *rotation,
                                 float *rotation_scratch, uint32_t size);
+float rq_lut_distance_uint8_avx512(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+float rq_lut_distance_uint16_avx512(const uint16_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+void rq_lut_distances_4_uint8_avx512(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                      const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                      float *results);
+void rq_lut_distances_4_uint16_avx512(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                       const uint16_t *code3, const float *lut, uint32_t M,
+                                       uint32_t lut_stride, float *results);
 
 // ------------------------------------------------------------------
 // AVX512_SPR kernels (src/distance_avx512_spr.cpp). Native fp16 math.
@@ -98,6 +125,10 @@ L2Float16Kernel pick_l2_float16_kernel();
 L2UInt8Kernel pick_l2_uint8_kernel();
 NormalizeFloatKernel pick_normalize_float_kernel();
 PQPreprocessFloatKernel pick_pq_preprocess_float_kernel();
+RQLUTDistanceUInt8Kernel pick_rq_lut_distance_uint8_kernel();
+RQLUTDistanceUInt16Kernel pick_rq_lut_distance_uint16_kernel();
+RQLUTDistances4UInt8Kernel pick_rq_lut_distances_4_uint8_kernel();
+RQLUTDistances4UInt16Kernel pick_rq_lut_distances_4_uint16_kernel();
 
 float l2_float_dispatch(const float *a, const float *b, uint32_t size);
 float ip_float_dispatch(const float *a, const float *b, uint32_t size);
@@ -106,6 +137,14 @@ float l2_uint8_dispatch(const uint8_t *a, const uint8_t *b, uint32_t size);
 void normalize_float_dispatch(const float *source, float *target, uint32_t size);
 void pq_preprocess_float_dispatch(float *query, const float *centroid, const float *rotation,
                                   float *rotation_scratch, uint32_t size);
+float rq_lut_distance_dispatch(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+float rq_lut_distance_dispatch(const uint16_t *code, const float *lut, uint32_t M, uint32_t lut_stride);
+void rq_lut_distances_4_dispatch(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                 const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                 float *results);
+void rq_lut_distances_4_dispatch(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                 const uint16_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                 float *results);
 
 template <typename T>
 inline float l2_dist(const T *a, const T *b, uint32_t size)

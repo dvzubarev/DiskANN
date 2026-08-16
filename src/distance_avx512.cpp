@@ -144,6 +144,140 @@ float l2_uint8_avx512(const uint8_t *a, const uint8_t *b, uint32_t size)
 }
 
 // ------------------------------------------------------------------
+// RQ LUT accumulation. Codes are unpacked, so gather one float from each
+// consecutive LUT row. The AVX2 kernel handles fewer than 16 stages and the
+// remainder; besides avoiding masked-load complexity, this preserves its
+// specialized 4/8-stage paths (important common RQ configurations).
+// ------------------------------------------------------------------
+float rq_lut_distance_uint8_avx512(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride)
+{
+    if (M < 16)
+        return rq_lut_distance_uint8_avx2(code, lut, M, lut_stride);
+
+    const int stride = static_cast<int>(lut_stride);
+    const __m512i offsets = _mm512_setr_epi32(0, stride, 2 * stride, 3 * stride, 4 * stride, 5 * stride,
+                                               6 * stride, 7 * stride, 8 * stride, 9 * stride, 10 * stride,
+                                               11 * stride, 12 * stride, 13 * stride, 14 * stride, 15 * stride);
+    __m512 partial_sum = _mm512_setzero_ps();
+    uint32_t m = 0;
+    for (; m + 16 <= M; m += 16)
+    {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i *>(code + m));
+        const __m512i indices = _mm512_add_epi32(_mm512_cvtepu8_epi32(packed), offsets);
+        partial_sum = _mm512_add_ps(partial_sum, _mm512_i32gather_ps(indices, lut, sizeof(float)));
+        lut += static_cast<size_t>(16) * lut_stride;
+    }
+
+    float result = _mm512_reduce_add_ps(partial_sum);
+    if (m < M)
+        result += rq_lut_distance_uint8_avx2(code + m, lut, M - m, lut_stride);
+    return result;
+}
+
+float rq_lut_distance_uint16_avx512(const uint16_t *code, const float *lut, uint32_t M,
+                                     uint32_t lut_stride)
+{
+    if (M < 16)
+        return rq_lut_distance_uint16_avx2(code, lut, M, lut_stride);
+
+    const int stride = static_cast<int>(lut_stride);
+    const __m512i offsets = _mm512_setr_epi32(0, stride, 2 * stride, 3 * stride, 4 * stride, 5 * stride,
+                                               6 * stride, 7 * stride, 8 * stride, 9 * stride, 10 * stride,
+                                               11 * stride, 12 * stride, 13 * stride, 14 * stride, 15 * stride);
+    __m512 partial_sum = _mm512_setzero_ps();
+    uint32_t m = 0;
+    for (; m + 16 <= M; m += 16)
+    {
+        const __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(code + m));
+        const __m512i indices = _mm512_add_epi32(_mm512_cvtepu16_epi32(packed), offsets);
+        partial_sum = _mm512_add_ps(partial_sum, _mm512_i32gather_ps(indices, lut, sizeof(float)));
+        lut += static_cast<size_t>(16) * lut_stride;
+    }
+
+    float result = _mm512_reduce_add_ps(partial_sum);
+    if (m < M)
+        result += rq_lut_distance_uint16_avx2(code + m, lut, M - m, lut_stride);
+    return result;
+}
+
+namespace
+{
+template <typename CodeT>
+void rq_lut_distances_4_avx512_impl(const CodeT *code0, const CodeT *code1, const CodeT *code2,
+                                     const CodeT *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                     float *results)
+{
+    if (M < 16)
+    {
+        if constexpr (std::is_same_v<CodeT, uint8_t>)
+            rq_lut_distances_4_uint8_avx2(code0, code1, code2, code3, lut, M, lut_stride, results);
+        else
+            rq_lut_distances_4_uint16_avx2(code0, code1, code2, code3, lut, M, lut_stride, results);
+        return;
+    }
+
+    const CodeT *codes[4] = {code0, code1, code2, code3};
+    const int stride = static_cast<int>(lut_stride);
+    const __m512i offsets = _mm512_setr_epi32(0, stride, 2 * stride, 3 * stride, 4 * stride, 5 * stride,
+                                               6 * stride, 7 * stride, 8 * stride, 9 * stride, 10 * stride,
+                                               11 * stride, 12 * stride, 13 * stride, 14 * stride, 15 * stride);
+    __m512 partial_sums[4] = {_mm512_setzero_ps(), _mm512_setzero_ps(), _mm512_setzero_ps(),
+                               _mm512_setzero_ps()};
+    uint32_t m = 0;
+    for (; m + 16 <= M; m += 16)
+    {
+        for (uint32_t j = 0; j < 4; ++j)
+        {
+            if constexpr (std::is_same_v<CodeT, uint8_t>)
+            {
+                const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i *>(codes[j] + m));
+                const __m512i indices = _mm512_add_epi32(_mm512_cvtepu8_epi32(packed), offsets);
+                partial_sums[j] =
+                    _mm512_add_ps(partial_sums[j], _mm512_i32gather_ps(indices, lut, sizeof(float)));
+            }
+            else
+            {
+                const __m256i packed = _mm256_loadu_si256(reinterpret_cast<const __m256i *>(codes[j] + m));
+                const __m512i indices = _mm512_add_epi32(_mm512_cvtepu16_epi32(packed), offsets);
+                partial_sums[j] =
+                    _mm512_add_ps(partial_sums[j], _mm512_i32gather_ps(indices, lut, sizeof(float)));
+            }
+        }
+        lut += static_cast<size_t>(16) * lut_stride;
+    }
+    for (uint32_t j = 0; j < 4; ++j)
+        results[j] = _mm512_reduce_add_ps(partial_sums[j]);
+
+    if (m < M)
+    {
+        float tails[4];
+        if constexpr (std::is_same_v<CodeT, uint8_t>)
+            rq_lut_distances_4_uint8_avx2(code0 + m, code1 + m, code2 + m, code3 + m, lut, M - m,
+                                           lut_stride, tails);
+        else
+            rq_lut_distances_4_uint16_avx2(code0 + m, code1 + m, code2 + m, code3 + m, lut, M - m,
+                                            lut_stride, tails);
+        for (uint32_t j = 0; j < 4; ++j)
+            results[j] += tails[j];
+    }
+}
+} // namespace
+
+void rq_lut_distances_4_uint8_avx512(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                      const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                      float *results)
+{
+    rq_lut_distances_4_avx512_impl(code0, code1, code2, code3, lut, M, lut_stride, results);
+}
+
+void rq_lut_distances_4_uint16_avx512(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                       const uint16_t *code3, const float *lut, uint32_t M,
+                                       uint32_t lut_stride, float *results)
+{
+    rq_lut_distances_4_avx512_impl(code0, code1, code2, code3, lut, M, lut_stride, results);
+}
+
+// ------------------------------------------------------------------
 // PQ query centering and optional OPQ rotation. The rotation matrix is laid
 // out by input dimension, so this SAXPY-style traversal reads every matrix row
 // contiguously and accumulates 16 output dimensions at a time. This avoids the

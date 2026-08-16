@@ -362,6 +362,151 @@ void normalize_float_avx2(const float *source, float *target, uint32_t size)
 }
 
 // ==================================================================
+// RQ LUT accumulation kernels.
+//
+// Codes are unpacked before search, so each stage is an independent gather
+// from a row of the LUT. AVX2 gathers 8 rows at a time; a 4-row path keeps the
+// common small-M case vectorized without reading beyond the code buffer.
+// ==================================================================
+namespace
+{
+inline float reduce_add_ps_128(__m128 value)
+{
+    const __m128 pairs = _mm_add_ps(value, _mm_movehl_ps(value, value));
+    return _mm_cvtss_f32(_mm_add_ss(pairs, _mm_shuffle_ps(pairs, pairs, 0x55)));
+}
+
+inline __m256i rq_lut_offsets_8(uint32_t lut_stride)
+{
+    const int stride = static_cast<int>(lut_stride);
+    return _mm256_setr_epi32(0, stride, 2 * stride, 3 * stride, 4 * stride, 5 * stride, 6 * stride,
+                             7 * stride);
+}
+
+inline __m128i rq_lut_offsets_4(uint32_t lut_stride)
+{
+    const int stride = static_cast<int>(lut_stride);
+    return _mm_setr_epi32(0, stride, 2 * stride, 3 * stride);
+}
+} // namespace
+
+float rq_lut_distance_uint8_avx2(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride)
+{
+    const __m256i offsets8 = rq_lut_offsets_8(lut_stride);
+    __m256 partial_sum = _mm256_setzero_ps();
+    uint32_t m = 0;
+    for (; m + 8 <= M; m += 8)
+    {
+        const __m128i packed = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(code + m));
+        const __m256i indices = _mm256_add_epi32(_mm256_cvtepu8_epi32(packed), offsets8);
+        partial_sum = _mm256_add_ps(partial_sum, _mm256_i32gather_ps(lut, indices, sizeof(float)));
+        lut += static_cast<size_t>(8) * lut_stride;
+    }
+
+    float result = _mm256_reduce_add_ps(partial_sum);
+    if (m + 4 <= M)
+    {
+        uint32_t packed_code;
+        __builtin_memcpy(&packed_code, code + m, sizeof(packed_code));
+        const __m128i indices = _mm_add_epi32(
+            _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(packed_code))), rq_lut_offsets_4(lut_stride));
+        result += reduce_add_ps_128(_mm_i32gather_ps(lut, indices, sizeof(float)));
+        m += 4;
+        lut += static_cast<size_t>(4) * lut_stride;
+    }
+    for (; m < M; ++m)
+    {
+        result += lut[code[m]];
+        lut += lut_stride;
+    }
+    return result;
+}
+
+float rq_lut_distance_uint16_avx2(const uint16_t *code, const float *lut, uint32_t M, uint32_t lut_stride)
+{
+    const __m256i offsets8 = rq_lut_offsets_8(lut_stride);
+    __m256 partial_sum = _mm256_setzero_ps();
+    uint32_t m = 0;
+    for (; m + 8 <= M; m += 8)
+    {
+        const __m128i packed = _mm_loadu_si128(reinterpret_cast<const __m128i *>(code + m));
+        const __m256i indices = _mm256_add_epi32(_mm256_cvtepu16_epi32(packed), offsets8);
+        partial_sum = _mm256_add_ps(partial_sum, _mm256_i32gather_ps(lut, indices, sizeof(float)));
+        lut += static_cast<size_t>(8) * lut_stride;
+    }
+
+    float result = _mm256_reduce_add_ps(partial_sum);
+    if (m + 4 <= M)
+    {
+        const __m128i packed = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(code + m));
+        const __m128i indices = _mm_add_epi32(_mm_cvtepu16_epi32(packed), rq_lut_offsets_4(lut_stride));
+        result += reduce_add_ps_128(_mm_i32gather_ps(lut, indices, sizeof(float)));
+        m += 4;
+        lut += static_cast<size_t>(4) * lut_stride;
+    }
+    for (; m < M; ++m)
+    {
+        result += lut[code[m]];
+        lut += lut_stride;
+    }
+    return result;
+}
+
+namespace
+{
+template <typename CodeT>
+void rq_lut_distances_4_avx2_impl(const CodeT *code0, const CodeT *code1, const CodeT *code2,
+                                   const CodeT *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                   float *results)
+{
+    // Vectorize across candidates rather than stages. Each lane remains one
+    // candidate throughout, so no horizontal reductions are needed. Four
+    // independent accumulators hide gather/add latency for larger M.
+    const CodeT *codes[4] = {code0, code1, code2, code3};
+    __m128 partial_sums[4] = {_mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps(), _mm_setzero_ps()};
+    uint32_t m = 0;
+    for (; m + 4 <= M; m += 4)
+    {
+        for (uint32_t stage = 0; stage < 4; ++stage)
+        {
+            const __m128i indices = _mm_setr_epi32(static_cast<int>(codes[0][m + stage]),
+                                                    static_cast<int>(codes[1][m + stage]),
+                                                    static_cast<int>(codes[2][m + stage]),
+                                                    static_cast<int>(codes[3][m + stage]));
+            partial_sums[stage] = _mm_add_ps(
+                partial_sums[stage],
+                _mm_i32gather_ps(lut + static_cast<size_t>(stage) * lut_stride, indices, sizeof(float)));
+        }
+        lut += static_cast<size_t>(4) * lut_stride;
+    }
+    for (; m < M; ++m)
+    {
+        const __m128i indices = _mm_setr_epi32(static_cast<int>(codes[0][m]), static_cast<int>(codes[1][m]),
+                                                static_cast<int>(codes[2][m]), static_cast<int>(codes[3][m]));
+        partial_sums[0] = _mm_add_ps(partial_sums[0], _mm_i32gather_ps(lut, indices, sizeof(float)));
+        lut += lut_stride;
+    }
+    const __m128 sums01 = _mm_add_ps(partial_sums[0], partial_sums[1]);
+    const __m128 sums23 = _mm_add_ps(partial_sums[2], partial_sums[3]);
+    _mm_storeu_ps(results, _mm_add_ps(sums01, sums23));
+}
+} // namespace
+
+void rq_lut_distances_4_uint8_avx2(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                    const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                    float *results)
+{
+    rq_lut_distances_4_avx2_impl(code0, code1, code2, code3, lut, M, lut_stride, results);
+}
+
+void rq_lut_distances_4_uint16_avx2(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                     const uint16_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                     float *results)
+{
+    rq_lut_distances_4_avx2_impl(code0, code1, code2, code3, lut, M, lut_stride, results);
+}
+
+// ==================================================================
 // Runtime dispatch initializer + wrappers.
 //
 // `pick_*_kernel()` probes the host CPU exactly once with
@@ -465,6 +610,62 @@ void pq_preprocess_float_dispatch(float *query, const float *centroid, const flo
 {
     static const PQPreprocessFloatKernel kernel = pick_pq_preprocess_float_kernel();
     kernel(query, centroid, rotation, rotation_scratch, size);
+}
+
+RQLUTDistanceUInt8Kernel pick_rq_lut_distance_uint8_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return rq_lut_distance_uint8_avx512;
+    return rq_lut_distance_uint8_avx2;
+}
+
+RQLUTDistanceUInt16Kernel pick_rq_lut_distance_uint16_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return rq_lut_distance_uint16_avx512;
+    return rq_lut_distance_uint16_avx2;
+}
+
+float rq_lut_distance_dispatch(const uint8_t *code, const float *lut, uint32_t M, uint32_t lut_stride)
+{
+    static const RQLUTDistanceUInt8Kernel kernel = pick_rq_lut_distance_uint8_kernel();
+    return kernel(code, lut, M, lut_stride);
+}
+
+float rq_lut_distance_dispatch(const uint16_t *code, const float *lut, uint32_t M, uint32_t lut_stride)
+{
+    static const RQLUTDistanceUInt16Kernel kernel = pick_rq_lut_distance_uint16_kernel();
+    return kernel(code, lut, M, lut_stride);
+}
+
+RQLUTDistances4UInt8Kernel pick_rq_lut_distances_4_uint8_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return rq_lut_distances_4_uint8_avx512;
+    return rq_lut_distances_4_uint8_avx2;
+}
+
+RQLUTDistances4UInt16Kernel pick_rq_lut_distances_4_uint16_kernel()
+{
+    if (__builtin_cpu_supports("avx512f"))
+        return rq_lut_distances_4_uint16_avx512;
+    return rq_lut_distances_4_uint16_avx2;
+}
+
+void rq_lut_distances_4_dispatch(const uint8_t *code0, const uint8_t *code1, const uint8_t *code2,
+                                 const uint8_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                 float *results)
+{
+    static const RQLUTDistances4UInt8Kernel kernel = pick_rq_lut_distances_4_uint8_kernel();
+    kernel(code0, code1, code2, code3, lut, M, lut_stride, results);
+}
+
+void rq_lut_distances_4_dispatch(const uint16_t *code0, const uint16_t *code1, const uint16_t *code2,
+                                 const uint16_t *code3, const float *lut, uint32_t M, uint32_t lut_stride,
+                                 float *results)
+{
+    static const RQLUTDistances4UInt16Kernel kernel = pick_rq_lut_distances_4_uint16_kernel();
+    kernel(code0, code1, code2, code3, lut, M, lut_stride, results);
 }
 
 //
