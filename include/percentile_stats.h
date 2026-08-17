@@ -18,6 +18,14 @@
 
 namespace diskann
 {
+// One collector is assigned to each search worker, so recording a read call
+// requires no synchronization on the timed path.
+struct ReadCallMetrics
+{
+    std::vector<uint32_t> request_counts;
+    std::vector<float> completion_us;
+};
+
 struct QueryStats
 {
     float total_us = 0; // total time to process query in micros
@@ -44,7 +52,8 @@ struct QueryStats
     unsigned n_cmps_saved = 0; // # cmps saved
     unsigned n_cmps = 0;       // # cmps
     unsigned n_cache_hits = 0; // # cache_hits
-    unsigned n_hops = 0;       // # search hops
+    unsigned n_hops = 0;       // # search hops / reader->read() calls
+    ReadCallMetrics *read_call_metrics = nullptr; // non-owning, worker-local
 
     unsigned n_unique_starters = 0;
     unsigned n_total_starters = 0;

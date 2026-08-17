@@ -4,6 +4,7 @@
 #include "common_includes.h"
 #include <boost/program_options.hpp>
 #include <fstream>
+#include <sstream>
 
 #include "disk_index_searcher.h"
 #include "program_options_utils.hpp"
@@ -100,6 +101,192 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         all_results.push_back(run_results);
     }
 
+    // Wide, one-row-per-(run,L) records preserve cross-metric correlation and
+    // are the primary machine-readable input for external ABBA analysis.
+    if (!extra_opts.run_stats_csv.empty())
+    {
+        std::ofstream csv(extra_opts.run_stats_csv);
+        if (!csv)
+            throw std::runtime_error("Unable to open per-run statistics CSV: " + extra_opts.run_stats_csv);
+
+        auto escape_csv = [](const std::string &value)
+        {
+            if (value.find_first_of(",\"\r\n") == std::string::npos)
+                return value;
+            std::string escaped = "\"";
+            for (char c : value)
+            {
+                if (c == '"')
+                    escaped += "\"\"";
+                else
+                    escaped += c;
+            }
+            return escaped + "\"";
+        };
+        bool wrote_header = false;
+        for (size_t run_index = 0; run_index < all_results.size(); ++run_index)
+        {
+            for (size_t level = 0; level < Lvec.size(); ++level)
+            {
+                const auto &r = all_results[run_index][level];
+                if (r.query_count == 0)
+                    continue;
+
+                std::vector<std::pair<std::string, std::string>> fields;
+                auto add_text = [&fields](const char *name, const std::string &value)
+                { fields.emplace_back(name, value); };
+                auto add = [&fields](const char *name, const auto &value)
+                {
+                    std::ostringstream formatted;
+                    formatted << std::setprecision(17) << value;
+                    fields.emplace_back(name, formatted.str());
+                };
+                auto add_optional = [&add, &add_text](const char *name, bool available, const auto &value)
+                {
+                    if (available)
+                        add(name, value);
+                    else
+                        add_text(name, "");
+                };
+                auto add_distribution = [&add](const std::string &prefix, const distribution_stats_t &d)
+                {
+                    add((prefix + "_count").c_str(), d.count);
+                    add((prefix + "_mean").c_str(), d.mean);
+                    add((prefix + "_min").c_str(), d.min);
+                    add((prefix + "_p50").c_str(), d.p50);
+                    add((prefix + "_p95").c_str(), d.p95);
+                    add((prefix + "_p99").c_str(), d.p99);
+                    add((prefix + "_max").c_str(), d.max);
+                };
+
+                const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[level];
+                add("schema_version", 1);
+                add_text("run_tag", extra_opts.run_tag);
+                add("run_index", run_index + 1); // one-based within this invocation
+                add("l", Lvec[level]);
+                add("sl", SL);
+                add("started_at_unix_ns", r.started_at_unix_ns);
+                add("ended_at_unix_ns", r.ended_at_unix_ns);
+                add("num_threads", num_threads);
+                add("batch_size", extra_opts.batch_size);
+                add("beam_width", optimized_beamwidth);
+                add("recall_at", recall_at);
+                add("num_nodes_to_cache", num_nodes_to_cache);
+                add("precompute_on_gpu", extra_opts.precompute_on_gpu);
+                add("unpack_faiss_codes", extra_opts.unpack_faiss_codes);
+                add("local_cache_max_size", extra_opts.local_cache_max_size);
+                add("calc_dist_from_block_points", extra_opts.calc_dist_from_block_points);
+                add("use_all_cached_orig_vecs", extra_opts.use_all_cached_orig_vecs);
+                add("starters_enabled", extra_opts.enable_starters);
+                add("starters_topk", extra_opts.starters_topk);
+                add("starters_degree", extra_opts.starters_degree);
+                add("warmup_enabled", extra_opts.warmup);
+                add("os_page_cache_enabled", extra_opts.use_os_page_cache);
+                add("reorder_data_enabled", use_reorder_data);
+                add("filtered_search", !query_filters.empty());
+
+                add("query_count", r.query_count);
+                add("elapsed_seconds", r.elapsed_seconds);
+                add("qps", r.qps);
+                add_optional("recall_percent", searcher.has_ground_truth(), r.recall);
+                add("query_latency_mean_us", r.mean_latency);
+                add("logical_reads_mean_per_query", r.mean_ios);
+                add("read_calls_mean_per_query", r.mean_read_calls);
+                add("logical_kib_mean_per_query", r.logical_read_kib_per_query);
+                add("cache_hits_mean_per_query", r.mean_cache_hits);
+                add("traversal_wall_mean_us_per_query", r.mean_cpu_us);
+                add("starters_diversification", r.starters_diversification);
+
+                add_distribution("query_latency_us", r.per_query.total_latency_us);
+                add_distribution("query_graph_io_wait_us", r.per_query.graph_io_wait_us);
+                add_distribution("query_logical_reads", r.per_query.logical_reads);
+                add_distribution("query_read_calls", r.per_query.read_calls);
+                add("query_logical_reads_graph_io_wait_correlation",
+                    r.per_query.logical_reads_graph_io_wait_correlation);
+
+                add("read_call_count", r.read_calls.calls);
+                add_distribution("read_call_requests", r.read_calls.requests_per_call);
+                add_distribution("read_call_completion_us", r.read_calls.completion_us);
+                add("read_call_requests_1", r.read_calls.requests_1);
+                add("read_call_requests_2", r.read_calls.requests_2);
+                add("read_call_requests_3_4", r.read_calls.requests_3_4);
+                add("read_call_requests_5_8", r.read_calls.requests_5_8);
+                add("read_call_requests_9_16", r.read_calls.requests_9_16);
+                add("read_call_requests_17_32", r.read_calls.requests_17_32);
+                add("read_call_requests_33_64", r.read_calls.requests_33_64);
+                add("read_call_requests_65_plus", r.read_calls.requests_65_plus);
+
+                const auto &s = r.stages;
+                add("query_prepare_worker_us_total", s.query_prepare_work_us);
+                add("pq_distance_worker_us_total", s.distance_compute_work_us);
+                add("graph_io_wait_worker_us_total", s.graph_io_wait_work_us);
+                add("full_vector_distance_worker_us_total", s.full_vector_distance_work_us);
+                add("uninstrumented_worker_us_total", s.uninstrumented_work_us);
+                add("graph_io_wait_worker_us_per_query", s.graph_io_wait_work_us / r.query_count);
+                add("process_cpu_seconds", r.cpu.process_cpu_seconds);
+                add("process_cpu_us_per_query", r.cpu.cpu_us_per_query);
+                add("process_cpu_average_cores", r.cpu.average_cores);
+
+                const auto &io = r.block_io;
+                add("block_io_available", io.available);
+                add_text("block_device", io.available ? io.device : "");
+                add_optional("device_reads", io.available, io.reads);
+                add_optional("device_sectors_read", io.available, io.sectors_read);
+                add_optional("device_read_milliseconds", io.available, io.read_ms);
+                add_optional("device_writes", io.available, io.writes);
+                add_optional("device_sectors_written", io.available, io.sectors_written);
+                add_optional("device_write_milliseconds", io.available, io.write_ms);
+                add_optional("device_discards", io.available, io.discards);
+                add_optional("device_io_milliseconds", io.available, io.io_ms);
+                add_optional("device_weighted_io_milliseconds", io.available, io.weighted_io_ms);
+                add_optional("device_reads_per_second", io.available, io.reads_per_second);
+                add_optional("device_read_mib_per_second", io.available, io.read_mib_per_second);
+                add_optional("device_read_await_ms", io.available, io.read_await_ms);
+                add_optional("device_read_request_mean_kib", io.available, io.average_read_kib);
+                add_optional("device_queue_depth_mean", io.available, io.average_queue_depth);
+                add_optional("device_utilization_percent", io.available, io.utilization_percent);
+                add_optional("physical_read_kib_per_query", io.available, io.physical_read_kib_per_query);
+                add_optional("physical_to_logical_read_amplification", io.available, io.read_amplification);
+                add("nvme_temperature_available", io.temperature_available);
+                add_optional("nvme_temperature_before_celsius", io.temperature_available,
+                             io.temperature_before_celsius);
+                add_optional("nvme_temperature_after_celsius", io.temperature_available,
+                             io.temperature_after_celsius);
+
+                const auto &cache = r.filesystem_cache;
+                add("page_cache_metrics_available", cache.page_cache_available);
+                add_optional("index_page_cache_resident_before_percent", cache.page_cache_available,
+                             cache.page_cache_resident_before_percent);
+                add_optional("index_page_cache_resident_after_percent", cache.page_cache_available,
+                             cache.page_cache_resident_after_percent);
+                add("zfs_arc_metrics_available", cache.zfs_arc_available);
+                add_optional("zfs_arc_demand_data_hits", cache.zfs_arc_available, cache.zfs_arc_hits);
+                add_optional("zfs_arc_demand_data_misses", cache.zfs_arc_available, cache.zfs_arc_misses);
+                add_optional("zfs_arc_demand_data_hit_percent", cache.zfs_arc_available,
+                             cache.zfs_arc_hit_percent);
+
+                add("pipeline_precompute_wall_us", r.pipeline.precompute_wall_us);
+                add("pipeline_producer_blocked_us", r.pipeline.producer_blocked_us);
+                add("pipeline_consumer_idle_us", r.pipeline.consumer_idle_us);
+                add("pipeline_precompute_thread_cpu_us", r.pipeline.precompute_thread_cpu_us);
+                add("pipeline_batches", r.pipeline.batches);
+                add("pipeline_queries", r.pipeline.queries);
+
+                if (!wrote_header)
+                {
+                    for (size_t i = 0; i < fields.size(); ++i)
+                        csv << (i == 0 ? "" : ",") << escape_csv(fields[i].first);
+                    csv << '\n';
+                    wrote_header = true;
+                }
+                for (size_t i = 0; i < fields.size(); ++i)
+                    csv << (i == 0 ? "" : ",") << escape_csv(fields[i].second);
+                csv << '\n';
+            }
+        }
+        diskann::cout << "Wrote per-run statistics to " << extra_opts.run_stats_csv << std::endl;
+    }
+
     // --- print aggregated table -------------------------------------------
     diskann::cout.setf(std::ios_base::fixed, std::ios_base::floatfield);
     diskann::cout.precision(2);
@@ -165,6 +352,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 print_variation(Lvec[level], recall_string, v.recall);
             print_variation(Lvec[level], "Mean query wall (us/q)", v.mean_latency);
             print_variation(Lvec[level], "Logical read requests/q", v.mean_ios);
+            print_variation(Lvec[level], "Reader calls/query", v.mean_read_calls);
             print_variation(Lvec[level], "Traversal wall (us/q)", v.mean_cpu_us);
             print_variation(Lvec[level], "Cache hits/query", v.mean_cache_hits);
             print_variation(Lvec[level], "Prepare work (ms)", v.query_prepare_work_us, 1000.0);
@@ -366,6 +554,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             emit(Lvec[level], ar, "mean_query_wall_time", "microseconds_per_query", ar.mean_latency,
                  &v.mean_latency);
             emit(Lvec[level], ar, "logical_read_requests_mean", "requests_per_query", ar.mean_ios, &v.mean_ios);
+            emit(Lvec[level], ar, "reader_read_calls_mean", "calls_per_query", ar.mean_read_calls,
+                 &v.mean_read_calls);
             emit(Lvec[level], ar, "logical_read_volume_mean", "kibibytes_per_query",
                  ar.logical_read_kib_per_query, &v.logical_read_kib_per_query);
             emit(Lvec[level], ar, "cache_hits_mean", "hits_per_query", ar.mean_cache_hits, &v.mean_cache_hits);
@@ -580,6 +770,10 @@ int main(int argc, char **argv)
                                        "around each run (for example nvme3n1 or /dev/nvme3n1).");
         optional_configs.add_options()("stats_csv", po::value<std::string>(&extra_opts.stats_csv)->default_value(""),
                                        "Write aggregate metrics and run-to-run variation as tidy CSV.");
+        optional_configs.add_options()("run_stats_csv", po::value<std::string>(&extra_opts.run_stats_csv)->default_value(""),
+                                       "Write one wide, correlated CSV record per measured (run, L) for external aggregation. Enables per-query and per-read-call instrumentation.");
+        optional_configs.add_options()("run_tag", po::value<std::string>(&extra_opts.run_tag)->default_value(""),
+                                       "Opaque experiment or ABBA-arm identifier copied to each per-run CSV record.");
         optional_configs.add_options()("faiss_gpu_pinned_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_pinned_mem_gb)->default_value(extra_opts.faiss_gpu_pinned_mem_gb),
                                        "Propagated to faiss::gpu::StandardGpuResources::setPinnedMemory()");
         optional_configs.add_options()("faiss_gpu_temp_mem_gb", po::value<uint32_t>(&extra_opts.faiss_gpu_temp_mem_gb)->default_value(extra_opts.faiss_gpu_temp_mem_gb),

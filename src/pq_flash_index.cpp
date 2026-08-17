@@ -2185,6 +2185,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             {
                 const float elapsed_us = (float)io_timer.elapsed();
                 stats->graph_io_us += elapsed_us;
+                if (stats->read_call_metrics != nullptr)
+                {
+                    stats->read_call_metrics->request_counts.push_back(static_cast<uint32_t>(frontier_read_reqs.size()));
+                    stats->read_call_metrics->completion_us.push_back(elapsed_us);
+                }
             }
         }
 

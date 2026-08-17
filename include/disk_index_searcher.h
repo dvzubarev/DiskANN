@@ -84,6 +84,12 @@ struct search_disk_extra_opts
     // run-to-run variation. Empty disables structured statistics output.
     std::string stats_csv;
 
+    // Optional wide CSV containing one correlated record per measured (run, L).
+    // Intended as the machine-readable input to external ABBA aggregation.
+    std::string run_stats_csv;
+    // Opaque experiment/arm identifier copied into every run record.
+    std::string run_tag;
+
     uint32_t faiss_gpu_pinned_mem_gb = 0;
     uint32_t faiss_gpu_temp_mem_gb = 0;
 
@@ -187,6 +193,44 @@ struct filesystem_cache_stats_t
     double zfs_arc_hit_percent = 0;
 };
 
+struct distribution_stats_t
+{
+    uint64_t count = 0;
+    double mean = 0;
+    double min = 0;
+    double p50 = 0;
+    double p95 = 0;
+    double p99 = 0;
+    double max = 0;
+};
+
+struct read_call_stats_t
+{
+    uint64_t calls = 0;
+    distribution_stats_t requests_per_call;
+    distribution_stats_t completion_us;
+
+    // Fixed, merge-friendly histogram of request counts in reader->read().
+    uint64_t requests_1 = 0;
+    uint64_t requests_2 = 0;
+    uint64_t requests_3_4 = 0;
+    uint64_t requests_5_8 = 0;
+    uint64_t requests_9_16 = 0;
+    uint64_t requests_17_32 = 0;
+    uint64_t requests_33_64 = 0;
+    uint64_t requests_65_plus = 0;
+};
+
+struct per_query_stats_t
+{
+    distribution_stats_t total_latency_us;
+    distribution_stats_t graph_io_wait_us;
+    distribution_stats_t logical_reads;
+    distribution_stats_t read_calls;
+    // Pearson correlation over queries. Zero when either input has no variance.
+    double logical_reads_graph_io_wait_correlation = 0;
+};
+
 struct metric_variation_t
 {
     double mean = 0;
@@ -204,6 +248,7 @@ struct run_variation_t
     metric_variation_t recall;
     metric_variation_t mean_latency;
     metric_variation_t mean_ios;
+    metric_variation_t mean_read_calls;
     metric_variation_t mean_cpu_us;
     metric_variation_t mean_cache_hits;
     metric_variation_t query_prepare_work_us;
@@ -237,6 +282,11 @@ struct run_variation_t
 
 struct search_result_t
 {
+    // System-clock timestamps make records from separate ABBA invocations
+    // chronologically sortable. Duration still uses a monotonic clock.
+    uint64_t started_at_unix_ns = 0;
+    uint64_t ended_at_unix_ns = 0;
+
     double recall = 0;
     double qps = 0;
     uint64_t query_count = 0;
@@ -245,6 +295,7 @@ struct search_result_t
 
     double mean_latency = 0;
     double mean_ios = 0; // mean logical read requests issued per query
+    double mean_read_calls = 0; // reader->read() calls per query (legacy n_hops)
     double mean_cpu_us = 0; // legacy traversal wall-time accumulator per query
     double mean_cache_hits = 0;
     double logical_read_kib_per_query = 0;
@@ -254,6 +305,8 @@ struct search_result_t
     block_io_stats_t block_io;
     filesystem_cache_stats_t filesystem_cache;
     pipeline_stats_t pipeline;
+    read_call_stats_t read_calls;
+    per_query_stats_t per_query;
     run_variation_t variation; // populated by aggregate_run_results()
 };
 

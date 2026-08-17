@@ -112,15 +112,22 @@ std::optional<double> read_nvme_temperature_celsius(const std::string &device)
     if (namespace_separator == std::string::npos)
         return std::nullopt;
     const std::string controller = device.substr(0, namespace_separator);
-    const std::filesystem::path hwmon_root =
-        std::filesystem::path("/sys/class/nvme") / controller / "device/hwmon";
-    std::error_code error;
-    for (std::filesystem::directory_iterator it(hwmon_root, error), end; !error && it != end; it.increment(error))
+    const std::filesystem::path controller_root = std::filesystem::path("/sys/class/nvme") / controller;
+    // Kernel/sysfs versions expose NVMe hwmon either directly below the
+    // controller (nvme3/hwmon5) or below its device directory
+    // (nvme3/device/hwmon/hwmon5).
+    const std::filesystem::path hwmon_roots[] = {controller_root, controller_root / "device/hwmon"};
+    for (const auto &hwmon_root : hwmon_roots)
     {
-        std::ifstream input(it->path() / "temp1_input");
-        double millidegrees = 0;
-        if (input >> millidegrees)
-            return millidegrees / 1000.0;
+        std::error_code error;
+        for (std::filesystem::directory_iterator it(hwmon_root, error), end; !error && it != end;
+             it.increment(error))
+        {
+            std::ifstream input(it->path() / "temp1_input");
+            double millidegrees = 0;
+            if (input >> millidegrees)
+                return millidegrees / 1000.0;
+        }
     }
 #endif
     return std::nullopt;
@@ -345,6 +352,64 @@ metric_variation_t summarize_metric(const std::vector<search_result_t> &runs,
     summary.cv_percent = summary.mean != 0 ? 100.0 * summary.stddev / std::abs(summary.mean) : 0;
     return summary;
 }
+
+template <typename T> distribution_stats_t summarize_distribution(std::vector<T> values)
+{
+    distribution_stats_t result;
+    if (values.empty())
+        return result;
+
+    std::sort(values.begin(), values.end());
+    result.count = values.size();
+    result.min = static_cast<double>(values.front());
+    result.max = static_cast<double>(values.back());
+    result.mean = std::accumulate(values.begin(), values.end(), 0.0) / values.size();
+    const auto nearest_rank = [&values](double percentile)
+    {
+        const size_t rank = std::max<size_t>(1, static_cast<size_t>(std::ceil(percentile * values.size())));
+        return static_cast<double>(values[std::min(rank, values.size()) - 1]);
+    };
+    result.p50 = nearest_rank(0.50);
+    result.p95 = nearest_rank(0.95);
+    result.p99 = nearest_rank(0.99);
+    return result;
+}
+
+template <typename Getter>
+distribution_stats_t summarize_queries(const diskann::QueryStats *stats, size_t count, Getter value_of)
+{
+    std::vector<double> values;
+    values.reserve(count);
+    for (size_t i = 0; i < count; ++i)
+        values.push_back(static_cast<double>(value_of(stats[i])));
+    return summarize_distribution(std::move(values));
+}
+
+double reads_io_wait_correlation(const diskann::QueryStats *stats, size_t count)
+{
+    if (count < 2)
+        return 0;
+    double reads_mean = 0, io_mean = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        reads_mean += stats[i].n_ios;
+        io_mean += stats[i].graph_io_us;
+    }
+    reads_mean /= count;
+    io_mean /= count;
+
+    double covariance = 0, reads_variance = 0, io_variance = 0;
+    for (size_t i = 0; i < count; ++i)
+    {
+        const double reads_delta = stats[i].n_ios - reads_mean;
+        const double io_delta = stats[i].graph_io_us - io_mean;
+        covariance += reads_delta * io_delta;
+        reads_variance += reads_delta * reads_delta;
+        io_variance += io_delta * io_delta;
+    }
+    const double denominator = std::sqrt(reads_variance * io_variance);
+    return denominator > 0 ? covariance / denominator : 0;
+}
 } // namespace
 
 search_result_t aggregate_run_results(const std::string &aggr, std::list<search_result_t> &run_results)
@@ -393,6 +458,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.recall += res.recall / count;
         result.mean_latency += res.mean_latency / count;
         result.mean_ios += res.mean_ios / count;
+        result.mean_read_calls += res.mean_read_calls / count;
         result.mean_cpu_us += res.mean_cpu_us / count;
         result.mean_cache_hits += res.mean_cache_hits / count;
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
@@ -486,6 +552,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     v.recall = summarize_metric(selected, [](const search_result_t &r) { return r.recall; });
     v.mean_latency = summarize_metric(selected, [](const search_result_t &r) { return r.mean_latency; });
     v.mean_ios = summarize_metric(selected, [](const search_result_t &r) { return r.mean_ios; });
+    v.mean_read_calls = summarize_metric(selected, [](const search_result_t &r) { return r.mean_read_calls; });
     v.mean_cpu_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cpu_us; });
     v.mean_cache_hits = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cache_hits; });
     v.query_prepare_work_us =
@@ -577,9 +644,10 @@ class BatchedSearch
 
   public:
     BatchedSearch(faiss::IndexFlatCodes *storage, starters_t &&starters, const search_disk_extra_opts &opts,
-                  const T *query, size_t query_num, size_t dim, diskann::QueryStats *stats)
+                  const T *query, size_t query_num, size_t dim, diskann::QueryStats *stats,
+                  std::vector<diskann::ReadCallMetrics> *read_call_metrics)
         : opts_(opts), batch_size_(opts.batch_size), query_(query), query_num_(query_num), query_dim_(dim),
-          stats_(stats), max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
+          stats_(stats), read_call_metrics_(read_call_metrics), max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
           starter_dists_slots_(max_lut_slots_), slot_queries_remaining_(max_lut_slots_), cbs_on_dev_ptr_(nullptr)
     {
         if constexpr (std::is_same_v<float, T>)
@@ -884,6 +952,8 @@ class BatchedSearch
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
                 args.SL = SL;
 
+                if (read_call_metrics_ != nullptr)
+                    stats_[i].read_call_metrics = &(*read_call_metrics_)[omp_get_thread_num()];
                 flash_index->faiss_cached_beam_search(
                     query_ + (i * query_dim_), recall_at, L, result_ids + (i * recall_at),
                     result_dists + (i * recall_at), optimized_beamwidth, stats_ + i, args);
@@ -925,6 +995,7 @@ class BatchedSearch
     size_t query_num_;
     size_t query_dim_;
     diskann::QueryStats *stats_;
+    std::vector<diskann::ReadCallMetrics> *read_call_metrics_;
     pipeline_stats_t pipeline_stats_;
 
     faiss::gpu::StandardGpuResources gpu_res_;
@@ -1076,6 +1147,27 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result_dists.assign((size_t)recall_at * query_num_, 0.0f);
 
     auto stats = std::make_unique<diskann::QueryStats[]>(query_num_);
+    // Per-call vectors add work to the timed path, so collect them only when
+    // the caller requested per-run records that can report them.
+    std::vector<diskann::ReadCallMetrics> read_call_metrics;
+    if (!opts_.run_stats_csv.empty())
+    {
+        const size_t worker_count = std::max<uint32_t>(1, num_threads_);
+        read_call_metrics.resize(worker_count);
+        const uint64_t effective_beamwidth = std::max<uint32_t>(1, beamwidth);
+        const uint64_t estimated_hops_per_query =
+            std::max<uint64_t>(1, (static_cast<uint64_t>(L) + effective_beamwidth - 1) / effective_beamwidth);
+        // Avoid reallocations in the timed path without allowing an extreme L
+        // to reserve unbounded diagnostic memory.
+        const uint64_t estimated_calls =
+            std::min<uint64_t>(10000000, static_cast<uint64_t>(query_num_) * estimated_hops_per_query);
+        const size_t calls_per_worker = (estimated_calls + worker_count - 1) / worker_count;
+        for (auto &worker : read_call_metrics)
+        {
+            worker.request_counts.reserve(calls_per_worker);
+            worker.completion_us.reserve(calls_per_worker);
+        }
+    }
 
     bool filtered_search = !query_filters.empty();
     if (filtered_search && query_filters.size() != 1 && query_filters.size() != query_num_)
@@ -1094,6 +1186,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     if (opts_.batch_size <= 1)
         filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
     uint64_t process_cpu_start_ns = process_cpu_time_ns();
+    auto wall_started = std::chrono::system_clock::now();
     auto s = std::chrono::steady_clock::now();
     pipeline_stats_t pipeline_stats;
 
@@ -1106,12 +1199,14 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
         faiss::IndexFlatCodes *storage = flash_index_->get_faiss_storage();
         BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
-                                        query_aligned_dim_, stats.get());
+                                        query_aligned_dim_, stats.get(),
+                                        read_call_metrics.empty() ? nullptr : &read_call_metrics);
 
         // Do not add preparation time to the total time.
         block_before = read_block_counters(opts_.iostat_device);
         filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
         process_cpu_start_ns = process_cpu_time_ns();
+        wall_started = std::chrono::system_clock::now();
         s = std::chrono::steady_clock::now();
 
         bs.search(flash_index_.get(), L, SL, recall_at, beamwidth, result_dists, result_ids_64, use_reorder_data);
@@ -1122,6 +1217,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 #pragma omp parallel for schedule(dynamic, 1)
         for (int64_t i = 0; i < (int64_t)query_num_; i++)
         {
+            if (!read_call_metrics.empty())
+                stats[i].read_call_metrics = &read_call_metrics[omp_get_thread_num()];
             if (!filtered_search)
             {
                 if (!compressed_query_)
@@ -1159,6 +1256,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     }
 
     auto e = std::chrono::steady_clock::now();
+    const auto wall_ended = std::chrono::system_clock::now();
     const uint64_t process_cpu_end_ns = process_cpu_time_ns();
     const block_counters_t block_after = read_block_counters(opts_.iostat_device);
     const filesystem_cache_counters_t filesystem_cache_after =
@@ -1166,6 +1264,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     std::chrono::duration<double> diff = e - s;
 
     search_result_t result;
+    result.started_at_unix_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wall_started.time_since_epoch()).count());
+    result.ended_at_unix_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(wall_ended.time_since_epoch()).count());
     result.query_count = query_num_;
     result.elapsed_seconds = diff.count();
     result.qps = result.elapsed_seconds > 0 ? result.query_count / result.elapsed_seconds : 0;
@@ -1183,6 +1285,9 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
     result.mean_ios = diskann::get_mean_stats<uint32_t>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_ios; });
+
+    result.mean_read_calls = diskann::get_mean_stats<uint32_t>(
+        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_hops; });
 
     result.mean_cpu_us = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.cpu_us; });
@@ -1210,6 +1315,51 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result.block_io =
         calculate_block_io_stats(block_before, block_after, result.elapsed_seconds, query_num_, logical_read_bytes);
     result.filesystem_cache = calculate_filesystem_cache_stats(filesystem_cache_before, filesystem_cache_after);
+
+    if (!opts_.run_stats_csv.empty())
+    {
+        result.per_query.total_latency_us = summarize_queries(
+            stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.total_us; });
+        result.per_query.graph_io_wait_us = summarize_queries(
+            stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.graph_io_us; });
+        result.per_query.logical_reads = summarize_queries(
+            stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.n_ios; });
+        result.per_query.read_calls = summarize_queries(
+            stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.n_hops; });
+        result.per_query.logical_reads_graph_io_wait_correlation =
+            reads_io_wait_correlation(stats.get(), query_num_);
+
+        std::vector<uint32_t> requests_per_call;
+        std::vector<float> completion_us;
+        for (auto &worker : read_call_metrics)
+        {
+            requests_per_call.insert(requests_per_call.end(), worker.request_counts.begin(),
+                                     worker.request_counts.end());
+            completion_us.insert(completion_us.end(), worker.completion_us.begin(), worker.completion_us.end());
+        }
+        result.read_calls.calls = requests_per_call.size();
+        for (uint32_t requests : requests_per_call)
+        {
+            if (requests == 1)
+                ++result.read_calls.requests_1;
+            else if (requests == 2)
+                ++result.read_calls.requests_2;
+            else if (requests <= 4)
+                ++result.read_calls.requests_3_4;
+            else if (requests <= 8)
+                ++result.read_calls.requests_5_8;
+            else if (requests <= 16)
+                ++result.read_calls.requests_9_16;
+            else if (requests <= 32)
+                ++result.read_calls.requests_17_32;
+            else if (requests <= 64)
+                ++result.read_calls.requests_33_64;
+            else
+                ++result.read_calls.requests_65_plus;
+        }
+        result.read_calls.requests_per_call = summarize_distribution(std::move(requests_per_call));
+        result.read_calls.completion_us = summarize_distribution(std::move(completion_us));
+    }
 
     if (calc_recall_)
     {
@@ -1272,7 +1422,7 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
             flash_index_->unpack_faiss_codes();
         auto stats = std::make_unique<diskann::QueryStats[]>(pass_queries);
         BatchedSearch<T, CT, LabelT> bs(flash_index_->get_faiss_storage(), std::move(starters_copy()), opts_,
-                                        warm_queries.data(), pass_queries, query_aligned_dim_, stats.get());
+                                        warm_queries.data(), pass_queries, query_aligned_dim_, stats.get(), nullptr);
         do
         {
             bs.search(flash_index_.get(), L, SL, recall_at, beamwidth, dists, ids, use_reorder_data);
