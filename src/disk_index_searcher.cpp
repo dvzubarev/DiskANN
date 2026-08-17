@@ -31,12 +31,18 @@
 #include <condition_variable>
 #include <cstring>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <optional>
 #include <numeric>
 #include <queue>
 #include <sstream>
 #include <thread>
+
+#ifndef _WINDOWS
+#include <sys/vfs.h>
+#endif
 
 // ===========================================================================
 // Non-template helpers
@@ -76,12 +82,113 @@ struct block_counters_t
     uint64_t writes = 0, sectors_written = 0, write_ms = 0;
     uint64_t io_ms = 0, weighted_io_ms = 0;
     uint64_t discards = 0, sectors_discarded = 0, discard_ms = 0;
+    bool temperature_available = false;
+    double temperature_celsius = 0;
+};
+
+struct filesystem_cache_counters_t
+{
+    bool page_cache_available = false;
+    double page_cache_resident_percent = 0;
+    bool zfs_arc_available = false;
+    uint64_t zfs_arc_hits = 0;
+    uint64_t zfs_arc_misses = 0;
 };
 
 std::string block_device_name(const std::string &device)
 {
     const auto slash = device.find_last_of('/');
     return slash == std::string::npos ? device : device.substr(slash + 1);
+}
+
+std::optional<double> read_nvme_temperature_celsius(const std::string &device)
+{
+#ifndef _WINDOWS
+    // Namespace names have the form nvme<controller>n<namespace>, optionally
+    // followed by p<partition>. The temperature belongs to the controller.
+    if (!device.starts_with("nvme"))
+        return std::nullopt;
+    const size_t namespace_separator = device.find('n', 4);
+    if (namespace_separator == std::string::npos)
+        return std::nullopt;
+    const std::string controller = device.substr(0, namespace_separator);
+    const std::filesystem::path hwmon_root =
+        std::filesystem::path("/sys/class/nvme") / controller / "device/hwmon";
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(hwmon_root, error), end; !error && it != end; it.increment(error))
+    {
+        std::ifstream input(it->path() / "temp1_input");
+        double millidegrees = 0;
+        if (input >> millidegrees)
+            return millidegrees / 1000.0;
+    }
+#endif
+    return std::nullopt;
+}
+
+bool index_is_on_zfs(const std::string &path)
+{
+#ifndef _WINDOWS
+    struct statfs fs_info{};
+    const std::string local_path = diskann::ensure_local_path(path);
+    // ZFS_SUPER_MAGIC is not exposed by every libc's magic header.
+    constexpr decltype(fs_info.f_type) zfs_super_magic = 0x2fc12fc1;
+    return statfs(local_path.c_str(), &fs_info) == 0 && fs_info.f_type == zfs_super_magic;
+#else
+    (void)path;
+    return false;
+#endif
+}
+
+bool read_zfs_arc_counters(uint64_t &hits, uint64_t &misses)
+{
+#ifndef _WINDOWS
+    std::ifstream input("/proc/spl/kstat/zfs/arcstats");
+    if (!input)
+        return false;
+    std::string line;
+    bool found_hits = false, found_misses = false;
+    while (std::getline(input, line))
+    {
+        std::istringstream fields(line);
+        std::string name;
+        uint64_t type = 0, value = 0;
+        if (!(fields >> name >> type >> value))
+            continue;
+        if (name == "demand_data_hits")
+        {
+            hits = value;
+            found_hits = true;
+        }
+        else if (name == "demand_data_misses")
+        {
+            misses = value;
+            found_misses = true;
+        }
+    }
+    return found_hits && found_misses;
+#else
+    (void)hits;
+    (void)misses;
+    return false;
+#endif
+}
+
+filesystem_cache_counters_t read_filesystem_cache_counters(const std::string &index_file, bool enabled)
+{
+    filesystem_cache_counters_t counters;
+    if (!enabled)
+        return counters;
+
+    const float resident_ratio = diskann::cached_pages_percentage(index_file);
+    if (resident_ratio >= 0)
+    {
+        counters.page_cache_available = true;
+        counters.page_cache_resident_percent = 100.0 * resident_ratio;
+    }
+    if (index_is_on_zfs(index_file))
+        counters.zfs_arc_available = read_zfs_arc_counters(counters.zfs_arc_hits, counters.zfs_arc_misses);
+    return counters;
 }
 
 block_counters_t read_block_counters(const std::string &configured_device)
@@ -115,6 +222,11 @@ block_counters_t read_block_counters(const std::string &configured_device)
         counters.discards = fields[11];
         counters.sectors_discarded = fields[13];
         counters.discard_ms = fields[14];
+    }
+    if (const auto temperature = read_nvme_temperature_celsius(counters.device))
+    {
+        counters.temperature_available = true;
+        counters.temperature_celsius = *temperature;
     }
     counters.available = true;
 #else
@@ -161,6 +273,34 @@ block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const 
     stats.physical_read_kib_per_query = query_count > 0 ? physical_read_bytes / 1024.0 / query_count : 0;
     stats.logical_read_kib_per_query = query_count > 0 ? logical_read_bytes / 1024.0 / query_count : 0;
     stats.read_amplification = logical_read_bytes > 0 ? physical_read_bytes / logical_read_bytes : 0;
+    if (before.temperature_available && after.temperature_available)
+    {
+        stats.temperature_available = true;
+        stats.temperature_before_celsius = before.temperature_celsius;
+        stats.temperature_after_celsius = after.temperature_celsius;
+    }
+    return stats;
+}
+
+filesystem_cache_stats_t calculate_filesystem_cache_stats(const filesystem_cache_counters_t &before,
+                                                           const filesystem_cache_counters_t &after)
+{
+    filesystem_cache_stats_t stats;
+    if (before.page_cache_available && after.page_cache_available)
+    {
+        stats.page_cache_available = true;
+        stats.page_cache_resident_before_percent = before.page_cache_resident_percent;
+        stats.page_cache_resident_after_percent = after.page_cache_resident_percent;
+    }
+    if (before.zfs_arc_available && after.zfs_arc_available && after.zfs_arc_hits >= before.zfs_arc_hits &&
+        after.zfs_arc_misses >= before.zfs_arc_misses)
+    {
+        stats.zfs_arc_available = true;
+        stats.zfs_arc_hits = after.zfs_arc_hits - before.zfs_arc_hits;
+        stats.zfs_arc_misses = after.zfs_arc_misses - before.zfs_arc_misses;
+        const uint64_t accesses = stats.zfs_arc_hits + stats.zfs_arc_misses;
+        stats.zfs_arc_hit_percent = accesses > 0 ? 100.0 * stats.zfs_arc_hits / accesses : 0;
+    }
     return stats;
 }
 } // namespace
@@ -237,6 +377,12 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     const double count = static_cast<double>(selected.size());
     result.runs = selected.size();
     result.block_io.available = !selected.empty() && selected.front().block_io.available;
+    result.block_io.temperature_available =
+        !selected.empty() && selected.front().block_io.temperature_available;
+    result.filesystem_cache.page_cache_available =
+        !selected.empty() && selected.front().filesystem_cache.page_cache_available;
+    result.filesystem_cache.zfs_arc_available =
+        !selected.empty() && selected.front().filesystem_cache.zfs_arc_available;
     if (result.block_io.available)
         result.block_io.device = selected.front().block_io.device;
 
@@ -270,6 +416,20 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.block_io.discard_ms += res.block_io.discard_ms;
         result.block_io.io_ms += res.block_io.io_ms;
         result.block_io.weighted_io_ms += res.block_io.weighted_io_ms;
+        result.block_io.temperature_available =
+            result.block_io.temperature_available && res.block_io.temperature_available;
+        result.block_io.temperature_before_celsius += res.block_io.temperature_before_celsius / count;
+        result.block_io.temperature_after_celsius += res.block_io.temperature_after_celsius / count;
+        result.filesystem_cache.page_cache_available =
+            result.filesystem_cache.page_cache_available && res.filesystem_cache.page_cache_available;
+        result.filesystem_cache.page_cache_resident_before_percent +=
+            res.filesystem_cache.page_cache_resident_before_percent / count;
+        result.filesystem_cache.page_cache_resident_after_percent +=
+            res.filesystem_cache.page_cache_resident_after_percent / count;
+        result.filesystem_cache.zfs_arc_available =
+            result.filesystem_cache.zfs_arc_available && res.filesystem_cache.zfs_arc_available;
+        result.filesystem_cache.zfs_arc_hits += res.filesystem_cache.zfs_arc_hits;
+        result.filesystem_cache.zfs_arc_misses += res.filesystem_cache.zfs_arc_misses;
         result.pipeline.precompute_wall_us += res.pipeline.precompute_wall_us;
         result.pipeline.producer_blocked_us += res.pipeline.producer_blocked_us;
         result.pipeline.consumer_idle_us += res.pipeline.consumer_idle_us;
@@ -285,8 +445,18 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.query_count > 0 ? result.cpu.process_cpu_seconds * 1e6 / result.query_count : 0;
     result.cpu.average_cores =
         result.elapsed_seconds > 0 ? result.cpu.process_cpu_seconds / result.elapsed_seconds : 0;
+    if (result.filesystem_cache.zfs_arc_available)
+    {
+        const uint64_t accesses =
+            result.filesystem_cache.zfs_arc_hits + result.filesystem_cache.zfs_arc_misses;
+        result.filesystem_cache.zfs_arc_hit_percent =
+            accesses > 0 ? 100.0 * result.filesystem_cache.zfs_arc_hits / accesses : 0;
+    }
     if (result.block_io.available)
     {
+        const bool temperature_available = result.block_io.temperature_available;
+        const double temperature_before_celsius = result.block_io.temperature_before_celsius;
+        const double temperature_after_celsius = result.block_io.temperature_after_celsius;
         block_counters_t zero;
         zero.available = true;
         zero.device = result.block_io.device;
@@ -306,6 +476,9 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
             static_cast<uint64_t>(result.logical_read_kib_per_query * 1024.0 * result.query_count);
         result.block_io =
             calculate_block_io_stats(zero, totals, result.elapsed_seconds, result.query_count, logical_bytes);
+        result.block_io.temperature_available = temperature_available;
+        result.block_io.temperature_before_celsius = temperature_before_celsius;
+        result.block_io.temperature_after_celsius = temperature_after_celsius;
     }
 
     auto &v = result.variation;
@@ -344,6 +517,16 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         summarize_metric(selected, [](const search_result_t &r) { return r.block_io.average_queue_depth; });
     v.utilization_percent =
         summarize_metric(selected, [](const search_result_t &r) { return r.block_io.utilization_percent; });
+    v.temperature_before_celsius = summarize_metric(
+        selected, [](const search_result_t &r) { return r.block_io.temperature_before_celsius; });
+    v.temperature_after_celsius = summarize_metric(
+        selected, [](const search_result_t &r) { return r.block_io.temperature_after_celsius; });
+    v.page_cache_resident_before_percent = summarize_metric(
+        selected, [](const search_result_t &r) { return r.filesystem_cache.page_cache_resident_before_percent; });
+    v.page_cache_resident_after_percent = summarize_metric(
+        selected, [](const search_result_t &r) { return r.filesystem_cache.page_cache_resident_after_percent; });
+    v.zfs_arc_hit_percent = summarize_metric(
+        selected, [](const search_result_t &r) { return r.filesystem_cache.zfs_arc_hit_percent; });
     v.starters_diversification =
         summarize_metric(selected, [](const search_result_t &r) { return r.starters_diversification; });
     v.precompute_wall_us =
@@ -904,7 +1087,12 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     // delete MKL buffers from previous runs
     mkl_free_buffers();
 
+    const std::string disk_index_file =
+        artifacts_.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
     block_counters_t block_before = read_block_counters(opts_.iostat_device);
+    filesystem_cache_counters_t filesystem_cache_before;
+    if (opts_.batch_size <= 1)
+        filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
     uint64_t process_cpu_start_ns = process_cpu_time_ns();
     auto s = std::chrono::steady_clock::now();
     pipeline_stats_t pipeline_stats;
@@ -922,6 +1110,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
         // Do not add preparation time to the total time.
         block_before = read_block_counters(opts_.iostat_device);
+        filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
         process_cpu_start_ns = process_cpu_time_ns();
         s = std::chrono::steady_clock::now();
 
@@ -972,6 +1161,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     auto e = std::chrono::steady_clock::now();
     const uint64_t process_cpu_end_ns = process_cpu_time_ns();
     const block_counters_t block_after = read_block_counters(opts_.iostat_device);
+    const filesystem_cache_counters_t filesystem_cache_after =
+        read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
     std::chrono::duration<double> diff = e - s;
 
     search_result_t result;
@@ -1018,6 +1209,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result.logical_read_kib_per_query = query_num_ > 0 ? logical_read_bytes / 1024.0 / query_num_ : 0;
     result.block_io =
         calculate_block_io_stats(block_before, block_after, result.elapsed_seconds, query_num_, logical_read_bytes);
+    result.filesystem_cache = calculate_filesystem_cache_stats(filesystem_cache_before, filesystem_cache_after);
 
     if (calc_recall_)
     {

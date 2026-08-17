@@ -72,6 +72,9 @@ struct search_disk_extra_opts
 
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
+    // Opt-in because mincore() must inspect every page of the disk-index file.
+    // Also records system-wide ZFS demand-data ARC counters when the index is on ZFS.
+    bool filesystem_cache_metrics = false;
 
     // Optional Linux block device (for example "nvme3n1" or
     // "/dev/nvme3n1") whose kernel counters are sampled around each run.
@@ -160,6 +163,28 @@ struct block_io_stats_t
     double physical_read_kib_per_query = 0;
     double logical_read_kib_per_query = 0;
     double read_amplification = 0;
+
+    // Composite NVMe temperature sampled immediately before and after the
+    // timed search. Available through the controller's hwmon interface.
+    bool temperature_available = false;
+    double temperature_before_celsius = 0;
+    double temperature_after_celsius = 0;
+};
+
+struct filesystem_cache_stats_t
+{
+    // Per-file Linux page-cache residency reported by mincore(). This reports
+    // residency, not hit/miss counts.
+    bool page_cache_available = false;
+    double page_cache_resident_before_percent = 0;
+    double page_cache_resident_after_percent = 0;
+
+    // System-wide ZFS demand-data ARC counters. These are only sampled when
+    // the index file is on ZFS and may include activity from other processes.
+    bool zfs_arc_available = false;
+    uint64_t zfs_arc_hits = 0;
+    uint64_t zfs_arc_misses = 0;
+    double zfs_arc_hit_percent = 0;
 };
 
 struct metric_variation_t
@@ -198,6 +223,11 @@ struct run_variation_t
     metric_variation_t average_read_kib;
     metric_variation_t average_queue_depth;
     metric_variation_t utilization_percent;
+    metric_variation_t temperature_before_celsius;
+    metric_variation_t temperature_after_celsius;
+    metric_variation_t page_cache_resident_before_percent;
+    metric_variation_t page_cache_resident_after_percent;
+    metric_variation_t zfs_arc_hit_percent;
     metric_variation_t starters_diversification;
     metric_variation_t precompute_wall_us;
     metric_variation_t producer_blocked_us;
@@ -222,6 +252,7 @@ struct search_result_t
     stage_stats_t stages;
     cpu_stats_t cpu;
     block_io_stats_t block_io;
+    filesystem_cache_stats_t filesystem_cache;
     pipeline_stats_t pipeline;
     run_variation_t variation; // populated by aggregate_run_results()
 };

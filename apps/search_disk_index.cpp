@@ -187,6 +187,18 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 print_variation(Lvec[level], "Device average queue", v.average_queue_depth);
                 print_variation(Lvec[level], "Device utilization (%)", v.utilization_percent);
             }
+            if (ar.block_io.temperature_available)
+            {
+                print_variation(Lvec[level], "NVMe temp before (C)", v.temperature_before_celsius);
+                print_variation(Lvec[level], "NVMe temp after (C)", v.temperature_after_celsius);
+            }
+            if (ar.filesystem_cache.page_cache_available)
+            {
+                print_variation(Lvec[level], "Page cache before (%)", v.page_cache_resident_before_percent);
+                print_variation(Lvec[level], "Page cache after (%)", v.page_cache_resident_after_percent);
+            }
+            if (ar.filesystem_cache.zfs_arc_available)
+                print_variation(Lvec[level], "ZFS ARC hit rate (%)", v.zfs_arc_hit_percent);
             if (ar.starters_diversification >= 0)
                 print_variation(Lvec[level], "Starter diversification", v.starters_diversification);
             if (extra_opts.batch_size > 1)
@@ -244,8 +256,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         diskann::cout << "\nBlock-device diagnostics (device-wide counters; concurrent IO contaminates these values):\n";
         diskann::cout << std::setw(6) << "L" << std::setw(12) << "Device" << std::setw(14) << "Reads/s"
                       << std::setw(16) << "Read MiB/s" << std::setw(14) << "Await ms" << std::setw(14)
-                      << "Req KiB" << std::setw(12) << "Avg QD" << std::setw(12) << "Util %" << std::setw(18)
-                      << "Physical KiB/q" << std::setw(17) << "Logical KiB/q" << std::setw(12) << "Read amp"
+                      << "Req KiB" << std::setw(12) << "Avg QD" << std::setw(12) << "Util %" << std::setw(15)
+                      << "Temp before C" << std::setw(14) << "Temp after C" << std::setw(18) << "Physical KiB/q"
+                      << std::setw(17) << "Logical KiB/q" << std::setw(12) << "Read amp"
                       << std::setw(12) << "Writes" << std::setw(12) << "Discards" << std::endl;
         for (size_t level = 0; level < Lvec.size(); ++level)
         {
@@ -256,10 +269,42 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             diskann::cout << std::setw(6) << Lvec[level] << std::setw(12) << io.device << std::setw(14)
                           << io.reads_per_second << std::setw(16) << io.read_mib_per_second << std::setw(14)
                           << io.read_await_ms << std::setw(14) << io.average_read_kib << std::setw(12)
-                          << io.average_queue_depth << std::setw(12) << io.utilization_percent << std::setw(18)
-                          << io.physical_read_kib_per_query << std::setw(17) << io.logical_read_kib_per_query
-                          << std::setw(12) << io.read_amplification << std::setw(12) << io.writes << std::setw(12)
-                          << io.discards << std::endl;
+                          << io.average_queue_depth << std::setw(12) << io.utilization_percent;
+            if (io.temperature_available)
+                diskann::cout << std::setw(15) << io.temperature_before_celsius << std::setw(14)
+                              << io.temperature_after_celsius;
+            else
+                diskann::cout << std::setw(15) << "n/a" << std::setw(14) << "n/a";
+            diskann::cout << std::setw(18) << io.physical_read_kib_per_query << std::setw(17)
+                          << io.logical_read_kib_per_query << std::setw(12) << io.read_amplification << std::setw(12)
+                          << io.writes << std::setw(12) << io.discards << std::endl;
+        }
+    }
+
+    if (extra_opts.filesystem_cache_metrics)
+    {
+        diskann::cout << "\nFilesystem-cache diagnostics (page residency is per-file; ZFS ARC counters are system-wide):\n";
+        diskann::cout << std::setw(6) << "L" << std::setw(24) << "Page cache before %" << std::setw(23)
+                      << "Page cache after %" << std::setw(18) << "ZFS ARC hits" << std::setw(18)
+                      << "ZFS ARC misses" << std::setw(20) << "ZFS ARC hit %" << std::endl;
+        for (size_t level = 0; level < Lvec.size(); ++level)
+        {
+            const auto &ar = aggregated_results[level];
+            if (ar.query_count == 0)
+                continue;
+            const auto &cache = ar.filesystem_cache;
+            diskann::cout << std::setw(6) << Lvec[level];
+            if (cache.page_cache_available)
+                diskann::cout << std::setw(24) << cache.page_cache_resident_before_percent << std::setw(23)
+                              << cache.page_cache_resident_after_percent;
+            else
+                diskann::cout << std::setw(24) << "n/a" << std::setw(23) << "n/a";
+            if (cache.zfs_arc_available)
+                diskann::cout << std::setw(18) << cache.zfs_arc_hits << std::setw(18) << cache.zfs_arc_misses
+                              << std::setw(20) << cache.zfs_arc_hit_percent;
+            else
+                diskann::cout << std::setw(18) << "n/a" << std::setw(18) << "n/a" << std::setw(20) << "n/a";
+            diskann::cout << std::endl;
         }
     }
 
@@ -363,6 +408,28 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                      &v.read_amplification);
                 emit(Lvec[level], ar, "device_writes", "requests", io.writes);
                 emit(Lvec[level], ar, "device_discards", "requests", io.discards);
+                if (io.temperature_available)
+                {
+                    emit(Lvec[level], ar, "nvme_temperature_before", "degrees_celsius",
+                         io.temperature_before_celsius, &v.temperature_before_celsius);
+                    emit(Lvec[level], ar, "nvme_temperature_after", "degrees_celsius",
+                         io.temperature_after_celsius, &v.temperature_after_celsius);
+                }
+            }
+            const auto &cache = ar.filesystem_cache;
+            if (cache.page_cache_available)
+            {
+                emit(Lvec[level], ar, "index_page_cache_resident_before", "percent",
+                     cache.page_cache_resident_before_percent, &v.page_cache_resident_before_percent);
+                emit(Lvec[level], ar, "index_page_cache_resident_after", "percent",
+                     cache.page_cache_resident_after_percent, &v.page_cache_resident_after_percent);
+            }
+            if (cache.zfs_arc_available)
+            {
+                emit(Lvec[level], ar, "zfs_arc_demand_data_hits", "hits", cache.zfs_arc_hits);
+                emit(Lvec[level], ar, "zfs_arc_demand_data_misses", "misses", cache.zfs_arc_misses);
+                emit(Lvec[level], ar, "zfs_arc_demand_data_hit_rate", "percent", cache.zfs_arc_hit_percent,
+                     &v.zfs_arc_hit_percent);
             }
             if (extra_opts.batch_size > 1)
             {
@@ -506,6 +573,8 @@ int main(int argc, char **argv)
         optional_configs.add_options()("os_page_cache_loading_rate", po::value<double>(&extra_opts.os_page_cache_loading_rate)->default_value(extra_opts.os_page_cache_loading_rate),
                                        "When use_os_page_cache is true, preload a portion of pages before search."
                                        "When this value is 0, drop cache for all pages, when 1 load all pages sequentially.");
+        optional_configs.add_options()("filesystem_cache_metrics", po::bool_switch(&extra_opts.filesystem_cache_metrics)->default_value(false),
+                                       "Measure index-file Linux page-cache residency before/after each run and, on ZFS, system-wide demand-data ARC hits/misses. mincore scans every index page.");
         optional_configs.add_options()("iostat_device", po::value<std::string>(&extra_opts.iostat_device)->default_value(""),
                                        "Linux block device whose /sys/class/block/<device>/stat counters are sampled "
                                        "around each run (for example nvme3n1 or /dev/nvme3n1).");

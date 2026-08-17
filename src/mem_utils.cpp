@@ -16,46 +16,51 @@ namespace diskann{
 
 
 float cached_pages_percentage(const std::string& path){
-    int fd = open(path.c_str(), O_RDONLY);
-    if (fd <= 0)
+    const std::string local_path = ensure_local_path(path);
+    int fd = open(local_path.c_str(), O_RDONLY);
+    if (fd < 0)
     {
-        std::cerr << "Failed to open: "<< path << std::endl;
+        std::cerr << "Failed to open: " << local_path << std::endl;
         return -1;
     }
     struct stat sb;
     if (fstat(fd, &sb) != 0)
     {
-        std::cerr << "Failed to fstat: "<<path << std::endl;
+        std::cerr << "Failed to fstat: " << local_path << std::endl;
         close(fd);
         return -1;
     }
-    size_t fileSize = sb.st_size;
-    void* buf = mmap(NULL, fileSize, PROT_READ, MAP_PRIVATE, fd, 0);
+    const size_t file_size = static_cast<size_t>(sb.st_size);
+    if (file_size == 0)
+    {
+        close(fd);
+        return 0;
+    }
 
+    void* mapping = mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd, 0);
     close(fd);
-
-    auto page_size = sysconf(_SC_PAGESIZE);
-
-    auto page_num = (fileSize+page_size-1)  / page_size;
-
-    std::unique_ptr<unsigned char[]> page_resid(new unsigned char[page_num]);
-    auto ret = mincore(buf, fileSize, page_resid.get());
-    munmap(buf, fileSize);
-
-    if (ret != 0) {
-        std::cerr<<"Failed to mincore, errno="<<std::to_string(errno)<<std::endl;
+    if (mapping == MAP_FAILED)
+    {
+        std::cerr << "Failed to mmap " << local_path << ", errno=" << errno << std::endl;
         return -1;
     }
 
-    int inmem = 0;
-    for (int i=0; i < page_num; ++i) {
-        if (page_resid[i] & 1) {
-            ++inmem;
-        }
-    }
-    std::cerr <<"PAGE SIZE "<< page_size<<", page_num="<<page_num<<", inmem="<<inmem<<", ratio="<<inmem/(float)page_num<<std::endl;
-    return (float)inmem/(float)page_num;
+    const size_t page_size = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const size_t page_num = (file_size + page_size - 1) / page_size;
+    std::unique_ptr<unsigned char[]> page_resid(new unsigned char[page_num]);
+    const int ret = mincore(mapping, file_size, page_resid.get());
+    munmap(mapping, file_size);
 
+    if (ret != 0)
+    {
+        std::cerr << "Failed to mincore " << local_path << ", errno=" << errno << std::endl;
+        return -1;
+    }
+
+    uint64_t resident = 0;
+    for (size_t i = 0; i < page_num; ++i)
+        resident += (page_resid[i] & 1) != 0;
+    return static_cast<float>(resident) / static_cast<float>(page_num);
 }
 
 void drop_page_cache(const std::string& path){
