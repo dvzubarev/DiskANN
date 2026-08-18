@@ -906,7 +906,11 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 #ifdef EXEC_ENV_OLS
     diskann::load_bin<uint8_t>(files, pq_compressed_vectors, this->data, npts_u64, nchunks_u64);
 #else
-    diskann::load_bin<uint8_t>(pq_compressed_vectors, this->data, npts_u64, nchunks_u64);
+    auto compressed_rp = diskann::resolve_storage(pq_compressed_vectors);
+    const std::string local_compressed_path =
+            compressed_rp.backend.ensure_local(compressed_rp.path);
+
+    diskann::load_bin<uint8_t>(local_compressed_path, this->data, npts_u64, nchunks_u64);
 #endif
         this->_num_points = npts_u64;
         this->_n_chunks = nchunks_u64;
