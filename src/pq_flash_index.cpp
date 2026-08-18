@@ -1364,7 +1364,18 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     diskann::cout << ", max node len (bytes): " << _max_node_len;
     diskann::cout << ", max node degree: " << _max_degree << std::endl;
 
-    auto idx2block_path = this->_disk_index_file + "_idx2block_map.ibin";
+    // Block mappings are produced by the independent ASSIGN_POINTS_TO_BLOCKS
+    // stage, so they need not be colocated with the disk index.
+    const std::string blocks_mapping_prefix = _artifacts.resolve(Artifact::assign_points_to_blocks);
+    auto idx2block_path = blocks_mapping_prefix + "_idx2block_map.ibin";
+    auto block2idx_path = blocks_mapping_prefix + "_block2idx_map.ibin";
+    if (!file_exists(idx2block_path))
+    {
+        // Compatibility with indexes produced before block assignment became
+        // a separate stage.
+        idx2block_path = this->_disk_index_file + "_idx2block_map.ibin";
+        block2idx_path = this->_disk_index_file + "_block2idx_map.ibin";
+    }
     if (file_exists(idx2block_path)){
         size_t map_num_points, map_dim;
         uint32_t* pd;
@@ -1375,7 +1386,6 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
             throw ANNException("Map num points does not equal to total points",
                                -1, __FUNCSIG__, __FILE__, __LINE__);
 
-        auto block2idx_path = this->_disk_index_file + "_block2idx_map.ibin";
         size_t temp_blocks_n, nnodes_per_block;
         uint32_t* bd;
         load_bin<uint32_t>(block2idx_path, bd, temp_blocks_n, nnodes_per_block);

@@ -21,6 +21,7 @@ enum DiskannBuildWorkMode : uint32_t
     WM_PARTITION_INIT = 64,
     WM_PARTITION_BUILD_INDEX = 128,
     WM_PARTITION_MERGE = 256,
+    WM_ASSIGN_POINTS_TO_BLOCKS = 512,
 };
 inline bool work_mode_contain_training(DiskannBuildWorkMode wm){
     return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS;

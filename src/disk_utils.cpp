@@ -1729,6 +1729,9 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     // The mem index is produced by partition_merge (partitioned) or build_graph (non-partitioned).
     std::string mem_index_path = artifacts.resolve_mem_index();
     std::string disk_index_path = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
+    std::string blocks_mapping_prefix = artifacts.resolve(Artifact::assign_points_to_blocks);
+    std::string idx2block_mapping_path = blocks_mapping_prefix + "_idx2block_map.ibin";
+    std::string block2idx_mapping_path = blocks_mapping_prefix + "_block2idx_map.ibin";
     std::string medoids_path = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
     std::string centroids_path = artifacts.resolve(Artifact::partition_merge) + "_centroids.bin";
     std::string center_vecs_path = artifacts.resolve(Artifact::train_starters) + "_starters.bin";
@@ -1935,42 +1938,64 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
 
     timer.reset();
 
+    auto points_per_layout_block = [&]() -> size_t {
+        if (!extra_opts.separate_graph_vector_data)
+            return calc_nodes_per_block<T>(R, data_file.dim);
 
+        mmaped_graph_t layout_graph(mem_index_path, data_file.num_points);
+        const uint64_t record_bytes =
+            (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
+        if (record_bytes > extra_opts.block_size)
+            throw ANNException("Graph record does not fit in --block_size", -1);
+        return extra_opts.block_size / record_bytes;
+    };
+
+    if ((extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS) && extra_opts.block_assigning_algo != "none")
+    {
+        blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(
+            data_file, center_vecs_path, mem_index_path, diskann::Metric::L2,
+            points_per_layout_block(), extra_opts);
+        blocks_mapping.validate();
+        save_bin(idx2block_mapping_path, blocks_mapping.idx2block_.data(),
+                 blocks_mapping.idx2block_.size(), 1);
+        save_bin(block2idx_mapping_path, blocks_mapping.block2idx_.data(),
+                 blocks_mapping.num_blocks(), blocks_mapping.points_per_block_);
+        diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
+    }
+
+    timer.reset();
 
     if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
+        std::unique_ptr<blocks_mapping_t> blocks_mapping;
+        if (extra_opts.block_assigning_algo != "none")
+        {
+            const size_t points_per_block = points_per_layout_block();
+            blocks_mapping = std::make_unique<blocks_mapping_t>(data_file.num_points, points_per_block);
+
+            std::unique_ptr<uint32_t[]> idx2block;
+            std::unique_ptr<uint32_t[]> block2idx;
+            size_t idx_rows = 0, idx_cols = 0, block_rows = 0, block_cols = 0;
+            load_bin<uint32_t>(idx2block_mapping_path, idx2block, idx_rows, idx_cols);
+            load_bin<uint32_t>(block2idx_mapping_path, block2idx, block_rows, block_cols);
+            if (idx_rows != data_file.num_points || idx_cols != 1 ||
+                block_rows != blocks_mapping->num_blocks() || block_cols != points_per_block)
+                throw ANNException("Block mapping dimensions do not match the requested disk layout", -1);
+            blocks_mapping->idx2block_.assign(idx2block.get(), idx2block.get() + idx_rows);
+            blocks_mapping->block2idx_.assign(block2idx.get(), block2idx.get() + block_rows * block_cols);
+            blocks_mapping->validate();
+        }
+
         if (extra_opts.separate_graph_vector_data)
         {
             if (use_disk_pq || reorder_data || use_filters)
                 throw ANNException("--separate_graph_vector_data requires an unfiltered index without disk PQ or reorder data", -1);
-            mmaped_graph_t layout_graph(mem_index_path, data_file.num_points);
-            const uint64_t record_bytes = (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
-            if (record_bytes > extra_opts.block_size)
-                throw ANNException("Graph record does not fit in --block_size", -1);
-            const size_t graph_nodes_per_block = extra_opts.block_size / record_bytes;
-            if (extra_opts.block_assigning_algo != "none")
-            {
-                blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(data_file, center_vecs_path,
-                    mem_index_path, diskann::Metric::L2, graph_nodes_per_block, extra_opts);
-                diskann::cout << timer.elapsed_seconds_for_step("assigning points to graph blocks") << std::endl;
-                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                                               extra_opts.vector_block_size, &blocks_mapping);
-            }
-            else
-            {
-                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                                               extra_opts.vector_block_size);
-            }
+            create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
+                                           extra_opts.vector_block_size, blocks_mapping.get());
         }
         else if (!use_disk_pq)
         {
-            if (extra_opts.block_assigning_algo != "none"){
-                blocks_mapping_t blocks_mapping = assign_points_to_blocks<T>(data_file, center_vecs_path,
-                                                                             mem_index_path,
-                                                                             diskann::Metric::L2,
-                                                                             calc_nodes_per_block<T>(R, data_file.dim), extra_opts);
-                diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
-
-                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path,  blocks_mapping);
+            if (blocks_mapping){
+                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, *blocks_mapping);
             }else{
                 diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "");
             }

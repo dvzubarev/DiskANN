@@ -766,7 +766,7 @@ int main(int argc, char **argv)
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
                                        "Artifacts: train_codec, encode_base, create_disc_layout, "
-                                       "train_starters, assign_starters. "
+                                       "assign_points_to_blocks, train_starters, assign_starters. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("result_path", po::value<std::string>(&result_path_prefix)->required(),
                                        program_options_utils::RESULT_PATH_DESCRIPTION);
