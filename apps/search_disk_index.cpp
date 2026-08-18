@@ -53,6 +53,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
 
     std::vector<std::vector<search_result_t>> all_results;
     bool warmup_complete = !extra_opts.warmup;
+    bool zfs_metadata_warmup_complete = !extra_opts.zfs_metadata_warmup;
     for (int run_num = 0; run_num < extra_opts.runs_cnt; ++run_num)
     {
         std::vector<search_result_t> run_results(Lvec.size());
@@ -63,6 +64,14 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             if (!extra_opts.warmup || !warmup_complete)
                 prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index",
                                          extra_opts);
+
+            // This method unpacks FAISS codes first; that large persistent
+            // allocation would otherwise evict the metadata immediately.
+            if (!zfs_metadata_warmup_complete)
+            {
+                searcher.warmup_zfs_metadata();
+                zfs_metadata_warmup_complete = true;
+            }
 
             uint32_t L = Lvec[test_id];
             uint32_t SL = 0;
@@ -181,6 +190,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("starters_topk", extra_opts.starters_topk);
                 add("starters_degree", extra_opts.starters_degree);
                 add("warmup_enabled", extra_opts.warmup);
+                add("zfs_metadata_warmup_enabled", extra_opts.zfs_metadata_warmup);
                 add("os_page_cache_enabled", extra_opts.use_os_page_cache);
                 add("reorder_data_enabled", use_reorder_data);
                 add("filtered_search", !query_filters.empty());
@@ -730,6 +740,8 @@ int main(int argc, char **argv)
                                        "min - select the run with minimal QPS.");
         optional_configs.add_options()("warmup", po::bool_switch(&extra_opts.warmup)->default_value(false),
                                        "Warm up a deterministic strided query subset before measured runs.");
+        optional_configs.add_options()("zfs_metadata_warmup", po::bool_switch(&extra_opts.zfs_metadata_warmup)->default_value(false),
+                                       "Warm the ZFS ARC with disk-index indirect blocks, after unpacking FAISS codes, without reading index data blocks.");
         optional_configs.add_options()("warmup_seconds", po::value<double>(&extra_opts.warmup_seconds)->default_value(extra_opts.warmup_seconds),
                                        "Minimum warm-up elapsed time in seconds.");
         optional_configs.add_options()("warmup_min_queries", po::value<uint64_t>(&extra_opts.warmup_min_queries)->default_value(extra_opts.warmup_min_queries),

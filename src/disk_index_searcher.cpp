@@ -27,6 +27,7 @@
 #include <mkl.h>
 
 #include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -41,7 +42,10 @@
 #include <thread>
 
 #ifndef _WINDOWS
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/vfs.h>
+#include <unistd.h>
 #endif
 
 // ===========================================================================
@@ -147,14 +151,29 @@ bool index_is_on_zfs(const std::string &path)
 #endif
 }
 
-bool read_zfs_arc_counters(uint64_t &hits, uint64_t &misses)
+struct zfs_arc_snapshot_t
 {
+    bool available = false;
+    uint64_t size = 0;
+    uint64_t target_size = 0;
+    uint64_t max_size = 0;
+    uint64_t metadata_size = 0;
+    uint64_t demand_data_hits = 0;
+    uint64_t demand_data_misses = 0;
+    uint64_t demand_metadata_hits = 0;
+    uint64_t demand_metadata_misses = 0;
+};
+
+zfs_arc_snapshot_t read_zfs_arc_snapshot()
+{
+    zfs_arc_snapshot_t snapshot;
 #ifndef _WINDOWS
     std::ifstream input("/proc/spl/kstat/zfs/arcstats");
     if (!input)
-        return false;
+        return snapshot;
+
+    bool found_data_hits = false, found_data_misses = false;
     std::string line;
-    bool found_hits = false, found_misses = false;
     while (std::getline(input, line))
     {
         std::istringstream fields(line);
@@ -162,23 +181,40 @@ bool read_zfs_arc_counters(uint64_t &hits, uint64_t &misses)
         uint64_t type = 0, value = 0;
         if (!(fields >> name >> type >> value))
             continue;
-        if (name == "demand_data_hits")
+        if (name == "size")
+            snapshot.size = value;
+        else if (name == "c")
+            snapshot.target_size = value;
+        else if (name == "c_max")
+            snapshot.max_size = value;
+        else if (name == "metadata_size")
+            snapshot.metadata_size = value;
+        else if (name == "demand_data_hits")
         {
-            hits = value;
-            found_hits = true;
+            snapshot.demand_data_hits = value;
+            found_data_hits = true;
         }
         else if (name == "demand_data_misses")
         {
-            misses = value;
-            found_misses = true;
+            snapshot.demand_data_misses = value;
+            found_data_misses = true;
         }
+        else if (name == "demand_metadata_hits")
+            snapshot.demand_metadata_hits = value;
+        else if (name == "demand_metadata_misses")
+            snapshot.demand_metadata_misses = value;
     }
-    return found_hits && found_misses;
-#else
-    (void)hits;
-    (void)misses;
-    return false;
+    snapshot.available = found_data_hits && found_data_misses;
 #endif
+    return snapshot;
+}
+
+bool read_zfs_arc_counters(uint64_t &hits, uint64_t &misses)
+{
+    const zfs_arc_snapshot_t snapshot = read_zfs_arc_snapshot();
+    hits = snapshot.demand_data_hits;
+    misses = snapshot.demand_data_misses;
+    return snapshot.available;
 }
 
 filesystem_cache_counters_t read_filesystem_cache_counters(const std::string &index_file, bool enabled)
@@ -1370,6 +1406,105 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result.starters_diversification = diskann::get_starters_diversification(stats.get(), query_num_);
 
     return result;
+}
+
+template <typename T, typename CT, typename LabelT>
+void DiskIndexSearcher<T, CT, LabelT>::warmup_zfs_metadata()
+{
+    // This allocation can consume tens of GiB and force ARC reclamation, so it
+    // must precede the metadata traversal. Later calls from search()/warmup()
+    // are harmless because unpack_faiss_codes() retains the unpacked storage.
+    if (opts_.batch_size > 1 && opts_.unpack_faiss_codes)
+        flash_index_->unpack_faiss_codes();
+
+    const std::string index_file =
+        artifacts_.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
+    if (!index_is_on_zfs(index_file))
+        throw std::runtime_error("--zfs_metadata_warmup requires the disk-index file to be on ZFS: " + index_file);
+
+#if !defined(_WINDOWS) && defined(SEEK_DATA) && defined(SEEK_HOLE)
+    const zfs_arc_snapshot_t before = read_zfs_arc_snapshot();
+    auto print_arc = [](const char *when, const zfs_arc_snapshot_t &arc)
+    {
+        if (!arc.available)
+        {
+            diskann::cout << "ZFS ARC " << when << ": metrics unavailable" << std::endl;
+            return;
+        }
+        constexpr double gib = 1024.0 * 1024.0 * 1024.0;
+        diskann::cout << "ZFS ARC " << when << ": size=" << arc.size / gib << " GiB, metadata="
+                      << arc.metadata_size / gib << " GiB, target=" << arc.target_size / gib
+                      << " GiB, max=" << arc.max_size / gib << " GiB, demand-metadata hits="
+                      << arc.demand_metadata_hits << ", misses=" << arc.demand_metadata_misses << std::endl;
+    };
+    print_arc("before metadata warm-up", before);
+
+    const std::string local_path = diskann::ensure_local_path(index_file);
+    const int fd = ::open(local_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        throw std::runtime_error("Cannot open ZFS index for metadata warm-up: " + local_path + ": " +
+                                 std::strerror(errno));
+
+    struct stat st{};
+    if (::fstat(fd, &st) != 0)
+    {
+        const std::string error = std::strerror(errno);
+        ::close(fd);
+        throw std::runtime_error("Cannot stat ZFS index for metadata warm-up: " + local_path + ": " + error);
+    }
+
+    const auto started = std::chrono::steady_clock::now();
+    off_t offset = 0;
+    while (offset < st.st_size)
+    {
+        // On ZFS SEEK_HOLE walks block pointers (and therefore reads indirect
+        // blocks) but never reads the level-0 data blocks. For a dense file,
+        // this single call traverses the complete tree to EOF.
+        errno = 0;
+        const off_t hole = ::lseek(fd, offset, SEEK_HOLE);
+        if (hole < 0)
+        {
+            const std::string error = std::strerror(errno);
+            ::close(fd);
+            throw std::runtime_error("SEEK_HOLE failed during ZFS metadata warm-up: " + error);
+        }
+        if (hole >= st.st_size)
+            break;
+
+        errno = 0;
+        const off_t data = ::lseek(fd, hole, SEEK_DATA);
+        if (data < 0)
+        {
+            if (errno == ENXIO) // no data after the final hole
+                break;
+            const std::string error = std::strerror(errno);
+            ::close(fd);
+            throw std::runtime_error("SEEK_DATA failed during ZFS metadata warm-up: " + error);
+        }
+        if (data <= offset)
+        {
+            ::close(fd);
+            throw std::runtime_error("ZFS metadata warm-up made no progress while traversing " + local_path);
+        }
+        offset = data;
+    }
+    ::close(fd);
+
+    const double elapsed =
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    const zfs_arc_snapshot_t after = read_zfs_arc_snapshot();
+    print_arc("after metadata warm-up", after);
+    diskann::cout << "ZFS metadata warm-up complete in " << elapsed << " s";
+    if (before.available && after.available)
+    {
+        diskann::cout << "; demand-metadata delta: hits="
+                      << counter_delta(after.demand_metadata_hits, before.demand_metadata_hits)
+                      << ", misses=" << counter_delta(after.demand_metadata_misses, before.demand_metadata_misses);
+    }
+    diskann::cout << std::endl;
+#else
+    throw std::runtime_error("--zfs_metadata_warmup requires Linux SEEK_DATA/SEEK_HOLE support");
+#endif
 }
 
 template <typename T, typename CT, typename LabelT>

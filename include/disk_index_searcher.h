@@ -54,6 +54,9 @@ struct search_disk_extra_opts
     // Optional steady-state warm-up. A deterministic strided subset is
     // repeated until both the duration and query-count requirements are met.
     bool warmup = false;
+    // Traverse the ZFS block-pointer tree for the disk-index file with
+    // SEEK_DATA/SEEK_HOLE. This warms indirect blocks without reading L0 data.
+    bool zfs_metadata_warmup = false;
     double warmup_seconds = 5.0;
     uint64_t warmup_min_queries = 300;
     double warmup_query_fraction = 0.001;
@@ -386,6 +389,11 @@ class DiskIndexSearcher
     /// Exercise deterministic, evenly spaced queries without recording them.
     void warmup(uint32_t recall_at, uint32_t L, uint32_t SL, uint32_t beamwidth, bool use_reorder_data,
                 const std::vector<std::string> &query_filters);
+
+    /// Populate the kernel ZFS ARC with this index file's indirect blocks.
+    /// FAISS codes are unpacked first when requested, so their allocation
+    /// cannot immediately evict the warmed metadata.
+    void warmup_zfs_metadata();
 
     size_t query_num() const;
     size_t query_dim() const;
