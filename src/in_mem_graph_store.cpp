@@ -221,7 +221,7 @@ int InMemGraphStore::save_graph(const std::string &index_path_prefix, const size
 
     const uint64_t zero_size_header = 0;
     pwriter->write((char *)&zero_size_header, sizeof(uint64_t));
-    pwriter->write((char *)&_max_observed_degree, sizeof(uint32_t));
+    pwriter->write((char *)&max_degree, sizeof(uint32_t));
     uint32_t ep_u32 = start;
     pwriter->write((char *)&ep_u32, sizeof(uint32_t));
     pwriter->write((char *)&num_frozen_points, sizeof(size_t));
