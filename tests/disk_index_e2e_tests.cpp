@@ -769,7 +769,7 @@ struct SearchConfig
     uint32_t starters_topk = 0;     ///< starter vectors top-k
     std::string async_vector_candidate_policy = "expanded_only";
     uint32_t async_io_queue_depth = 32;
-    uint32_t async_vector_max_inflight = 2;
+    bool async_monolithic_io = false;
 };
 
 /// Per-L search measurement.
@@ -831,7 +831,7 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
     extra_opts.enable_starters = true;
     extra_opts.async_vector_candidate_policy = cfg.async_vector_candidate_policy;
     extra_opts.async_io_queue_depth = cfg.async_io_queue_depth;
-    extra_opts.async_vector_max_inflight = cfg.async_vector_max_inflight;
+    extra_opts.async_monolithic_io = cfg.async_monolithic_io;
 
     using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
     Searcher searcher(diskann::Metric::L2, artifacts, cfg.num_threads, cfg.num_nodes_to_cache,
@@ -1154,7 +1154,6 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
     scfg.beamwidth = 2;
     scfg.num_threads = 2;
     scfg.async_io_queue_depth = 16;
-    scfg.async_vector_max_inflight = 2;
     scfg.async_vector_candidate_policy = "expanded_only";
 
     try
@@ -1165,7 +1164,6 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
         for (const auto &m : expanded.measurements)
         {
             BOOST_TEST(m.max_vector_inflight > 0u);
-            BOOST_TEST(m.max_vector_inflight < scfg.async_io_queue_depth);
             BOOST_TEST(m.graph_ios > 0u);
             BOOST_TEST(m.vector_ios > 0u);
             BOOST_TEST(m.async_scheduler.graph_requests == m.graph_ios);
@@ -1177,30 +1175,33 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
                                [](const SearchMeasurement &m) { return m.graph_hops_with_vector_inflight > 0; }),
                    "vector reads never overlapped graph traversal");
 
-        // graph_block_all changes only the exact-rerank candidate set. The
-        // compressed-distance traversal must remain byte-for-byte equivalent.
+        // graph_block_all adds exact-rerank candidates from fetched graph blocks.
+        // Graph and vector reads share a completion-driven I/O queue, so the
+        // additional vector reads can change graph completion order. Validate
+        // search quality independently: traversal counters are not deterministic
+        // across policies (or even across repeated searches).
         SearchConfig all_cfg = scfg;
         all_cfg.async_vector_candidate_policy = "graph_block_all";
         const SearchResult all = run_search(artifacts, all_cfg);
         BOOST_REQUIRE_EQUAL(all.measurements.size(), expanded.measurements.size());
+        check_recall(all, /*min_first=*/80.0, /*min_last=*/99.0);
         for (size_t i = 0; i < expanded.measurements.size(); ++i)
         {
-            BOOST_TEST(all.measurements[i].graph_hops == expanded.measurements[i].graph_hops);
-            BOOST_TEST(all.measurements[i].graph_ios == expanded.measurements[i].graph_ios);
-            BOOST_TEST(all.measurements[i].distance_comparisons == expanded.measurements[i].distance_comparisons);
-            BOOST_TEST(all.measurements[i].recall + 1e-9 >= expanded.measurements[i].recall);
+            BOOST_TEST(all.measurements[i].L == expanded.measurements[i].L);
+            BOOST_TEST(all.measurements[i].graph_hops > 0u);
+            BOOST_TEST(all.measurements[i].graph_ios > 0u);
+            BOOST_TEST(all.measurements[i].distance_comparisons > 0u);
         }
 
-        // A queue depth of four and vector cap of one are intentionally unlike
-        // defaults. A second index instance proves the normal (batch_size=1)
-        // CLI path propagates these settings into PriorityIoService.
+        // A queue depth of four is intentionally unlike the default. A second
+        // index instance proves the normal (batch_size=1) CLI path propagates
+        // this setting into each worker I/O context.
         SearchConfig constrained_cfg = scfg;
         constrained_cfg.Lvec = {32};
         constrained_cfg.async_io_queue_depth = 4;
-        constrained_cfg.async_vector_max_inflight = 1;
         const SearchResult constrained = run_search(artifacts, constrained_cfg);
         BOOST_REQUIRE_EQUAL(constrained.measurements.size(), 1u);
-        BOOST_TEST(constrained.measurements.front().max_vector_inflight <= 1u);
+        BOOST_TEST(constrained.measurements.front().max_vector_inflight > 0u);
         BOOST_TEST(constrained.measurements.front().ids == expanded.measurements.back().ids,
                    "scheduler settings changed exact search results");
         BOOST_REQUIRE_EQUAL(constrained.measurements.front().dists.size(), expanded.measurements.back().dists.size());
@@ -1222,6 +1223,18 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
         BOOST_REQUIRE_EQUAL(legacy.measurements.front().dists.size(), expanded.measurements.back().dists.size());
         for (size_t i = 0; i < legacy.measurements.front().dists.size(); ++i)
             BOOST_TEST(legacy.measurements.front().dists[i] == expanded.measurements.back().dists[i],
+                       boost::test_tools::tolerance(1e-6f));
+
+        SearchConfig async_legacy_cfg = constrained_cfg;
+        async_legacy_cfg.async_monolithic_io = true;
+        const SearchResult async_legacy = run_search(legacy_artifacts, async_legacy_cfg);
+        BOOST_REQUIRE_EQUAL(async_legacy.measurements.size(), 1u);
+        BOOST_TEST(async_legacy.measurements.front().graph_ios > 0u);
+        BOOST_TEST(async_legacy.measurements.front().ids == legacy.measurements.front().ids,
+                   "completion-driven combined traversal changed exact results");
+        BOOST_REQUIRE_EQUAL(async_legacy.measurements.front().dists.size(), legacy.measurements.front().dists.size());
+        for (size_t i = 0; i < async_legacy.measurements.front().dists.size(); ++i)
+            BOOST_TEST(async_legacy.measurements.front().dists[i] == legacy.measurements.front().dists[i],
                        boost::test_tools::tolerance(1e-6f));
     }
     catch (const std::exception &error)

@@ -157,6 +157,9 @@ template <typename T> void SSDQueryScratch<T>::reset()
     retset.clear();
     full_starters_queue.clear();
     full_retset.clear();
+    _next_vector_io_slot = 0;
+    for (auto &slot : _graph_io_slots)
+        slot.in_use = false;
 
 }
 
@@ -180,11 +183,69 @@ template <typename T> SSDQueryScratch<T>::SSDQueryScratch(size_t aligned_dim, si
 
 template <typename T> SSDQueryScratch<T>::~SSDQueryScratch()
 {
+    for (auto &slot : _vector_io_slots)
+        if (slot.data != nullptr)
+            diskann::aligned_free(slot.data);
+    for (auto &slot : _graph_io_slots)
+        if (slot.data != nullptr)
+            diskann::aligned_free(slot.data);
     diskann::aligned_free((void *)coord_scratch);
     diskann::aligned_free((void *)sector_scratch);
     diskann::aligned_free((void *)this->_aligned_query_T);
 
     delete this->_pq_scratch;
+}
+
+template <typename T> void *SSDQueryScratch<T>::acquire_vector_io_buffer(size_t size, size_t alignment)
+{
+    if (_next_vector_io_slot == _vector_io_slots.size())
+        _vector_io_slots.emplace_back();
+
+    IoSlot &slot = _vector_io_slots[_next_vector_io_slot++];
+    if (slot.capacity < size || slot.alignment < alignment)
+    {
+        if (slot.data != nullptr)
+            diskann::aligned_free(slot.data);
+        slot.data = nullptr;
+        slot.capacity = 0;
+        slot.alignment = 0;
+        diskann::alloc_aligned(&slot.data, size, alignment);
+        slot.capacity = size;
+        slot.alignment = alignment;
+    }
+    return slot.data;
+}
+
+template <typename T>
+typename SSDQueryScratch<T>::GraphIoBuffer SSDQueryScratch<T>::acquire_graph_io_buffer(size_t size, size_t alignment)
+{
+    size_t slot_index = 0;
+    while (slot_index < _graph_io_slots.size() && _graph_io_slots[slot_index].in_use)
+        ++slot_index;
+    if (slot_index == _graph_io_slots.size())
+        _graph_io_slots.emplace_back();
+
+    IoSlot &slot = _graph_io_slots[slot_index];
+    if (slot.capacity < size || slot.alignment < alignment)
+    {
+        if (slot.data != nullptr)
+            diskann::aligned_free(slot.data);
+        slot.data = nullptr;
+        slot.capacity = 0;
+        slot.alignment = 0;
+        diskann::alloc_aligned(&slot.data, size, alignment);
+        slot.capacity = size;
+        slot.alignment = alignment;
+    }
+    slot.in_use = true;
+    return {slot.data, slot_index};
+}
+
+template <typename T> void SSDQueryScratch<T>::release_graph_io_buffer(size_t slot_index)
+{
+    if (slot_index >= _graph_io_slots.size() || !_graph_io_slots[slot_index].in_use)
+        throw std::logic_error("invalid graph I/O buffer release");
+    _graph_io_slots[slot_index].in_use = false;
 }
 
 template <typename T> BasicScrath<T>::BasicScrath(size_t aligned_dim)

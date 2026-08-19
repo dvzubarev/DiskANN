@@ -25,11 +25,9 @@ struct ReadCallMetrics
     std::vector<uint32_t> request_counts;
     std::vector<float> completion_us;
 
-    // Request-level scheduler timing for the separate io_uring path. These
-    // vectors are populated only when per-run CSV instrumentation is enabled.
-    std::vector<float> async_graph_queue_delay_us;
+    // Request-level io_uring timing for the asynchronous paths. These vectors
+    // are populated only when per-run CSV instrumentation is enabled.
     std::vector<float> async_graph_service_us;
-    std::vector<float> async_vector_queue_delay_us;
     std::vector<float> async_vector_service_us;
 };
 
@@ -52,19 +50,13 @@ struct QueryStats
     float full_vector_distance_us = 0;
 
     unsigned graph_ios = 0;
-    uint64_t graph_read_bytes = 0;
     unsigned vector_ios = 0;
-    uint64_t vector_read_bytes = 0;
     unsigned vector_blocks_coalesced = 0;
-    float vector_submit_us = 0;
     float vector_final_wait_us = 0;
-    float vector_rerank_us = 0;
     unsigned vector_candidates = 0;
     unsigned max_vector_inflight = 0;
     unsigned graph_hops_with_vector_inflight = 0;
-    float graph_queue_delay_us = 0;
     float graph_service_us = 0;
-    float vector_queue_delay_us = 0;
     float vector_service_us = 0;
 
     unsigned n_4k = 0;         // # of 4kB reads

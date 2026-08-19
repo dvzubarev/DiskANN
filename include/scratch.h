@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstddef>
 #include <vector>
 
 #include <faiss/IndexFlatCodes.h>
@@ -17,6 +18,9 @@
 #include "neighbor.h"
 #include "defaults.h"
 #include "concurrent_queue.h"
+#ifndef _WINDOWS
+#include "worker_io_context.h"
+#endif
 
 namespace diskann
 {
@@ -182,7 +186,31 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
     SSDQueryScratch(size_t aligned_dim, size_t visited_reserve);
     ~SSDQueryScratch();
 
+    struct GraphIoBuffer
+    {
+        void *data = nullptr;
+        size_t slot = 0;
+    };
+
+    // Vector buffers live for the query because exact reranking happens after
+    // traversal. Graph buffers are released immediately after a graph CQE is
+    // consumed and are therefore bounded by the graph beam width.
+    void *acquire_vector_io_buffer(size_t size, size_t alignment);
+    GraphIoBuffer acquire_graph_io_buffer(size_t size, size_t alignment);
+    void release_graph_io_buffer(size_t slot);
     void reset();
+
+  private:
+    struct IoSlot
+    {
+        void *data = nullptr;
+        size_t capacity = 0;
+        size_t alignment = 0;
+        bool in_use = false;
+    };
+    std::vector<IoSlot> _vector_io_slots;
+    std::vector<IoSlot> _graph_io_slots;
+    size_t _next_vector_io_slot = 0;
 };
 
 template <typename T> class BasicScrath : public AbstractScratch<T>
@@ -202,6 +230,9 @@ template <typename T, typename CT=T> class SSDThreadData
     cache_t<T> cache;
     std::unique_ptr<faiss::FlatCodesDistanceComputer> faiss_dist_comp;
     IOContext ctx;
+#ifndef _WINDOWS
+    WorkerIoContext async_io;
+#endif
 
     SSDThreadData(size_t aligned_dim, size_t aligned_compressed_dim,
                   uint32_t degree,

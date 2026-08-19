@@ -75,7 +75,7 @@ struct search_disk_extra_opts
 
     std::string async_vector_candidate_policy = "expanded_only";
     uint32_t async_io_queue_depth = 128;
-    uint32_t async_vector_max_inflight = 8;
+    bool async_monolithic_io = false;
 
     bool use_os_page_cache = false;
     double os_page_cache_loading_rate = 0.5;
@@ -141,7 +141,8 @@ struct stage_stats_t
     double distance_compute_work_us = 0;
     double graph_io_wait_work_us = 0;
     double full_vector_distance_work_us = 0;
-    double uninstrumented_work_us = 0;
+    // Remaining query work, including stages too small to instrument separately.
+    double other_work_us = 0;
 };
 
 struct cpu_stats_t
@@ -242,13 +243,12 @@ struct async_scheduler_stats_t
 {
     uint64_t graph_requests = 0;
     uint64_t vector_requests = 0;
-    double graph_queue_delay_us_total = 0;
+    uint64_t vector_candidates = 0;
+    uint64_t vector_blocks_coalesced = 0;
+    double vector_final_wait_us_total = 0;
     double graph_service_us_total = 0;
-    double vector_queue_delay_us_total = 0;
     double vector_service_us_total = 0;
-    distribution_stats_t graph_queue_delay_us;
     distribution_stats_t graph_service_us;
-    distribution_stats_t vector_queue_delay_us;
     distribution_stats_t vector_service_us;
 };
 
@@ -276,7 +276,7 @@ struct run_variation_t
     metric_variation_t distance_compute_work_us;
     metric_variation_t graph_io_wait_work_us;
     metric_variation_t full_vector_distance_work_us;
-    metric_variation_t uninstrumented_work_us;
+    metric_variation_t other_work_us;
     metric_variation_t logical_read_kib_per_query;
     metric_variation_t process_cpu_seconds;
     metric_variation_t cpu_us_per_query;

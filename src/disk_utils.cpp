@@ -1229,16 +1229,14 @@ void create_separate_disk_layout(const fbin_file_t &data_file, const std::string
     metadata.vector_file_size = vector_file_size;
 
     const std::string vector_file = separate_vector_path(graph_file);
-    const std::string graph_tmp = graph_file + ".separate.tmp";
-    const std::string vector_tmp = vector_file + ".separate.tmp";
-    const std::string pos_tmp = separate_position_map_path(graph_file) + ".tmp";
-    const std::string id_tmp = separate_id_map_path(graph_file) + ".tmp";
-    const std::string vector_pos_tmp = separate_vector_position_map_path(graph_file) + ".tmp";
-    const std::string vector_id_tmp = separate_vector_id_map_path(graph_file) + ".tmp";
+    const std::string position_map_file = separate_position_map_path(graph_file);
+    const std::string id_map_file = separate_id_map_path(graph_file);
+    const std::string vector_position_map_file = separate_vector_position_map_path(graph_file);
+    const std::string vector_id_map_file = separate_vector_id_map_path(graph_file);
     try
     {
-        auto graph_writer = open_writer(graph_tmp, graph_file_size);
-        auto vector_writer = open_writer(vector_tmp, vector_file_size);
+        auto graph_writer = open_writer(graph_file, graph_file_size);
+        auto vector_writer = open_writer(vector_file, vector_file_size);
         write_separate_metadata_block(*graph_writer, metadata, graph_block_size);
         write_separate_metadata_block(*vector_writer, metadata, vector_block_size);
 
@@ -1315,41 +1313,28 @@ void create_separate_disk_layout(const fbin_file_t &data_file, const std::string
                 vector_writer->write(padded_vector.data(), padded_vector.size());
             }
         }
-        finalize_writer(graph_tmp, graph_writer);
-        finalize_writer(vector_tmp, vector_writer);
+        finalize_writer(graph_file, graph_writer);
+        finalize_writer(vector_file, vector_writer);
 
         if (graph_block_mapping)
         {
-            save_bin(pos_tmp, graph_position_by_id.data(), point_count, 1);
-            save_bin(id_tmp, graph_id_by_position.data(), point_count, 1);
-            rename_file(pos_tmp, separate_position_map_path(graph_file));
-            rename_file(id_tmp, separate_id_map_path(graph_file));
+            save_bin(position_map_file, graph_position_by_id.data(), point_count, 1);
+            save_bin(id_map_file, graph_id_by_position.data(), point_count, 1);
             if (vector_block_mapping)
             {
-                save_bin(vector_pos_tmp, vector_position_by_id.data(), point_count, 1);
-                save_bin(vector_id_tmp, vector_id_by_position.data(), point_count, 1);
-                rename_file(vector_pos_tmp, separate_vector_position_map_path(graph_file));
-                rename_file(vector_id_tmp, separate_vector_id_map_path(graph_file));
+                save_bin(vector_position_map_file, vector_position_by_id.data(), point_count, 1);
+                save_bin(vector_id_map_file, vector_id_by_position.data(), point_count, 1);
             }
         }
-        rename_file(vector_tmp, vector_file); // publish mandatory data first
-        rename_file(graph_tmp, graph_file);   // graph metadata is the manifest
     }
     catch (...)
     {
-        delete_file(graph_tmp); delete_file(vector_tmp); delete_file(pos_tmp); delete_file(id_tmp);
-        delete_file(vector_pos_tmp); delete_file(vector_id_tmp);
-        // Graph metadata is the manifest. If it was not published, remove any
-        // primary data/maps that may have been renamed immediately before a
-        // publication failure.
-        if (!file_exists(graph_file))
-        {
-            delete_file(vector_file);
-            delete_file(separate_position_map_path(graph_file));
-            delete_file(separate_id_map_path(graph_file));
-            delete_file(separate_vector_position_map_path(graph_file));
-            delete_file(separate_vector_id_map_path(graph_file));
-        }
+        delete_file(graph_file);
+        delete_file(vector_file);
+        delete_file(position_map_file);
+        delete_file(id_map_file);
+        delete_file(vector_position_map_file);
+        delete_file(vector_id_map_file);
         throw;
     }
     diskann::cout << "Separate graph/vector index written to " << graph_file << " and " << vector_file << std::endl;

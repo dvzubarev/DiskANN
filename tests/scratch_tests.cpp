@@ -2,6 +2,8 @@
 // Licensed under the MIT license.
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 
 #include <boost/test/unit_test.hpp>
 
@@ -15,6 +17,23 @@
 #include "scratch.h"
 
 BOOST_AUTO_TEST_SUITE(ScratchCacheTests)
+
+BOOST_AUTO_TEST_CASE(vector_io_arena_grows_without_moving_live_buffers_and_reuses_slots)
+{
+    diskann::SSDQueryScratch<float> scratch(32, 64);
+    auto *first = static_cast<std::byte *>(scratch.acquire_vector_io_buffer(4096, 4096));
+    first[0] = std::byte{0x2a};
+
+    auto *second = static_cast<std::byte *>(scratch.acquire_vector_io_buffer(8192, 4096));
+    BOOST_TEST(first != second);
+    BOOST_TEST(std::to_integer<unsigned>(first[0]) == 0x2au);
+    BOOST_TEST(reinterpret_cast<uintptr_t>(first) % 4096 == 0u);
+    BOOST_TEST(reinterpret_cast<uintptr_t>(second) % 4096 == 0u);
+
+    scratch.reset();
+    BOOST_TEST(scratch.acquire_vector_io_buffer(4096, 4096) == first);
+    BOOST_TEST(scratch.acquire_vector_io_buffer(4096, 4096) == second);
+}
 
 BOOST_AUTO_TEST_CASE(float16_insert_copies_only_the_coordinate)
 {
