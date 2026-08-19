@@ -39,6 +39,14 @@ std::string separate_position_map_path(const std::string &graph_path)
     return graph_path + SEPARATE_POSITION_MAP_SUFFIX;
 }
 std::string separate_id_map_path(const std::string &graph_path) { return graph_path + SEPARATE_ID_MAP_SUFFIX; }
+std::string separate_vector_position_map_path(const std::string &graph_path)
+{
+    return graph_path + SEPARATE_VECTOR_POSITION_MAP_SUFFIX;
+}
+std::string separate_vector_id_map_path(const std::string &graph_path)
+{
+    return graph_path + SEPARATE_VECTOR_ID_MAP_SUFFIX;
+}
 
 bool is_separate_disk_layout(std::istream &reader)
 {
@@ -100,7 +108,7 @@ void validate_separate_disk_layout_metadata(const SeparateDiskLayoutMetadata &m,
         (m.vector_bytes > m.vector_block_size &&
          (m.vectors_per_block != 0 || m.blocks_per_vector != (m.vector_bytes + m.vector_block_size - 1) / m.vector_block_size)))
         invalid("inconsistent vector packing");
-    if (m.physical_order > static_cast<uint64_t>(SeparatePhysicalOrder::position_maps))
+    if (m.physical_order > static_cast<uint64_t>(SeparatePhysicalOrder::separate_position_maps))
         invalid("unknown physical ordering");
     if (m.graph_file_size != actual_graph_size || m.vector_file_size != actual_vector_size)
         invalid("recorded and physical file sizes differ");

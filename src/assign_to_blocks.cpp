@@ -2,6 +2,7 @@
 
 #include "utils.h"
 #include "timer.h"
+#include "distance_dispatch.h"
 #include "faiss_gpu_utils.h"
 #include "mmaped_graph_store.h"
 
@@ -515,15 +516,91 @@ blocks_mapping_t nns_simple_assign_algo(const disk_builder_extra_opts_t& opts,
     return blocks_mapping;
 }
 
-template <typename GraphView>
+struct block_candidate_score_t
+{
+    uint32_t forward_edges = 0;
+    uint32_t geometric_samples = 0;
+    double distance_sum = 0;
+    double angular_similarity_sum = 0;
+};
+
+struct block_score_weights_t
+{
+    double nns = 1;
+    double distance = 0;
+    double angle = 0;
+};
+
+template <typename T>
+float point_distance(const T *data, size_t dim, uint32_t a, uint32_t b)
+{
+    const T *va = data + static_cast<size_t>(a) * dim;
+    const T *vb = data + static_cast<size_t>(b) * dim;
+    if constexpr (std::is_same_v<T, int8_t>)
+    {
+        // distance_dispatch has no signed-byte kernel; widen once and still use
+        // the dynamically selected SIMD float kernel rather than a scalar loop.
+        std::vector<float> converted_a(dim);
+        std::vector<float> converted_b(dim);
+        std::transform(va, va + dim, converted_a.begin(), [](int8_t value) { return static_cast<float>(value); });
+        std::transform(vb, vb + dim, converted_b.begin(), [](int8_t value) { return static_cast<float>(value); });
+        return std::sqrt(l2_float_dispatch(converted_a.data(), converted_b.data(), static_cast<uint32_t>(dim)));
+    }
+    else
+    {
+        return std::sqrt(l2_dist(va, vb, static_cast<uint32_t>(dim)));
+    }
+}
+
+template <typename T>
+float point_angular_similarity(const T *data, size_t dim, uint32_t a, uint32_t b)
+{
+    const T *va = data + static_cast<size_t>(a) * dim;
+    const T *vb = data + static_cast<size_t>(b) * dim;
+    const float *fa = nullptr;
+    const float *fb = nullptr;
+    std::vector<float> converted_a;
+    std::vector<float> converted_b;
+    if constexpr (std::is_same_v<T, float>)
+    {
+        fa = va;
+        fb = vb;
+    }
+    else
+    {
+        converted_a.resize(dim);
+        converted_b.resize(dim);
+        for (size_t i = 0; i < dim; ++i)
+        {
+            converted_a[i] = static_cast<float>(va[i]);
+            converted_b[i] = static_cast<float>(vb[i]);
+        }
+        fa = converted_a.data();
+        fb = converted_b.data();
+    }
+
+    const uint32_t length = static_cast<uint32_t>(dim);
+    const float norm_a = ip_float_dispatch(fa, fa, length);
+    const float norm_b = ip_float_dispatch(fb, fb, length);
+    if (norm_a == 0 || norm_b == 0) return 0;
+    const float dot = ip_float_dispatch(fa, fb, length);
+    const float cosine = std::clamp(dot / std::sqrt(norm_a * norm_b), -1.0f, 1.0f);
+    return 1.0f - std::acos(cosine) / static_cast<float>(M_PI);
+}
+
+template <typename T, typename GraphView>
 blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_per_block,
-                                          const fbin_file_t &data_file,
+                                          const fbin_file_t &data_file, const T *data,
+                                          block_score_weights_t weights,
                                           const cluster_assignment_view *cluster_mapping = nullptr,
                                           uint32_t cluster_topk = 0)
 {
     blocks_mapping_t mapping(data_file.num_points, points_per_block);
     if (data_file.num_points == 0)
         return mapping;
+    if (!std::isfinite(weights.nns) || !std::isfinite(weights.distance) || !std::isfinite(weights.angle) ||
+        weights.nns < 0 || weights.distance < 0 || weights.angle < 0)
+        throw std::invalid_argument("assign_points_to_blocks: score weights must be finite and non-negative");
 
     std::atomic<size_t> seed_cursor{0};
     std::atomic<uint64_t> contention_losses{0};
@@ -547,7 +624,7 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
         const uint32_t block = static_cast<uint32_t>(block_number);
         const size_t target = std::min(points_per_block, data_file.num_points - block_number * points_per_block);
         uint32_t block_size = 0;
-        std::unordered_map<uint32_t, uint32_t> candidates; // member -> candidate edge count
+        std::unordered_map<uint32_t, block_candidate_score_t> candidates;
         candidates.reserve(std::min(max_candidate_reserve, data_file.num_points));
         std::unordered_set<uint32_t> block_clusters;
         if (cluster_topk != 0)
@@ -572,7 +649,16 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                 if (neighbor >= data_file.num_points)
                     continue;
                 if (!mapping.is_assigned(neighbor) && belongs_to_clusters(neighbor))
-                    ++candidates[neighbor];
+                {
+                    auto &candidate = candidates[neighbor];
+                    ++candidate.forward_edges;
+                    if (weights.distance != 0)
+                        candidate.distance_sum += point_distance(data, data_file.dim, point, neighbor);
+                    if (weights.angle != 0)
+                        candidate.angular_similarity_sum += point_angular_similarity(data, data_file.dim, point, neighbor);
+                    if (weights.distance != 0 || weights.angle != 0)
+                        ++candidate.geometric_samples;
+                }
             }
             candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
             candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
@@ -596,7 +682,7 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
         while (block_size < target)
         {
             uint32_t best = blocks_mapping_t::EMPTY;
-            uint64_t best_score = 0;
+            double best_score = std::numeric_limits<double>::max();
             for (auto it = candidates.begin(); it != candidates.end();)
             {
                 const uint32_t point = it->first;
@@ -608,8 +694,15 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                 uint32_t reverse_score = 0;
                 for (uint32_t neighbor : graph.get_neighbours(point))
                     reverse_score += neighbor < data_file.num_points && mapping.idx_block(neighbor) == block;
-                const uint64_t score = static_cast<uint64_t>(it->second) + reverse_score;
-                if (best == blocks_mapping_t::EMPTY || score > best_score || (score == best_score && point < best))
+                const auto &candidate = it->second;
+                const double samples = std::max<uint32_t>(1, candidate.geometric_samples);
+                // Lower is better: graph overlap and angular similarity are benefits,
+                // while physical vector distance is a cost.
+                const double score =
+                    -weights.nns * (static_cast<double>(candidate.forward_edges) + reverse_score) +
+                    weights.distance * candidate.distance_sum / samples -
+                    weights.angle * candidate.angular_similarity_sum / samples;
+                if (best == blocks_mapping_t::EMPTY || score < best_score || (score == best_score && point < best))
                 {
                     best = point;
                     best_score = score;
@@ -654,17 +747,25 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
     return mapping;
 }
 
-blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t &, const mmaped_graph_t &graph,
-                                     size_t points_per_block, const fbin_file_t &data_file,
+template <typename T>
+blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t &opts, const mmaped_graph_t &graph,
+                                     size_t points_per_block, const fbin_file_t &data_file, bool vector_weights,
                                      faiss::gpu::StandardGpuResources * = nullptr)
 {
-    return parallel_nns_assign_algo(graph, points_per_block, data_file);
+    mmaped_fbin_file_t mapped_data(data_file);
+    const block_score_weights_t weights = vector_weights
+        ? block_score_weights_t{opts.block_assigning_vector_nns_weight, opts.block_assigning_vector_dist_weight,
+                                opts.block_assigning_vector_angle_weight}
+        : block_score_weights_t{opts.block_assigning_graph_nns_weight, opts.block_assigning_graph_dist_weight,
+                                opts.block_assigning_graph_angle_weight};
+    return parallel_nns_assign_algo(graph, points_per_block, data_file, mapped_data.buf_as<T>(), weights);
 }
 
 template <typename T>
 blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &opts, float *center_vecs,
                                              size_t centers_num, const mmaped_graph_t &graph,
                                              size_t points_per_block, const fbin_file_t &data_file,
+                                             bool vector_weights,
                                              faiss::gpu::StandardGpuResources *gpu_res = nullptr)
 {
     const size_t topk = opts.block_assigning_clust_topk;
@@ -677,7 +778,13 @@ blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &op
                                                   mmaped_data_file.buf_as<T>(), data_file.num_points, opts, gpu_res);
     diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: batched cluster assignment")
                   << ", temporary_file_bytes=" << assignments.temporary_bytes() << std::endl;
-    return parallel_nns_assign_algo(graph, points_per_block, data_file, &assignments, static_cast<uint32_t>(topk));
+    const block_score_weights_t weights = vector_weights
+        ? block_score_weights_t{opts.block_assigning_vector_nns_weight, opts.block_assigning_vector_dist_weight,
+                                opts.block_assigning_vector_angle_weight}
+        : block_score_weights_t{opts.block_assigning_graph_nns_weight, opts.block_assigning_graph_dist_weight,
+                                opts.block_assigning_graph_angle_weight};
+    return parallel_nns_assign_algo(graph, points_per_block, data_file, mmaped_data_file.buf_as<T>(), weights,
+                                    &assignments, static_cast<uint32_t>(topk));
 }
 
 template <typename T>
@@ -687,7 +794,7 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
                                           const diskann::Metric compareMetric,
                                           size_t points_per_block,
                                           const disk_builder_extra_opts_t& opts,
-                                          bool use_gpu)
+                                          bool use_gpu, bool use_vector_layout_weights)
 {
     if (points_per_block == 0)
         throw std::invalid_argument("assign_points_to_blocks: points_per_block must be non-zero");
@@ -736,9 +843,10 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
         if (opts.block_assigning_algo == "nns_simple")
             return nns_simple_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
         if (opts.block_assigning_algo == "nns_max")
-            return nns_max_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
+            return nns_max_assign_algo<T>(opts, graph, points_per_block, data_file,
+                                          use_vector_layout_weights, gpu_res.get());
         return nns_max_w_clust_assign_algo<T>(opts, center_vecs, centers_num, graph, points_per_block,
-                                              data_file, gpu_res.get());
+                                              data_file, use_vector_layout_weights, gpu_res.get());
     }
     else{
         throw diskann::ANNException("assign_points_to_blocks: Unknown assign algo: " + opts.block_assigning_algo,
@@ -748,9 +856,9 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
 }
 
 // Explicit instantiations
-template blocks_mapping_t assign_points_to_blocks<float>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool);
-template blocks_mapping_t assign_points_to_blocks<int8_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool);
-template blocks_mapping_t assign_points_to_blocks<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool);
-template blocks_mapping_t assign_points_to_blocks<diskann::float16_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool);
+template blocks_mapping_t assign_points_to_blocks<float>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool, bool);
+template blocks_mapping_t assign_points_to_blocks<int8_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool, bool);
+template blocks_mapping_t assign_points_to_blocks<uint8_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool, bool);
+template blocks_mapping_t assign_points_to_blocks<diskann::float16_t>(const fbin_file_t&, const std::string&, const std::string&, const diskann::Metric, size_t, const disk_builder_extra_opts_t&, bool, bool);
 
 }

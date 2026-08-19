@@ -12,6 +12,8 @@ namespace diskann
 inline constexpr char SEPARATE_VECTOR_FILE_SUFFIX[] = ".vectors";
 inline constexpr char SEPARATE_POSITION_MAP_SUFFIX[] = ".position_by_id.ibin";
 inline constexpr char SEPARATE_ID_MAP_SUFFIX[] = ".id_by_position.ibin";
+inline constexpr char SEPARATE_VECTOR_POSITION_MAP_SUFFIX[] = ".vector_position_by_id.ibin";
+inline constexpr char SEPARATE_VECTOR_ID_MAP_SUFFIX[] = ".vector_id_by_position.ibin";
 
 inline constexpr uint64_t SEPARATE_DISK_LAYOUT_MAGIC = 0x53475644414E4E31ULL; // "SGVDANN1"
 inline constexpr uint64_t SEPARATE_DISK_LAYOUT_VERSION = 1;
@@ -27,7 +29,8 @@ enum class SeparateElementType : uint64_t
 enum class SeparatePhysicalOrder : uint64_t
 {
     identity = 0,
-    position_maps = 1
+    position_maps = 1,          // version-1 layout: one permutation shared by both files
+    separate_position_maps = 2 // independent graph and vector permutations
 };
 
 struct SeparateDiskLayoutMetadata
@@ -68,4 +71,6 @@ void validate_separate_disk_layout_metadata(const SeparateDiskLayoutMetadata &me
 std::string separate_vector_path(const std::string &graph_path);
 std::string separate_position_map_path(const std::string &graph_path);
 std::string separate_id_map_path(const std::string &graph_path);
+std::string separate_vector_position_map_path(const std::string &graph_path);
+std::string separate_vector_id_map_path(const std::string &graph_path);
 } // namespace diskann

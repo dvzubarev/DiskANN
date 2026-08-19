@@ -244,8 +244,10 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     uint64_t _graph_record_bytes = 0;
     uint64_t _graph_nodes_per_block = 0;
     uint64_t _vector_bytes_per_point = 0;
-    std::unique_ptr<uint32_t[]> _position_by_id;
-    std::unique_ptr<uint32_t[]> _id_by_position;
+    std::unique_ptr<uint32_t[]> _position_by_id; // graph position
+    std::unique_ptr<uint32_t[]> _id_by_position; // graph id by position
+    std::unique_ptr<uint32_t[]> _vector_position_by_id;
+    std::unique_ptr<uint32_t[]> _vector_id_by_position;
 #ifndef _WINDOWS
     std::unique_ptr<PriorityIoService> _priority_io;
     std::mutex _priority_io_mutex;

@@ -550,7 +550,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
         for (uint64_t cur_m = 0; cur_m < _num_medoids; ++cur_m)
         {
             const uint64_t id = _medoids[cur_m];
-            const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+            const uint64_t position = _vector_position_by_id ? _vector_position_by_id[id] :
+                                      (_position_by_id ? _position_by_id[id] : id);
             uint64_t offset = _vector_block_size;
             if (_separate_metadata.vectors_per_block)
                 offset += (position / _separate_metadata.vectors_per_block) * _vector_block_size +
@@ -1222,7 +1223,8 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         _reorder_data_exists = false;
         _graph_local_path = disk_index_local;
         _vector_local_path = vector_local;
-        if (metadata.physical_order == static_cast<uint64_t>(SeparatePhysicalOrder::position_maps))
+        if (metadata.physical_order == static_cast<uint64_t>(SeparatePhysicalOrder::position_maps) ||
+            metadata.physical_order == static_cast<uint64_t>(SeparatePhysicalOrder::separate_position_maps))
         {
             size_t rows = 0, cols = 0;
             uint32_t *positions = nullptr;
@@ -1241,14 +1243,38 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
                 throw ANNException("Invalid separate id_by_position mapping dimensions", -1, __FUNCSIG__, __FILE__, __LINE__);
             }
             _id_by_position.reset(ids);
-            std::vector<uint8_t> seen(_num_points, 0);
-            for (uint64_t id = 0; id < _num_points; ++id)
+            auto validate_maps = [&](const uint32_t *position_by_id, const uint32_t *id_by_position) {
+                std::vector<uint8_t> seen(_num_points, 0);
+                for (uint64_t id = 0; id < _num_points; ++id)
+                {
+                    const uint32_t position = position_by_id[id];
+                    if (position >= _num_points || seen[position] || id_by_position[position] != id)
+                        throw ANNException("Separate physical-order mappings are not inverse permutations", -1,
+                                           __FUNCSIG__, __FILE__, __LINE__);
+                    seen[position] = 1;
+                }
+            };
+            validate_maps(_position_by_id.get(), _id_by_position.get());
+            if (metadata.physical_order == static_cast<uint64_t>(SeparatePhysicalOrder::separate_position_maps))
             {
-                const uint32_t position = _position_by_id[id];
-                if (position >= _num_points || seen[position] || _id_by_position[position] != id)
-                    throw ANNException("Separate physical-order mappings are not inverse permutations", -1,
+                positions = nullptr; ids = nullptr;
+                load_bin<uint32_t>(separate_vector_position_map_path(this->_disk_index_file), positions, rows, cols);
+                if (rows != _num_points || cols != 1)
+                {
+                    delete[] positions;
+                    throw ANNException("Invalid separate vector position mapping dimensions", -1,
                                        __FUNCSIG__, __FILE__, __LINE__);
-                seen[position] = 1;
+                }
+                _vector_position_by_id.reset(positions);
+                load_bin<uint32_t>(separate_vector_id_map_path(this->_disk_index_file), ids, rows, cols);
+                if (rows != _num_points || cols != 1)
+                {
+                    delete[] ids;
+                    throw ANNException("Invalid separate vector id mapping dimensions", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                }
+                _vector_id_by_position.reset(ids);
+                validate_maps(_vector_position_by_id.get(), _vector_id_by_position.get());
             }
         }
         diskann::cout << "Detected separate graph/vector index: graph=" << disk_index_local << " ("
@@ -2230,7 +2256,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             if (stats) ++stats->vector_blocks_coalesced;
             return;
         }
-        const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+        const uint64_t position = _vector_position_by_id ? _vector_position_by_id[id] :
+                                  (_position_by_id ? _position_by_id[id] : id);
         uint64_t block = 0, within = 0, read_blocks = 1;
         if (_separate_metadata.vectors_per_block)
         {
