@@ -609,6 +609,24 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
     std::atomic<uint64_t> candidate_size_samples{0};
     std::atomic<bool> builder_failed{false};
     const size_t block_count = mapping.num_blocks();
+
+    // Reserve only the seeds needed by the initially active builders. Without
+    // this barrier, those builders can claim adjacent fallback seeds and split
+    // the same neighborhood based on OpenMP start-up timing. Later blocks use
+    // the shared fallback cursor when a worker becomes available.
+    const size_t initial_builder_count =
+        std::min(block_count, static_cast<size_t>(std::max(1, omp_get_max_threads())));
+    const size_t seed_stride = data_file.num_points / initial_builder_count;
+    const size_t extra_seed_spacing = data_file.num_points % initial_builder_count;
+    for (size_t block_number = 0; block_number < initial_builder_count; ++block_number)
+    {
+        // This is block_number * N / initial_builder_count without a
+        // potentially overflowing multiplication.
+        const size_t seed = block_number * seed_stride + std::min(block_number, extra_seed_spacing);
+        if (!mapping.try_claim(static_cast<uint32_t>(seed), static_cast<uint32_t>(block_number), 0))
+            throw std::logic_error("BlocksAssign: failed to reserve initial builder seed");
+    }
+
     const size_t max_candidate_reserve =
         checked_product(points_per_block, graph.max_observed_degree(), "candidate reserve");
     if (cluster_topk != 0)
@@ -663,6 +681,14 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
             candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
             candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
         };
+
+        if (block_number < initial_builder_count)
+        {
+            const size_t seed = block_number * seed_stride + std::min(block_number, extra_seed_spacing);
+            // This seed was claimed before the parallel region; publish it into
+            // the corresponding builder's private candidate state now.
+            publish_claimed(static_cast<uint32_t>(seed));
+        }
 
         auto claim_fallback = [&]() -> bool {
             for (;;)
