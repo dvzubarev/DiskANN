@@ -598,9 +598,8 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
     blocks_mapping_t mapping(data_file.num_points, points_per_block);
     if (data_file.num_points == 0)
         return mapping;
-    if (!std::isfinite(weights.nns) || !std::isfinite(weights.distance) || !std::isfinite(weights.angle) ||
-        weights.nns < 0 || weights.distance < 0 || weights.angle < 0)
-        throw std::invalid_argument("assign_points_to_blocks: score weights must be finite and non-negative");
+    if (weights.nns < 0 || weights.distance < 0 || weights.angle < 0)
+        throw std::invalid_argument("assign_points_to_blocks: score weights must be non-negative");
 
     std::atomic<size_t> seed_cursor{0};
     std::atomic<uint64_t> contention_losses{0};
@@ -629,128 +628,137 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
 
     const size_t max_candidate_reserve =
         checked_product(points_per_block, graph.max_observed_degree(), "candidate reserve");
-    if (cluster_topk != 0)
-        checked_product(points_per_block, cluster_topk, "block cluster reserve");
+    const size_t max_block_cluster_reserve =
+        cluster_topk == 0 ? 0 : checked_product(points_per_block, cluster_topk, "block cluster reserve");
 
     Timer timer;
     // Parallel ordering is intentionally nondeterministic: ownership races
     // decide which block wins a candidate. OMP_NUM_THREADS/the process OpenMP
     // setting controls worker count; one-thread execution remains supported.
-#pragma omp parallel for schedule(dynamic, 1)
-    for (size_t block_number = 0; block_number < block_count; ++block_number)
+#pragma omp parallel
     {
-        const uint32_t block = static_cast<uint32_t>(block_number);
-        const size_t target = std::min(points_per_block, data_file.num_points - block_number * points_per_block);
-        uint32_t block_size = 0;
+        // Each worker reuses its hash-table allocations between blocks. This is
+        // especially important when points_per_block is small and the dynamic
+        // loop gives a worker many blocks to construct.
         std::unordered_map<uint32_t, block_candidate_score_t> candidates;
         candidates.reserve(std::min(max_candidate_reserve, data_file.num_points));
         std::unordered_set<uint32_t> block_clusters;
         if (cluster_topk != 0)
-            block_clusters.reserve(checked_product(target, cluster_topk, "block cluster reserve"));
+            block_clusters.reserve(max_block_cluster_reserve);
 
-        auto belongs_to_clusters = [&](uint32_t point) {
-            if (cluster_topk == 0 || block_clusters.empty())
-                return true;
-            for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
-                if (block_clusters.find(cluster) != block_clusters.end())
+#pragma omp for schedule(dynamic, 1)
+        for (size_t block_number = 0; block_number < block_count; ++block_number)
+        {
+            candidates.clear();
+            block_clusters.clear();
+            const uint32_t block = static_cast<uint32_t>(block_number);
+            const size_t target = std::min(points_per_block, data_file.num_points - block_number * points_per_block);
+            uint32_t block_size = 0;
+
+            auto belongs_to_clusters = [&](uint32_t point) {
+                if (cluster_topk == 0 || block_clusters.empty())
                     return true;
-            return false;
-        };
-
-        auto publish_claimed = [&](uint32_t point) {
-            ++block_size;
-            if (cluster_topk != 0)
                 for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
-                    block_clusters.insert(cluster);
-            for (uint32_t neighbor : graph.get_neighbours(point))
-            {
-                if (neighbor >= data_file.num_points)
-                    continue;
-                if (!mapping.is_assigned(neighbor) && belongs_to_clusters(neighbor))
-                {
-                    auto &candidate = candidates[neighbor];
-                    ++candidate.forward_edges;
-                    if (weights.distance != 0)
-                        candidate.distance_sum += point_distance(data, data_file.dim, point, neighbor);
-                    if (weights.angle != 0)
-                        candidate.angular_similarity_sum += point_angular_similarity(data, data_file.dim, point, neighbor);
-                    if (weights.distance != 0 || weights.angle != 0)
-                        ++candidate.geometric_samples;
-                }
-            }
-            candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
-            candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
-        };
+                    if (block_clusters.find(cluster) != block_clusters.end())
+                        return true;
+                return false;
+            };
 
-        if (block_number < initial_builder_count)
-        {
-            const size_t seed = block_number * seed_stride + std::min(block_number, extra_seed_spacing);
-            // This seed was claimed before the parallel region; publish it into
-            // the corresponding builder's private candidate state now.
-            publish_claimed(static_cast<uint32_t>(seed));
-        }
-
-        auto claim_fallback = [&]() -> bool {
-            for (;;)
-            {
-                const size_t seed = seed_cursor.fetch_add(1, std::memory_order_relaxed);
-                if (seed >= data_file.num_points)
-                    return false;
-                if (mapping.try_claim(static_cast<uint32_t>(seed), block, block_size))
-                {
-                    fallback_seeds.fetch_add(1, std::memory_order_relaxed);
-                    publish_claimed(static_cast<uint32_t>(seed));
-                    return true;
-                }
-            }
-        };
-
-        while (block_size < target)
-        {
-            uint32_t best = blocks_mapping_t::EMPTY;
-            double best_score = std::numeric_limits<double>::max();
-            for (auto it = candidates.begin(); it != candidates.end();)
-            {
-                const uint32_t point = it->first;
-                if (mapping.is_assigned(point) || !belongs_to_clusters(point))
-                {
-                    it = candidates.erase(it);
-                    continue;
-                }
-                uint32_t reverse_score = 0;
+            auto publish_claimed = [&](uint32_t point) {
+                ++block_size;
+                if (cluster_topk != 0)
+                    for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
+                        block_clusters.insert(cluster);
                 for (uint32_t neighbor : graph.get_neighbours(point))
-                    reverse_score += neighbor < data_file.num_points && mapping.idx_block(neighbor) == block;
-                const auto &candidate = it->second;
-                const double samples = std::max<uint32_t>(1, candidate.geometric_samples);
-                // Lower is better: graph overlap and angular similarity are benefits,
-                // while physical vector distance is a cost.
-                const double score =
-                    -weights.nns * (static_cast<double>(candidate.forward_edges) + reverse_score) +
-                    weights.distance * candidate.distance_sum / samples -
-                    weights.angle * candidate.angular_similarity_sum / samples;
-                if (best == blocks_mapping_t::EMPTY || score < best_score || (score == best_score && point < best))
                 {
-                    best = point;
-                    best_score = score;
+                    if (neighbor >= data_file.num_points)
+                        continue;
+                    if (!mapping.is_assigned(neighbor) && belongs_to_clusters(neighbor))
+                    {
+                        auto &candidate = candidates[neighbor];
+                        ++candidate.forward_edges;
+                        if (weights.distance != 0)
+                            candidate.distance_sum += point_distance(data, data_file.dim, point, neighbor);
+                        if (weights.angle != 0)
+                            candidate.angular_similarity_sum +=
+                                point_angular_similarity(data, data_file.dim, point, neighbor);
+                        if (weights.distance != 0 || weights.angle != 0)
+                            ++candidate.geometric_samples;
+                    }
                 }
-                ++it;
+                candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
+                candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
+            };
+
+            if (block_number < initial_builder_count)
+            {
+                const size_t seed = block_number * seed_stride + std::min(block_number, extra_seed_spacing);
+                // This seed was claimed before the parallel region; publish it into
+                // the corresponding builder's private candidate state now.
+                publish_claimed(static_cast<uint32_t>(seed));
             }
 
-            if (best != blocks_mapping_t::EMPTY)
-            {
-                candidates.erase(best);
-                if (mapping.try_claim(best, block, block_size))
+            auto claim_fallback = [&]() -> bool {
+                for (;;)
                 {
-                    publish_claimed(best);
+                    const size_t seed = seed_cursor.fetch_add(1, std::memory_order_relaxed);
+                    if (seed >= data_file.num_points)
+                        return false;
+                    if (mapping.try_claim(static_cast<uint32_t>(seed), block, block_size))
+                    {
+                        fallback_seeds.fetch_add(1, std::memory_order_relaxed);
+                        publish_claimed(static_cast<uint32_t>(seed));
+                        return true;
+                    }
+                }
+            };
+
+            while (block_size < target)
+            {
+                uint32_t best = blocks_mapping_t::EMPTY;
+                double best_score = std::numeric_limits<double>::max();
+                for (auto it = candidates.begin(); it != candidates.end();)
+                {
+                    const uint32_t point = it->first;
+                    if (mapping.is_assigned(point) || !belongs_to_clusters(point))
+                    {
+                        it = candidates.erase(it);
+                        continue;
+                    }
+                    uint32_t reverse_score = 0;
+                    for (uint32_t neighbor : graph.get_neighbours(point))
+                        reverse_score += neighbor < data_file.num_points && mapping.idx_block(neighbor) == block;
+                    const auto &candidate = it->second;
+                    const double samples = std::max<uint32_t>(1, candidate.geometric_samples);
+                    // Lower is better: graph overlap and angular similarity are benefits,
+                    // while physical vector distance is a cost.
+                    const double score = -weights.nns * (static_cast<double>(candidate.forward_edges) + reverse_score) +
+                                         weights.distance * candidate.distance_sum / samples -
+                                         weights.angle * candidate.angular_similarity_sum / samples;
+                    if (best == blocks_mapping_t::EMPTY || score < best_score || (score == best_score && point < best))
+                    {
+                        best = point;
+                        best_score = score;
+                    }
+                    ++it;
+                }
+
+                if (best != blocks_mapping_t::EMPTY)
+                {
+                    candidates.erase(best);
+                    if (mapping.try_claim(best, block, block_size))
+                    {
+                        publish_claimed(best);
+                        continue;
+                    }
+                    contention_losses.fetch_add(1, std::memory_order_relaxed);
                     continue;
                 }
-                contention_losses.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            if (!claim_fallback())
-            {
-                builder_failed.store(true, std::memory_order_relaxed);
-                break;
+                if (!claim_fallback())
+                {
+                    builder_failed.store(true, std::memory_order_relaxed);
+                    break;
+                }
             }
         }
     }
