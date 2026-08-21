@@ -53,6 +53,17 @@ void write_vectors(const std::string &path, uint32_t count, uint32_t dim)
     }
 }
 
+template <typename T>
+void write_vector_values(const std::string &path, uint32_t count, uint32_t dim,
+                         const std::vector<T> &values)
+{
+    BOOST_REQUIRE_EQUAL(values.size(), static_cast<size_t>(count) * dim);
+    std::ofstream out(path, std::ios::binary);
+    out.write(reinterpret_cast<const char *>(&count), sizeof(count));
+    out.write(reinterpret_cast<const char *>(&dim), sizeof(dim));
+    out.write(reinterpret_cast<const char *>(values.data()), values.size() * sizeof(T));
+}
+
 uint64_t locality_score(const diskann::blocks_mapping_t &mapping,
                         const std::vector<std::vector<uint32_t>> &adjacency)
 {
@@ -98,6 +109,31 @@ void run_cluster_assignment_type()
     auto mapping = diskann::assign_points_to_blocks<T>(data, files.stem + ".centers", files.stem + ".graph",
                                                         diskann::Metric::L2, 3, opts, false);
     mapping.validate();
+}
+
+template <typename T>
+void run_l2_reranking_type()
+{
+    block_files files;
+    write_vector_values<T>(files.stem + ".data", 5, 1,
+                           {static_cast<T>(0), static_cast<T>(10), static_cast<T>(20),
+                            static_cast<T>(9), static_cast<T>(120)});
+    write_graph(files.stem + ".graph", {{1, 2}, {3}, {}, {}, {}});
+    diskann::fbin_file_t data(files.stem + ".data");
+    diskann::disk_builder_extra_opts_t opts;
+    opts.block_assigning_algo = "nns_max";
+    opts.block_assigning_graph_l2_rerank_k = 2;
+
+    const int prior_threads = omp_get_max_threads();
+    omp_set_num_threads(1);
+    auto mapping = diskann::assign_points_to_blocks<T>(data, "", files.stem + ".graph",
+                                                        diskann::Metric::L2, 3, opts, false);
+    omp_set_num_threads(prior_threads);
+
+    mapping.validate();
+    BOOST_CHECK_EQUAL(mapping.idx_block(0), mapping.idx_block(1));
+    BOOST_CHECK_EQUAL(mapping.idx_block(0), mapping.idx_block(3));
+    BOOST_CHECK_NE(mapping.idx_block(0), mapping.idx_block(2));
 }
 } // namespace
 
@@ -185,6 +221,14 @@ BOOST_AUTO_TEST_CASE(fixed_degree_high_contention_graph)
     const uint64_t parallel_score = locality_score(parallel, graph);
     BOOST_TEST_MESSAGE("locality edges: one_thread=" << baseline_score << ", parallel=" << parallel_score);
     BOOST_CHECK_GE(parallel_score * 2, baseline_score); // no material (>50%) regression on the contention fixture
+}
+
+BOOST_AUTO_TEST_CASE(l2_reranking_selects_the_centroid_nearest_graph_candidate)
+{
+    run_l2_reranking_type<float>();
+    run_l2_reranking_type<int8_t>();
+    run_l2_reranking_type<uint8_t>();
+    run_l2_reranking_type<diskann::float16_t>();
 }
 
 BOOST_AUTO_TEST_CASE(cluster_topk_and_explicit_data_types)

@@ -521,93 +521,138 @@ blocks_mapping_t nns_simple_assign_algo(const disk_builder_extra_opts_t& opts,
 struct block_candidate_score_t
 {
     uint32_t forward_edges = 0;
-    uint32_t geometric_samples = 0;
-    double distance_sum = 0;
-    double angular_similarity_sum = 0;
 };
 
-struct block_score_weights_t
+struct ranked_block_candidate_t
 {
-    double nns = 1;
-    double distance = 0;
-    double angle = 0;
+    uint32_t point = blocks_mapping_t::EMPTY;
+    uint64_t graph_score = 0;
+    float l2_distance = 0;
 };
 
+// Worker-local geometric state. It owns the reusable centroid, conversion
+// scratch, and graph shortlist so the assignment loop only handles ownership.
 template <typename T>
-float point_distance(const T *data, size_t dim, uint32_t a, uint32_t b)
+class block_l2_reranker
 {
-    const T *va = data + static_cast<size_t>(a) * dim;
-    const T *vb = data + static_cast<size_t>(b) * dim;
-    if constexpr (std::is_same_v<T, int8_t>)
+  public:
+    block_l2_reranker(const T *data, size_t dim, uint32_t shortlist_size, size_t candidate_reserve)
+        : _data(data), _dim(dim), _shortlist_size(shortlist_size),
+          _centroid(enabled() ? dim : 0),
+          _candidate_scratch(enabled() && !std::is_same_v<T, float> ? dim : 0)
     {
-        // distance_dispatch has no signed-byte kernel; widen once and still use
-        // the dynamically selected SIMD float kernel rather than a scalar loop.
-        std::vector<float> converted_a(dim);
-        std::vector<float> converted_b(dim);
-        std::transform(va, va + dim, converted_a.begin(), [](int8_t value) { return static_cast<float>(value); });
-        std::transform(vb, vb + dim, converted_b.begin(), [](int8_t value) { return static_cast<float>(value); });
-        return std::sqrt(l2_float_dispatch(converted_a.data(), converted_b.data(), static_cast<uint32_t>(dim)));
+        if (enabled())
+            _ranked_candidates.reserve(candidate_reserve);
     }
-    else
-    {
-        return std::sqrt(l2_dist(va, vb, static_cast<uint32_t>(dim)));
-    }
-}
 
-template <typename T>
-float point_angular_similarity(const T *data, size_t dim, uint32_t a, uint32_t b)
-{
-    const T *va = data + static_cast<size_t>(a) * dim;
-    const T *vb = data + static_cast<size_t>(b) * dim;
-    const float *fa = nullptr;
-    const float *fb = nullptr;
-    std::vector<float> converted_a;
-    std::vector<float> converted_b;
-    if constexpr (std::is_same_v<T, float>)
+    bool enabled() const
     {
-        fa = va;
-        fb = vb;
+        // A one-element shortlist cannot change graph-only selection.
+        return _shortlist_size > 1;
     }
-    else
+
+    void add_block_point(uint32_t point, uint32_t block_size)
     {
-        converted_a.resize(dim);
-        converted_b.resize(dim);
-        for (size_t i = 0; i < dim; ++i)
+        if (!enabled())
+            return;
+        const T *vector = _data + static_cast<size_t>(point) * _dim;
+        if (block_size == 1)
         {
-            converted_a[i] = static_cast<float>(va[i]);
-            converted_b[i] = static_cast<float>(vb[i]);
+            for (size_t d = 0; d < _dim; ++d)
+                _centroid[d] = static_cast<float>(vector[d]);
+            return;
         }
-        fa = converted_a.data();
-        fb = converted_b.data();
+        const float reciprocal_size = 1.0f / static_cast<float>(block_size);
+        for (size_t d = 0; d < _dim; ++d)
+            _centroid[d] += (static_cast<float>(vector[d]) - _centroid[d]) * reciprocal_size;
     }
 
-    const uint32_t length = static_cast<uint32_t>(dim);
-    const float norm_a = ip_float_dispatch(fa, fa, length);
-    const float norm_b = ip_float_dispatch(fb, fb, length);
-    if (norm_a == 0 || norm_b == 0) return 0;
-    const float dot = ip_float_dispatch(fa, fb, length);
-    const float cosine = std::clamp(dot / std::sqrt(norm_a * norm_b), -1.0f, 1.0f);
-    return 1.0f - std::acos(cosine) / static_cast<float>(M_PI);
-}
+    void begin_selection()
+    {
+        _ranked_candidates.clear();
+    }
+
+    void add_candidate(uint32_t point, uint64_t graph_score)
+    {
+        _ranked_candidates.push_back({point, graph_score, 0});
+    }
+
+    bool has_candidates() const
+    {
+        return !_ranked_candidates.empty();
+    }
+
+    std::span<const ranked_block_candidate_t> rerank()
+    {
+        const size_t finalist_count =
+            std::min(static_cast<size_t>(_shortlist_size), _ranked_candidates.size());
+        auto graph_better = [](const ranked_block_candidate_t &a, const ranked_block_candidate_t &b) {
+            return a.graph_score > b.graph_score ||
+                   (a.graph_score == b.graph_score && a.point < b.point);
+        };
+        std::partial_sort(_ranked_candidates.begin(),
+                          _ranked_candidates.begin() + finalist_count,
+                          _ranked_candidates.end(), graph_better);
+
+        for (size_t i = 0; i < finalist_count; ++i)
+        {
+            const T *candidate = _data + static_cast<size_t>(_ranked_candidates[i].point) * _dim;
+            const float *float_candidate = nullptr;
+            if constexpr (std::is_same_v<T, float>)
+            {
+                float_candidate = candidate;
+            }
+            else
+            {
+                for (size_t d = 0; d < _dim; ++d)
+                    _candidate_scratch[d] = static_cast<float>(candidate[d]);
+                float_candidate = _candidate_scratch.data();
+            }
+            _ranked_candidates[i].l2_distance =
+                l2_float_dispatch(float_candidate, _centroid.data(), static_cast<uint32_t>(_dim));
+        }
+
+        auto geometric_better = [](const ranked_block_candidate_t &a, const ranked_block_candidate_t &b) {
+            if (a.l2_distance != b.l2_distance)
+                return a.l2_distance < b.l2_distance;
+            if (a.graph_score != b.graph_score)
+                return a.graph_score > b.graph_score;
+            return a.point < b.point;
+        };
+        std::sort(_ranked_candidates.begin(),
+                  _ranked_candidates.begin() + finalist_count,
+                  geometric_better);
+        return {_ranked_candidates.data(), finalist_count};
+    }
+
+  private:
+    const T *_data;
+    size_t _dim;
+    uint32_t _shortlist_size;
+    std::vector<float> _centroid;
+    std::vector<float> _candidate_scratch;
+    std::vector<ranked_block_candidate_t> _ranked_candidates;
+};
 
 template <typename T, typename GraphView>
 blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_per_block,
-                                          const fbin_file_t &data_file, const T *data,
-                                          block_score_weights_t weights,
+                                          const fbin_file_t &data_file, const T *data, uint32_t l2_rerank_k,
                                           const cluster_assignment_view *cluster_mapping = nullptr,
                                           uint32_t cluster_topk = 0)
 {
     blocks_mapping_t mapping(data_file.num_points, points_per_block);
     if (data_file.num_points == 0)
         return mapping;
-    if (weights.nns < 0 || weights.distance < 0 || weights.angle < 0)
-        throw std::invalid_argument("assign_points_to_blocks: score weights must be non-negative");
 
     std::atomic<size_t> seed_cursor{0};
     std::atomic<uint64_t> contention_losses{0};
     std::atomic<uint64_t> fallback_seeds{0};
     std::atomic<uint64_t> candidate_size_sum{0};
     std::atomic<uint64_t> candidate_size_samples{0};
+    std::atomic<uint64_t> candidates_scored{0};
+    std::atomic<uint64_t> stale_candidates_discarded{0};
+    std::atomic<uint64_t> final_point_expansions_skipped{0};
+    std::atomic<uint64_t> l2_distance_evaluations{0};
     std::atomic<bool> builder_failed{false};
     const size_t block_count = mapping.num_blocks();
 
@@ -630,6 +675,7 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
 
     const size_t max_candidate_reserve =
         checked_product(points_per_block, graph.max_observed_degree(), "candidate reserve");
+    const size_t candidate_reserve = std::min(max_candidate_reserve, data_file.num_points);
     const size_t max_block_cluster_reserve =
         cluster_topk == 0 ? 0 : checked_product(points_per_block, cluster_topk, "block cluster reserve");
 
@@ -639,14 +685,23 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
     // setting controls worker count; one-thread execution remains supported.
 #pragma omp parallel
     {
-        // Each worker reuses its hash-table allocations between blocks. This is
-        // especially important when points_per_block is small and the dynamic
-        // loop gives a worker many blocks to construct.
+        // Each worker reuses all local allocations between blocks.
         std::unordered_map<uint32_t, block_candidate_score_t> candidates;
-        candidates.reserve(std::min(max_candidate_reserve, data_file.num_points));
+        candidates.reserve(candidate_reserve);
         std::unordered_set<uint32_t> block_clusters;
         if (cluster_topk != 0)
             block_clusters.reserve(max_block_cluster_reserve);
+        block_l2_reranker<T> reranker(data, data_file.dim, l2_rerank_k, candidate_reserve);
+
+        // Statistics stay worker-local in the hot path and are aggregated once.
+        uint64_t local_contention_losses = 0;
+        uint64_t local_fallback_seeds = 0;
+        uint64_t local_candidate_size_sum = 0;
+        uint64_t local_candidate_size_samples = 0;
+        uint64_t local_candidates_scored = 0;
+        uint64_t local_stale_candidates_discarded = 0;
+        uint64_t local_final_point_expansions_skipped = 0;
+        uint64_t local_l2_distance_evaluations = 0;
 
 #pragma omp for schedule(dynamic, 1)
         for (size_t block_number = 0; block_number < block_count; ++block_number)
@@ -668,6 +723,14 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
 
             auto publish_claimed = [&](uint32_t point) {
                 ++block_size;
+                // No later selection can consume centroid, cluster, or candidate
+                // updates made by the final member of a block.
+                if (block_size == target)
+                {
+                    ++local_final_point_expansions_skipped;
+                    return;
+                }
+                reranker.add_block_point(point, block_size);
                 if (cluster_topk != 0)
                     for (uint32_t cluster : cluster_mapping->clusters(point, cluster_topk))
                         block_clusters.insert(cluster);
@@ -676,20 +739,8 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                     if (neighbor >= data_file.num_points)
                         continue;
                     if (!mapping.is_assigned(neighbor) && belongs_to_clusters(neighbor))
-                    {
-                        auto &candidate = candidates[neighbor];
-                        ++candidate.forward_edges;
-                        if (weights.distance != 0)
-                            candidate.distance_sum += point_distance(data, data_file.dim, point, neighbor);
-                        if (weights.angle != 0)
-                            candidate.angular_similarity_sum +=
-                                point_angular_similarity(data, data_file.dim, point, neighbor);
-                        if (weights.distance != 0 || weights.angle != 0)
-                            ++candidate.geometric_samples;
-                    }
+                        ++candidates[neighbor].forward_edges;
                 }
-                candidate_size_sum.fetch_add(candidates.size(), std::memory_order_relaxed);
-                candidate_size_samples.fetch_add(1, std::memory_order_relaxed);
             };
 
             if (block_number < initial_builder_count)
@@ -708,7 +759,7 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                         return false;
                     if (mapping.try_claim(static_cast<uint32_t>(seed), block, block_size))
                     {
-                        fallback_seeds.fetch_add(1, std::memory_order_relaxed);
+                        ++local_fallback_seeds;
                         publish_claimed(static_cast<uint32_t>(seed));
                         return true;
                     }
@@ -718,31 +769,71 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
             while (block_size < target)
             {
                 uint32_t best = blocks_mapping_t::EMPTY;
-                double best_score = std::numeric_limits<double>::max();
+                uint64_t best_graph_score = 0;
+                size_t eligible_candidates = 0;
+                reranker.begin_selection();
+
                 for (auto it = candidates.begin(); it != candidates.end();)
                 {
                     const uint32_t point = it->first;
-                    if (mapping.is_assigned(point) || !belongs_to_clusters(point))
+                    if (mapping.is_assigned(point))
+                    {
+                        ++local_stale_candidates_discarded;
+                        it = candidates.erase(it);
+                        continue;
+                    }
+                    if (!belongs_to_clusters(point))
                     {
                         it = candidates.erase(it);
                         continue;
                     }
+
                     uint32_t reverse_score = 0;
                     for (uint32_t neighbor : graph.get_neighbours(point))
                         reverse_score += neighbor < data_file.num_points && mapping.idx_block(neighbor) == block;
-                    const auto &candidate = it->second;
-                    const double samples = std::max<uint32_t>(1, candidate.geometric_samples);
-                    // Lower is better: graph overlap and angular similarity are benefits,
-                    // while physical vector distance is a cost.
-                    const double score = -weights.nns * (static_cast<double>(candidate.forward_edges) + reverse_score) +
-                                         weights.distance * candidate.distance_sum / samples -
-                                         weights.angle * candidate.angular_similarity_sum / samples;
-                    if (best == blocks_mapping_t::EMPTY || score < best_score || (score == best_score && point < best))
+                    const uint64_t graph_score = static_cast<uint64_t>(it->second.forward_edges) + reverse_score;
+                    ++eligible_candidates;
+                    ++local_candidates_scored;
+
+                    if (reranker.enabled())
+                    {
+                        reranker.add_candidate(point, graph_score);
+                    }
+                    else if (best == blocks_mapping_t::EMPTY || graph_score > best_graph_score ||
+                             (graph_score == best_graph_score && point < best))
                     {
                         best = point;
-                        best_score = score;
+                        best_graph_score = graph_score;
                     }
                     ++it;
+                }
+
+                ++local_candidate_size_samples;
+                local_candidate_size_sum += eligible_candidates;
+
+                if (reranker.has_candidates())
+                {
+                    const auto finalists = reranker.rerank();
+                    local_l2_distance_evaluations += finalists.size();
+
+                    bool claimed = false;
+                    for (const ranked_block_candidate_t &finalist : finalists)
+                    {
+                        const uint32_t point = finalist.point;
+                        candidates.erase(point);
+                        if (mapping.try_claim(point, block, block_size))
+                        {
+                            publish_claimed(point);
+                            claimed = true;
+                            break;
+                        }
+                        ++local_contention_losses;
+                    }
+                    if (claimed)
+                        continue;
+                    // Every finalist became stale. Rescan the remaining set before
+                    // falling back so lower-ranked graph candidates get a chance.
+                    continue;
                 }
 
                 if (best != blocks_mapping_t::EMPTY)
@@ -753,7 +844,7 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                         publish_claimed(best);
                         continue;
                     }
-                    contention_losses.fetch_add(1, std::memory_order_relaxed);
+                    ++local_contention_losses;
                     continue;
                 }
                 if (!claim_fallback())
@@ -763,6 +854,15 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                 }
             }
         }
+
+        contention_losses.fetch_add(local_contention_losses, std::memory_order_relaxed);
+        fallback_seeds.fetch_add(local_fallback_seeds, std::memory_order_relaxed);
+        candidate_size_sum.fetch_add(local_candidate_size_sum, std::memory_order_relaxed);
+        candidate_size_samples.fetch_add(local_candidate_size_samples, std::memory_order_relaxed);
+        candidates_scored.fetch_add(local_candidates_scored, std::memory_order_relaxed);
+        stale_candidates_discarded.fetch_add(local_stale_candidates_discarded, std::memory_order_relaxed);
+        final_point_expansions_skipped.fetch_add(local_final_point_expansions_skipped, std::memory_order_relaxed);
+        l2_distance_evaluations.fetch_add(local_l2_distance_evaluations, std::memory_order_relaxed);
     }
 
     diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: parallel block construction") << std::endl;
@@ -773,6 +873,11 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
                   << ", final_occupancy=" << (data_file.num_points - (block_count - 1) * points_per_block)
                   << ", contention_losses=" << contention_losses.load(std::memory_order_relaxed)
                   << ", fallback_seeds=" << fallback_seeds.load(std::memory_order_relaxed)
+                  << ", candidates_scored=" << candidates_scored.load(std::memory_order_relaxed)
+                  << ", stale_candidates_discarded=" << stale_candidates_discarded.load(std::memory_order_relaxed)
+                  << ", final_point_expansions_skipped="
+                  << final_point_expansions_skipped.load(std::memory_order_relaxed)
+                  << ", l2_distance_evaluations=" << l2_distance_evaluations.load(std::memory_order_relaxed)
                   << ", avg_candidate_set="
                   << (samples == 0 ? 0.0 : static_cast<double>(candidate_size_sum.load(std::memory_order_relaxed)) / samples)
                   << std::endl;
@@ -785,23 +890,22 @@ blocks_mapping_t parallel_nns_assign_algo(const GraphView &graph, size_t points_
 
 template <typename T>
 blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t &opts, const mmaped_graph_t &graph,
-                                     size_t points_per_block, const fbin_file_t &data_file, bool vector_weights,
+                                     size_t points_per_block, const fbin_file_t &data_file,
+                                     bool vector_layout_options,
                                      faiss::gpu::StandardGpuResources * = nullptr)
 {
     mmaped_fbin_file_t mapped_data(data_file);
-    const block_score_weights_t weights = vector_weights
-        ? block_score_weights_t{opts.block_assigning_vector_nns_weight, opts.block_assigning_vector_dist_weight,
-                                opts.block_assigning_vector_angle_weight}
-        : block_score_weights_t{opts.block_assigning_graph_nns_weight, opts.block_assigning_graph_dist_weight,
-                                opts.block_assigning_graph_angle_weight};
-    return parallel_nns_assign_algo(graph, points_per_block, data_file, mapped_data.buf_as<T>(), weights);
+    const uint32_t l2_rerank_k = vector_layout_options
+        ? opts.block_assigning_vector_l2_rerank_k
+        : opts.block_assigning_graph_l2_rerank_k;
+    return parallel_nns_assign_algo(graph, points_per_block, data_file, mapped_data.buf_as<T>(), l2_rerank_k);
 }
 
 template <typename T>
 blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &opts, float *center_vecs,
                                              size_t centers_num, const mmaped_graph_t &graph,
                                              size_t points_per_block, const fbin_file_t &data_file,
-                                             bool vector_weights,
+                                             bool vector_layout_options,
                                              faiss::gpu::StandardGpuResources *gpu_res = nullptr)
 {
     const size_t topk = opts.block_assigning_clust_topk;
@@ -814,12 +918,10 @@ blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &op
                                                   mmaped_data_file.buf_as<T>(), data_file.num_points, opts, gpu_res);
     diskann::cout << timer.elapsed_seconds_for_step("BlocksAssign: batched cluster assignment")
                   << ", temporary_file_bytes=" << assignments.temporary_bytes() << std::endl;
-    const block_score_weights_t weights = vector_weights
-        ? block_score_weights_t{opts.block_assigning_vector_nns_weight, opts.block_assigning_vector_dist_weight,
-                                opts.block_assigning_vector_angle_weight}
-        : block_score_weights_t{opts.block_assigning_graph_nns_weight, opts.block_assigning_graph_dist_weight,
-                                opts.block_assigning_graph_angle_weight};
-    return parallel_nns_assign_algo(graph, points_per_block, data_file, mmaped_data_file.buf_as<T>(), weights,
+    const uint32_t l2_rerank_k = vector_layout_options
+        ? opts.block_assigning_vector_l2_rerank_k
+        : opts.block_assigning_graph_l2_rerank_k;
+    return parallel_nns_assign_algo(graph, points_per_block, data_file, mmaped_data_file.buf_as<T>(), l2_rerank_k,
                                     &assignments, static_cast<uint32_t>(topk));
 }
 
@@ -830,7 +932,7 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
                                           const diskann::Metric compareMetric,
                                           size_t points_per_block,
                                           const disk_builder_extra_opts_t& opts,
-                                          bool use_gpu, bool use_vector_layout_weights)
+                                          bool use_gpu, bool use_vector_layout_options)
 {
     if (points_per_block == 0)
         throw std::invalid_argument("assign_points_to_blocks: points_per_block must be non-zero");
@@ -880,9 +982,9 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
             return nns_simple_assign_algo(opts, graph, points_per_block, data_file, gpu_res.get());
         if (opts.block_assigning_algo == "nns_max")
             return nns_max_assign_algo<T>(opts, graph, points_per_block, data_file,
-                                          use_vector_layout_weights, gpu_res.get());
+                                          use_vector_layout_options, gpu_res.get());
         return nns_max_w_clust_assign_algo<T>(opts, center_vecs, centers_num, graph, points_per_block,
-                                              data_file, use_vector_layout_weights, gpu_res.get());
+                                              data_file, use_vector_layout_options, gpu_res.get());
     }
     else{
         throw diskann::ANNException("assign_points_to_blocks: Unknown assign algo: " + opts.block_assigning_algo,

@@ -233,24 +233,12 @@ int main(int argc, char **argv)
         optional_configs.add_options()("block_assigning_clust_topk",
                                        po::value<uint32_t>(&extra_opts.block_assigning_clust_topk)->default_value(extra_opts.block_assigning_clust_topk),
                                        "Assign each point to k cluters.");
-        optional_configs.add_options()("block_assigning_graph_nns_weight",
-                                       po::value<float>(&extra_opts.block_assigning_graph_nns_weight)->default_value(extra_opts.block_assigning_graph_nns_weight),
-                                       "Graph-layout weight for neighborhood overlap (higher is better).")
-                                      ("block_assigning_graph_dist_weight",
-                                       po::value<float>(&extra_opts.block_assigning_graph_dist_weight)->default_value(extra_opts.block_assigning_graph_dist_weight),
-                                       "Graph-layout weight for vector distance (lower is better).")
-                                      ("block_assigning_graph_angle_weight",
-                                       po::value<float>(&extra_opts.block_assigning_graph_angle_weight)->default_value(extra_opts.block_assigning_graph_angle_weight),
-                                       "Graph-layout weight for angular similarity (higher is better).")
-                                      ("block_assigning_vector_nns_weight",
-                                       po::value<float>(&extra_opts.block_assigning_vector_nns_weight)->default_value(extra_opts.block_assigning_vector_nns_weight),
-                                       "Vector-layout weight for neighborhood overlap (higher is better).")
-                                      ("block_assigning_vector_dist_weight",
-                                       po::value<float>(&extra_opts.block_assigning_vector_dist_weight)->default_value(extra_opts.block_assigning_vector_dist_weight),
-                                       "Vector-layout weight for vector distance (lower is better).")
-                                      ("block_assigning_vector_angle_weight",
-                                       po::value<float>(&extra_opts.block_assigning_vector_angle_weight)->default_value(extra_opts.block_assigning_vector_angle_weight),
-                                       "Vector-layout weight for angular similarity (higher is better).");
+        optional_configs.add_options()("block_assigning_graph_l2_rerank_k",
+                                       po::value<uint32_t>(&extra_opts.block_assigning_graph_l2_rerank_k)->default_value(extra_opts.block_assigning_graph_l2_rerank_k),
+                                       "Number of graph-layout candidates reranked by squared L2 distance to the block centroid; 0 disables reranking.")
+                                      ("block_assigning_vector_l2_rerank_k",
+                                       po::value<uint32_t>(&extra_opts.block_assigning_vector_l2_rerank_k)->default_value(extra_opts.block_assigning_vector_l2_rerank_k),
+                                       "Number of vector-layout candidates reranked by squared L2 distance to the block centroid; 0 disables reranking.");
         optional_configs.add_options()("block_size",
                                        po::value<uint32_t>(&extra_opts.block_size)->default_value(extra_opts.block_size),
                                        "Graph block size. In legacy mode it contains vectors and neighbors.");

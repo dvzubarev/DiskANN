@@ -66,14 +66,10 @@ struct disk_builder_extra_opts_t{
 
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;
-    // Candidate score weights for graph and vector physical layouts. Graph-neighbor
-    // overlap and angular similarity are maximized; vector distance is minimized.
-    float block_assigning_graph_nns_weight = 1.0f;
-    float block_assigning_graph_dist_weight = 0.0f;
-    float block_assigning_graph_angle_weight = 0.0f;
-    float block_assigning_vector_nns_weight = 0.0f;
-    float block_assigning_vector_dist_weight = 1.0f;
-    float block_assigning_vector_angle_weight = 0.0f;
+    // Number of graph-scored candidates reranked by squared L2 distance to
+    // the current block centroid. Zero disables geometric reranking.
+    uint32_t block_assigning_graph_l2_rerank_k = 0;
+    uint32_t block_assigning_vector_l2_rerank_k = 0;
     uint32_t block_size = 4096;
     uint32_t vector_block_size = 4096;
     bool separate_graph_vector_data = false;
