@@ -1084,6 +1084,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
                              const std::string& out_data_file,
                              bool use_gpu=true)
 {
+    Timer timer;
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
     T* base_vecs = mmaped_data_file.buf_as<T>();
 
@@ -1095,6 +1096,8 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
 
     //collect candidates
     batched_assign_helper_t<T> hb(opts, R, dim, center_vecs, centers_num);
+    diskann::cout << timer.elapsed_seconds_for_step("StartersAssign: data mmap and batch setup") << std::endl;
+    timer.reset();
 
     diskann::cout<<"AsignStarters(Batched algo): base sz="<<data_file.num_points<<", batches="<<
                  std::min(batches_num, opts.starters_max_assigned_batches)<<
@@ -1107,13 +1110,19 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
         diskann::cout<<"AsignStarters(Batched algo): #"<<hb.cur_batch_<<", batch offs="<<offs<<", cnt="<<vecs_cnt<<std::endl;
         hb.assign_batch(batch_vecs, vecs_cnt, center_vecs, use_gpu, offs);
     }
+    diskann::cout << timer.elapsed_seconds_for_step("StartersAssign: batched candidate collection") << std::endl;
+    timer.reset();
 
-    //finalize
-
+    // Finalize candidates using the memory graph.
+    Timer graph_timer;
     mmaped_graph_t graph(mem_index_file, data_file.num_points);
     assert (graph.num_nodes() == data_file.num_points);
+    diskann::cout << graph_timer.elapsed_seconds_for_step("StartersAssign: graph mmap/index setup") << std::endl;
 
     auto [starters_cnt_arr, assigned_starters] = hb.finalize(graph, base_vecs, data_file.num_points);
+    diskann::cout << timer.elapsed_seconds_for_step("StartersAssign: finalize starter assignments") << std::endl;
+    timer.reset();
+
     InMemGraphStore starters_graph(centers_num, hb.starters_graph_degree_);
     for (int cn=0; cn < centers_num; ++cn){
         auto& nns = starters_graph.neighbours(cn);
@@ -1122,8 +1131,11 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
     }
     print_graph_stat(starters_graph, centers_num, "End of starters assign iter");
     diskann::cout<<std::endl;
+    diskann::cout << timer.elapsed_seconds_for_step("StartersAssign: starter graph construction") << std::endl;
+    timer.reset();
 
     starters_graph.store(out_data_file, centers_num, 0, 0);
+    diskann::cout << timer.elapsed_seconds_for_step("StartersAssign: store starter graph") << std::endl;
 }
 
 // ** NNS assign algo
