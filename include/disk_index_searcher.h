@@ -167,6 +167,7 @@ struct block_io_stats_t
     uint64_t discard_ms = 0;
     uint64_t io_ms = 0;
     uint64_t weighted_io_ms = 0;
+    double sampling_seconds = 0;
 
     double reads_per_second = 0;
     double read_mib_per_second = 0;

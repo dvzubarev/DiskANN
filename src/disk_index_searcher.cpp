@@ -86,6 +86,7 @@ struct block_counters_t
     uint64_t writes = 0, sectors_written = 0, write_ms = 0;
     uint64_t io_ms = 0, weighted_io_ms = 0;
     uint64_t discards = 0, sectors_discarded = 0, discard_ms = 0;
+    std::chrono::steady_clock::time_point sampled_at;
     bool temperature_available = false;
     double temperature_celsius = 0;
 };
@@ -249,6 +250,7 @@ block_counters_t read_block_counters(const std::string &configured_device)
     uint64_t value = 0;
     while (input >> value)
         fields.push_back(value);
+    counters.sampled_at = std::chrono::steady_clock::now();
     if (fields.size() < 11)
         throw std::runtime_error("Unexpected /sys/class/block/" + counters.device + "/stat format");
 
@@ -293,6 +295,7 @@ block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const 
         return stats;
     stats.available = true;
     stats.device = after.device;
+    stats.sampling_seconds = elapsed_seconds;
     stats.reads = counter_delta(after.reads, before.reads);
     stats.sectors_read = counter_delta(after.sectors_read, before.sectors_read);
     stats.read_ms = counter_delta(after.read_ms, before.read_ms);
@@ -531,6 +534,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.block_io.discard_ms += res.block_io.discard_ms;
         result.block_io.io_ms += res.block_io.io_ms;
         result.block_io.weighted_io_ms += res.block_io.weighted_io_ms;
+        result.block_io.sampling_seconds += res.block_io.sampling_seconds;
         result.block_io.temperature_available =
             result.block_io.temperature_available && res.block_io.temperature_available;
         result.block_io.temperature_before_celsius += res.block_io.temperature_before_celsius / count;
@@ -589,8 +593,8 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         totals.weighted_io_ms = result.block_io.weighted_io_ms;
         const uint64_t logical_bytes =
             static_cast<uint64_t>(result.logical_read_kib_per_query * 1024.0 * result.query_count);
-        result.block_io =
-            calculate_block_io_stats(zero, totals, result.elapsed_seconds, result.query_count, logical_bytes);
+        result.block_io = calculate_block_io_stats(zero, totals, result.block_io.sampling_seconds,
+                                                   result.query_count, logical_bytes);
         result.block_io.temperature_available = temperature_available;
         result.block_io.temperature_before_celsius = temperature_before_celsius;
         result.block_io.temperature_after_celsius = temperature_after_celsius;
@@ -1392,8 +1396,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
                                           result.stages.full_vector_distance_work_us;
     result.stages.other_work_us = std::max(0.0, total_query_work_us - measured_stage_work_us);
     result.logical_read_kib_per_query = query_num_ > 0 ? logical_read_bytes / 1024.0 / query_num_ : 0;
+    const double block_sampling_seconds =
+        std::chrono::duration<double>(block_after.sampled_at - block_before.sampled_at).count();
     result.block_io =
-        calculate_block_io_stats(block_before, block_after, result.elapsed_seconds, query_num_, logical_read_bytes);
+        calculate_block_io_stats(block_before, block_after, block_sampling_seconds, query_num_, logical_read_bytes);
     result.filesystem_cache = calculate_filesystem_cache_stats(filesystem_cache_before, filesystem_cache_after);
 
     if (!opts_.run_stats_csv.empty())
