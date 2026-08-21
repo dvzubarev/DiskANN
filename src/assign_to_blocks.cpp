@@ -286,9 +286,9 @@ class cluster_assignment_view
     cluster_assignment_view(size_t count, const std::string &tmp_dir)
     {
         bytes_ = checked_product(count, sizeof(uint32_t), "cluster assignments");
-        // Keep small assignments in RAM. Large assignments are explicitly
-        // mmap-backed instead of relying on allocation failure.
-        constexpr size_t memory_threshold = size_t{1} << 30;
+        // Keep assignments up to 12 GiB in RAM. Larger assignments are
+        // explicitly mmap-backed instead of relying on allocation failure.
+        constexpr size_t memory_threshold = size_t{12} << 30;
         if (bytes_ <= memory_threshold)
         {
             memory_.resize(count);
@@ -376,12 +376,14 @@ cluster_assignment_view assign_centers_batched(float *center_vecs, size_t center
     const size_t result_count = checked_product(base_num, topk, "N * cluster topk");
     cluster_assignment_view result(result_count, opts.local_tmp_dir);
 
-    // Bound KNN outputs and non-float conversion to approximately 1 GiB,
-    // while allowing up to 100M points when vectors/results are small.
+    // Bound the per-batch FAISS outputs and CPU conversion buffer to 6 GiB,
+    // while allowing up to 100M points when vectors/results are small. GPU
+    // top-k does not use the CPU float conversion buffer.
     constexpr size_t max_batch_points = 100'000'000;
     constexpr size_t working_bytes = size_t{6} << 30;
-    const size_t per_point = checked_product(topk, sizeof(float) + sizeof(int64_t), "KNN result bytes") +
-                             (std::is_same_v<T, float> ? 0 : checked_product(dim, sizeof(float), "conversion bytes"));
+    const size_t knn_result_bytes = topk * (sizeof(float) + sizeof(int64_t));
+    const size_t conversion_bytes = gpu_res == nullptr && !std::is_same_v<T, float> ? dim * sizeof(float) : 0;
+    const size_t per_point = knn_result_bytes + conversion_bytes;
     const size_t batch_capacity =
         std::max<size_t>(1, std::min(max_batch_points, working_bytes / std::max<size_t>(1, per_point)));
     diskann::cout << "BlocksAssign: cluster KNN batch_points=" << batch_capacity << std::endl;
