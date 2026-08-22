@@ -38,8 +38,9 @@ struct search_extra_args{
     size_t starters_max_degree;
 
     uint32_t local_cache_max_size;
-    bool calc_dist_from_block_points;
+    bool calc_dist_from_block_points = false;
     bool use_all_cached_orig_vecs=false;
+    bool cache_block_points = false;
 
     uint32_t SL;
 

@@ -1003,6 +1003,7 @@ class BatchedSearch
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+                args.cache_block_points = opts_.cache_block_points;
                 args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
                 args.async_io_queue_depth = opts_.async_io_queue_depth;
                 args.async_use_page_cache = opts_.use_os_page_cache;
@@ -1282,6 +1283,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
             args.local_cache_max_size = opts_.local_cache_max_size;
             args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
             args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+            args.cache_block_points = opts_.cache_block_points;
             args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
             args.async_io_queue_depth = opts_.async_io_queue_depth;
             args.async_use_page_cache = opts_.use_os_page_cache;
@@ -1640,6 +1642,7 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+                args.cache_block_points = opts_.cache_block_points;
                 args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
                 args.async_io_queue_depth = opts_.async_io_queue_depth;
                 args.async_use_page_cache = opts_.use_os_page_cache;

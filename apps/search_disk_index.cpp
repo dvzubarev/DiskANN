@@ -186,6 +186,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("local_cache_max_size", extra_opts.local_cache_max_size);
                 add("calc_dist_from_block_points", extra_opts.calc_dist_from_block_points);
                 add("use_all_cached_orig_vecs", extra_opts.use_all_cached_orig_vecs);
+                add("cache_block_points", extra_opts.cache_block_points);
                 add("starters_enabled", extra_opts.enable_starters);
                 add("starters_topk", extra_opts.starters_topk);
                 add("starters_degree", extra_opts.starters_degree);
@@ -850,6 +851,8 @@ int main(int argc, char **argv)
                                        "Add all points and their neighbour from the block to the search queue.");
         optional_configs.add_options()("use_all_cached_orig_vecs", po::bool_switch()->default_value(false),
                                        "Add all original vectors from the loaded blocks to the final neighbors list(full_retset).");
+        optional_configs.add_options()("cache_block_points", po::bool_switch()->default_value(false),
+                                       "Add all points from loaded blocks to the local cache of each search thread");
         optional_configs.add_options()("async_vector_candidate_policy",
                                        po::value<std::string>(&extra_opts.async_vector_candidate_policy)->default_value(extra_opts.async_vector_candidate_policy),
                                        "Separate layout policy: expanded_only or graph_block_all.");
@@ -928,6 +931,8 @@ int main(int argc, char **argv)
             extra_opts.calc_dist_from_block_points = true;
         if (vm["use_all_cached_orig_vecs"].as<bool>())
             extra_opts.use_all_cached_orig_vecs = true;
+        if (vm["cache_block_points"].as<bool>())
+            extra_opts.cache_block_points = true;
         if (vm["use_os_page_cache"].as<bool>())
             extra_opts.use_os_page_cache = true;
         if (extra_opts.warmup_seconds < 0 || extra_opts.warmup_query_fraction <= 0 ||

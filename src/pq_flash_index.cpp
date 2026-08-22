@@ -2408,7 +2408,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             const uint32_t *record = reinterpret_cast<const uint32_t *>(block_data + slot * _graph_record_bytes);
             if (record[0] > _max_degree)
                 throw ANNException("Corrupt graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
-            cache.insert_nhood(id, record + 1, record[0]);
+            if (extra_args.cache_block_points) cache.insert_nhood(id, record + 1, record[0]);
             if (extra_args.async_vector_candidate_policy == "graph_block_all") submit_candidate(id);
         }
         for (uint32_t id : block.requested_ids)
@@ -2677,12 +2677,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             if (count > _max_degree)
                 throw ANNException("Corrupt combined graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
             if (requested.find(id) != requested.end()) continue;
-            if (!extra_args.calc_dist_from_block_points)
-            {
+            if (extra_args.cache_block_points and !extra_args.calc_dist_from_block_points){
                 cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim), nhood + 1, count);
-                continue;
-            }
-            if (visited.insert(id).second)
+            } else if (extra_args.calc_dist_from_block_points and visited.insert(id).second)
             {
                 full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
                 Timer timer;
@@ -3037,11 +3034,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                     nnbrs = (uint64_t)(*node_buf);
                     node_fp_coords = offset_to_node_coords(node_disk_buf);
                 }else{
-                    if (not extra_args.calc_dist_from_block_points) {
+                    if (extra_args.cache_block_points and not extra_args.calc_dist_from_block_points) {
                         cache.insert(bidx, (const T*)block, get_data_dim(),
                                      (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
                                      nns);
-                    }else{
+                    }else if (extra_args.calc_dist_from_block_points) {
                         cpu_timer.reset();
                         if (visited.insert(bidx).second) {
                             auto distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);

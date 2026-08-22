@@ -72,6 +72,8 @@ struct search_disk_extra_opts
     uint32_t local_cache_max_size = 3000;
     bool calc_dist_from_block_points = false;
     bool use_all_cached_orig_vecs = false;
+    bool cache_block_points = false;
+
 
     std::string async_vector_candidate_policy = "expanded_only";
     uint32_t async_io_queue_depth = 128;
