@@ -433,6 +433,7 @@ struct BuildConfig
 
     // Optional graph-locality block assignment. "none" keeps identity layout.
     std::string block_assigning_algo = "none";
+    uint32_t block_assigning_clust_topk = 1;
 
     // Experimental graph-only + mandatory full-vector file layout.
     bool separate_graph_vector_data = false;
@@ -445,7 +446,8 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
                diskann::DiskannBuildWorkMode work_mode, size_t points_limit,
                uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
                uint32_t partition_num = 0, bool separate_graph_vector_data = false,
-               uint32_t vector_block_size = 4096, const std::string &block_assigning_algo = "none")
+               uint32_t vector_block_size = 4096, const std::string &block_assigning_algo = "none",
+               uint32_t block_assigning_clust_topk = 1, uint32_t create_base_topk_assignment = 0)
 {
     diskann::defaults::init_block_size(4096);
 
@@ -458,6 +460,8 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.separate_graph_vector_data = separate_graph_vector_data;
     opts.vector_block_size = vector_block_size;
     opts.block_assigning_algo = block_assigning_algo;
+    opts.block_assigning_clust_topk = block_assigning_clust_topk;
+    opts.create_base_topk_assignment = create_base_topk_assignment;
 
     omp_set_num_threads((int)num_threads);
 
@@ -567,6 +571,17 @@ int run_assign_starters(const diskann::index_artifacts_t &artifacts, const Build
                       cfg.base_limit, cfg.T, cfg.create_n_starters);
 }
 
+/// Optional step: assign every base point to its nearest starter centers.
+int run_assign_base_points_to_centers(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_BASE_POINTS_TO_CENTERS,
+                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
+                      /*separate_graph_vector_data=*/false, /*vector_block_size=*/4096,
+                      cfg.block_assigning_algo, cfg.block_assigning_clust_topk,
+                      cfg.block_assigning_clust_topk + 1);
+}
+
 /// Optional step: assign points to graph-locality blocks. The generated maps
 /// are consumed by both layout creation and search.
 int run_assign_points_to_blocks(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
@@ -574,7 +589,8 @@ int run_assign_points_to_blocks(const diskann::index_artifacts_t &artifacts, con
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_POINTS_TO_BLOCKS,
                       cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
-                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo);
+                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
+                      cfg.block_assigning_clust_topk);
 }
 
 /// Final step: create the on-disk layout, producing `<out>/..._disk.index`.
@@ -585,7 +601,8 @@ int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T,
                       /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
-                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo);
+                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
+                      cfg.block_assigning_clust_topk);
 }
 
 /// Run the six required build steps and optional block-assignment step,
@@ -602,6 +619,7 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
     std::string encode_base_dir = work_prefix + "/encode_base";
     std::string build_graph_dir = work_prefix + "/build_graph";
     std::string assign_starters_dir = work_prefix + "/assign_starters";
+    std::string assign_base_points_to_centers_dir = work_prefix + "/assign_base_points_to_centers";
     std::string assign_points_to_blocks_dir = work_prefix + "/assign_points_to_blocks";
     std::string create_disc_layout_dir = work_prefix + "/create_disc_layout";
     // Partitioned build: each stage writes to its own directory.
@@ -737,9 +755,24 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::assign_starters) + "_starters.bin_graph.bin"));
     }
 
+    const bool needs_center_assignments =
+        cfg.block_assigning_algo == "clust" || cfg.block_assigning_algo == "nns_max_clust";
+    if (needs_center_assignments)
+    {
+        BOOST_TEST_MESSAGE("[6/8] assign_base_points_to_centers");
+        diskann::index_artifacts_t a;
+        a.output_prefix = assign_base_points_to_centers_dir;
+        a.base_path = paths.base_file;
+        a.set_input(diskann::Artifact::train_starters, train_starters_dir);
+        BOOST_TEST(run_assign_base_points_to_centers(a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(
+            a.resolve(diskann::Artifact::assign_base_points_to_centers) + "_starters.bin_assignments.ibin"));
+    }
+
     if (cfg.block_assigning_algo != "none")
     {
-        BOOST_TEST_MESSAGE("[6/7] assign_points_to_blocks");
+        BOOST_TEST_MESSAGE((needs_center_assignments ? "[7/8] assign_points_to_blocks"
+                                                     : "[6/7] assign_points_to_blocks"));
         diskann::index_artifacts_t a;
         a.output_prefix = assign_points_to_blocks_dir;
         a.base_path = paths.base_file;
@@ -748,13 +781,15 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         else
             a.set_input(diskann::Artifact::build_graph, build_graph_dir);
         a.set_input(diskann::Artifact::train_starters, train_starters_dir);
+        if (needs_center_assignments)
+            a.set_input(diskann::Artifact::assign_base_points_to_centers, assign_base_points_to_centers_dir);
         BOOST_TEST(run_assign_points_to_blocks(a, cfg) == 0);
         BOOST_TEST(diskann::file_exists(assign_points_to_blocks_dir + "_idx2block_map.ibin"));
         BOOST_TEST(diskann::file_exists(assign_points_to_blocks_dir + "_block2idx_map.ibin"));
     }
 
     BOOST_TEST_MESSAGE((cfg.block_assigning_algo == "none" ? "[6/6] create_disc_layout"
-                                                            : "[7/7] create_disc_layout"));
+                        : (needs_center_assignments ? "[8/8] create_disc_layout" : "[7/7] create_disc_layout")));
     {
         diskann::index_artifacts_t a;
         a.output_prefix = create_disc_layout_dir;
@@ -1150,7 +1185,7 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_blocks_mapping, DiskInde
     bcfg.graph_L = 32;
     bcfg.disk_layout_L = 32;
     bcfg.create_n_starters = 100;
-    bcfg.block_assigning_algo = "nns_max";
+    bcfg.block_assigning_algo = "nns_max_clust";
 
     build_disk_pipeline(paths, index_prefix, bcfg);
 

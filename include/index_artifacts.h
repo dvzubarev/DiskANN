@@ -45,6 +45,7 @@ namespace diskann
 ///   build_graph           -> "_mem.index"                   [WM_BUILD_GRAPH]
 ///   create_disc_layout    -> "_disk.index", "_medoids.bin", "_centroids.bin" [WM_CREATE_DISC_LAYOUT]
 ///   assign_points_to_blocks -> "_idx2block_map.ibin", "_block2idx_map.ibin" [WM_ASSIGN_POINTS_TO_BLOCKS]
+///   assign_base_points_to_centers -> "_starters.bin_assignments.ibin" [WM_ASSIGN_BASE_POINTS_TO_CENTERS]
 ///   train_starters        -> "_starters.bin"                [WM_TRAIN_STARTERS]
 ///   assign_starters       -> "_starters.bin_graph.bin"      [WM_ASSIGN_STARTERS]
 ///   partition_init        -> "_tempFiles_centroids.bin"     [WM_PARTITION_INIT]
@@ -57,6 +58,7 @@ enum class Artifact : uint8_t
     build_graph,
     create_disc_layout,
     assign_points_to_blocks,
+    assign_base_points_to_centers,
     train_starters,
     assign_starters,
     partition_init,
@@ -82,6 +84,8 @@ inline constexpr Artifact artifact_from_name(std::string_view name) noexcept
         return Artifact::create_disc_layout;
     if (name == "assign_points_to_blocks")
         return Artifact::assign_points_to_blocks;
+    if (name == "assign_base_points_to_centers")
+        return Artifact::assign_base_points_to_centers;
     if (name == "train_starters")
         return Artifact::train_starters;
     if (name == "assign_starters")
@@ -132,6 +136,8 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
         return "create_disc_layout";
     case Artifact::assign_points_to_blocks:
         return "assign_points_to_blocks";
+    case Artifact::assign_base_points_to_centers:
+        return "assign_base_points_to_centers";
     case Artifact::train_starters:
         return "train_starters";
     case Artifact::assign_starters:

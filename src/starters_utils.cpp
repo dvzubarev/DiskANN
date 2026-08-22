@@ -1,5 +1,7 @@
 #include "starters_utils.h"
 
+#include "assign_centers.h"
+
 #include <algorithm>
 
 #include "utils.h"
@@ -1437,7 +1439,6 @@ void train_starters(const fbin_file_t& data_file,
         //TODO add timer
         dispatch_clusterize(train_data, data_file.num_points, data_file.dim, compareMetric, opts, center_vecs_path, true);
         diskann::cout<<" Written "<<opts.create_n_starters<<" to the "<< center_vecs_path<< " file";
-        // return opts.create_n_starters;
     }
 
 

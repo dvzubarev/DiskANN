@@ -15,6 +15,7 @@
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"
 #endif
+#include "assign_centers.h"
 #include "assign_to_blocks.h"
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
@@ -36,6 +37,7 @@ struct block_files
         std::filesystem::remove(stem + ".data");
         std::filesystem::remove(stem + ".graph");
         std::filesystem::remove(stem + ".centers");
+        std::filesystem::remove(diskann::center_assignments_path(stem + ".centers"));
     }
     std::string stem;
 };
@@ -101,6 +103,9 @@ void run_cluster_assignment_type()
     block_files files;
     write_vectors<T>(files.stem + ".data", 7, 2);
     write_vectors<float>(files.stem + ".centers", 3, 2);
+    // Persist one extra center per point; block assignment must use only its requested prefix.
+    write_vector_values<uint32_t>(diskann::center_assignments_path(files.stem + ".centers"), 7, 3,
+                                  {0, 1, 2, 0, 2, 1, 1, 0, 2, 1, 2, 0, 2, 1, 0, 2, 0, 1, 0, 1, 2});
     write_graph(files.stem + ".graph", {{1, 2}, {0, 2}, {0, 1}, {4, 5}, {3, 5}, {3, 4}, {0, 1}});
     diskann::fbin_file_t data(files.stem + ".data");
     diskann::disk_builder_extra_opts_t opts;

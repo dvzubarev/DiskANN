@@ -51,8 +51,8 @@ int main(int argc, char **argv)
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
                                        "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
-                                       "assign_points_to_blocks, train_starters, assign_starters, partition_init, "
-                                       "partition_build_index, partition_merge. "
+                                       "assign_points_to_blocks, assign_base_points_to_centers, train_starters, "
+                                       "assign_starters, partition_init, partition_build_index, partition_merge. "
                                        "Use partition_build_index<N> to route an individual shard index. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("data_path", po::value<std::string>(&data_path)->required(),
@@ -153,6 +153,9 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.create_n_starters)->default_value(extra_opts.create_n_starters),
                                        "Clusterize training dataset and store centroids n for using as starters at search time."
                                        " If create_n_starters is zero do nothing.");
+        optional_configs.add_options()("create_base_topk_assignment",
+                                       po::value<uint32_t>(&extra_opts.create_base_topk_assignment)->default_value(extra_opts.create_base_topk_assignment),
+                                       "Persist the top-k nearest starter IDs for every base point after training; zero disables assignment generation.");
         optional_configs.add_options()("starters_clusterize_algo",
                                        po::value<std::string>(&extra_opts.starters_clusterize_algo)->default_value(extra_opts.starters_clusterize_algo),
                                        "Clustering algorithm: kmeans (default), kmeans++, bal-kmeans (balanced K-means).");
@@ -252,8 +255,8 @@ int main(int argc, char **argv)
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
 
-        optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_starters,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout"),
-                                       "Comma separated list of modes (train_codec,train_starters,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout)");
+        optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout"),
+                                       "Comma separated list of modes (train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout)");
         optional_configs.add_options()("generate_sample_from_base", po::bool_switch()->default_value(false),
                                        "One use of a sample is to warmup caches at the search time.");
 
@@ -340,7 +343,7 @@ int main(int argc, char **argv)
         if (vm["starters_diversify"].as<bool>())
             extra_opts.starters_diversify = true;
 
-        // "train_codec,train_starters,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout";
+        // "train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout";
         using std::operator""sv;
         using wm_t = diskann::DiskannBuildWorkMode;
         for(auto m : std::views::split(work_mode_str, ',')){
@@ -358,6 +361,8 @@ int main(int argc, char **argv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_CREATE_DISC_LAYOUT);
             else if(std::string_view(m) == "assign_points_to_blocks"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ASSIGN_POINTS_TO_BLOCKS);
+            else if(std::string_view(m) == "assign_base_points_to_centers"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ASSIGN_BASE_POINTS_TO_CENTERS);
             else if(std::string_view(m) == "partition_init"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_PARTITION_INIT);
             else if(std::string_view(m) == "partition_build_index"sv)

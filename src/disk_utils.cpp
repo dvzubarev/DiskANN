@@ -21,6 +21,7 @@
 #include "tsl/robin_set.h"
 #include "fbin_file.h"
 #include "faiss_mcq.h"
+#include "assign_centers.h"
 #include "starters_utils.h"
 #include "faiss_graph_builders.h"
 #include "mmaped_graph_store.h"
@@ -1761,6 +1762,8 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     std::string medoids_path = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
     std::string centroids_path = artifacts.resolve(Artifact::partition_merge) + "_centroids.bin";
     std::string center_vecs_path = artifacts.resolve(Artifact::train_starters) + "_starters.bin";
+    std::string center_assignments_file = center_assignments_path(
+        artifacts.resolve(Artifact::assign_base_points_to_centers) + "_starters.bin");
     // The starter->base graph is produced by assign_starters and read only at
     // search; it lives under the assign_starters prefix.
     std::string starters_graph_path = artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
@@ -1921,6 +1924,14 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         diskann::cout << timer.elapsed_seconds_for_step("train starters") << std::endl;
     }
 
+    if ((extra_opts.work_mode & WM_ASSIGN_BASE_POINTS_TO_CENTERS) &&
+        extra_opts.create_base_topk_assignment != 0)
+    {
+        timer.reset();
+        assign_base_points_to_centers<T>(data_file, center_vecs_path, center_assignments_file, extra_opts);
+        diskann::cout << timer.elapsed_seconds_for_step("assign base points to centers") << std::endl;
+    }
+
 // Gopal. Splitting diskann_dll into separate DLLs for search and build.
 // This code should only be available in the "build" DLL.
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
@@ -1990,13 +2001,13 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         };
         blocks_mapping_t graph_mapping = assign_points_to_blocks<T>(
             data_file, center_vecs_path, mem_index_path, diskann::Metric::L2,
-            graph_points_per_layout_block(), extra_opts, true, false);
+            graph_points_per_layout_block(), extra_opts, true, false, center_assignments_file);
         save_mapping(graph_mapping, idx2block_mapping_path, block2idx_mapping_path);
         if (extra_opts.separate_graph_vector_data)
         {
             blocks_mapping_t vector_mapping = assign_points_to_blocks<T>(
                 data_file, center_vecs_path, mem_index_path, diskann::Metric::L2,
-                vector_points_per_layout_block(), extra_opts, true, true);
+                vector_points_per_layout_block(), extra_opts, true, true, center_assignments_file);
             save_mapping(vector_mapping, vector_idx2block_mapping_path, vector_block2idx_mapping_path);
         }
         diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;

@@ -22,6 +22,7 @@ enum DiskannBuildWorkMode : uint32_t
     WM_PARTITION_BUILD_INDEX = 128,
     WM_PARTITION_MERGE = 256,
     WM_ASSIGN_POINTS_TO_BLOCKS = 512,
+    WM_ASSIGN_BASE_POINTS_TO_CENTERS = 1024,
 };
 inline bool work_mode_contain_training(DiskannBuildWorkMode wm){
     return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS;
@@ -40,6 +41,9 @@ struct disk_builder_extra_opts_t{
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;
+    // Persist this many nearest starter IDs per base point after training.
+    // Zero disables point assignment generation.
+    uint32_t create_base_topk_assignment = 0;
     std::string starters_clusterize_algo = "kmeans";
     bool starters_clust_spherical = false;
 

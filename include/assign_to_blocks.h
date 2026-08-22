@@ -115,6 +115,7 @@ template <typename T>
 blocks_mapping_t assign_points_to_blocks(const fbin_file_t &data_file, const std::string &starter_centers_vecs_path,
                                          const std::string &mem_index_file, const diskann::Metric compareMetric,
                                          size_t points_per_block, const disk_builder_extra_opts_t &opts,
-                                         bool use_gpu = true, bool use_vector_layout_options = false);
+                                         bool use_gpu = true, bool use_vector_layout_options = false,
+                                         const std::string &center_assignments_file = "");
 
 } // namespace diskann
