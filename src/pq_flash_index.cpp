@@ -11,6 +11,8 @@
 #include "distance_dispatch.h"
 #include "in_mem_data_store.h"
 #include "faiss_io.h"
+#include "faiss_codec.h"
+#include "faiss_rq_distance.h"
 
 #include <faiss/index_io.h>
 #include <faiss/impl/mapped_io.h>
@@ -890,13 +892,14 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         size_t temp, center_dim;
         float* cd;
         diskann::load_bin<float>(faiss_mcq_meta_file, cd, temp, center_dim, 8);
-        _faiss_centroid.reset(cd);
+        std::unique_ptr<float[]> centroid(cd);
 
         if ((center_dim != original_vecs_dim) || (temp != 1)){
             diskann::cout << "Error reading mcq meta file " << faiss_mcq_meta_file << ". file_dim  = " << center_dim
             << ", file_cols = " << temp << " but expecting " << original_vecs_dim << " entries in 1 dimension.";
             throw diskann::ANNException("Error reading mcq meta file.", -1, __FUNCSIG__, __FILE__, __LINE__);
         }
+        validate_faiss_centroid(centroid.get(), center_dim);
     } else if(file_exists(pq_table_bin)){
         size_t pq_file_num_centroids;
         get_bin_metadata(pq_table_bin, pq_file_num_centroids, original_vecs_dim, METADATA_SIZE);
@@ -1913,13 +1916,24 @@ inline float rq_decode_norm(const faiss::AdditiveQuantizer* aq, uint8_t norm_i){
 }
 
 template <typename CodeT>
-float dist_from_LUT(faiss::AdditiveQuantizer* aq, const CodeT* code, uint8_t norm_i, const float* code_lut){
+float dist_from_LUT_impl(faiss::AdditiveQuantizer* aq, const CodeT* code, uint8_t norm_i,
+                         const float* code_lut){
     // Calculate the query/code inner product from the per-stage LUT. Codes are
     // unpacked by unpack_faiss_codes(), which makes these independent gathers
     // vectorizable despite their non-contiguous LUT addresses.
     const uint32_t lut_stride = uint32_t{1} << aq->nbits[0];
     const float accu = rq_lut_distance_dispatch(code, code_lut, static_cast<uint32_t>(aq->M), lut_stride);
     return rq_decode_norm(aq, norm_i) - 2.0f * accu;
+}
+
+float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint8_t* code, uint8_t norm_i,
+                    const float* code_lut){
+    return dist_from_LUT_impl(aq, code, norm_i, code_lut);
+}
+
+float dist_from_LUT(faiss::AdditiveQuantizer* aq, const uint16_t* code, uint8_t norm_i,
+                    const float* code_lut){
+    return dist_from_LUT_impl(aq, code, norm_i, code_lut);
 }
 
 template <typename CodeT>
@@ -1964,7 +1978,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
 
     for (size_t i = 0; i < this->_data_dim; i++){
         aligned_query_T[i] = query1[i];
-        prepared_query[i] = query1[i] - _faiss_centroid[i];
+        prepared_query[i] = static_cast<float>(query1[i]);
     }
 
 

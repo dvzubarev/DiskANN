@@ -7,6 +7,7 @@
 #include "distance.h"
 #include "fbin_file.h"
 #include "diskann_extra_opts.h"
+#include "faiss_codec.h"
 
 namespace diskann {
 

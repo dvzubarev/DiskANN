@@ -3,11 +3,19 @@
 
 #include <boost/test/unit_test.hpp>
 
+#include <memory>
 #include <type_traits>
 #include <vector>
 
+#include <faiss/IndexAdditiveQuantizer.h>
+#include <faiss/utils/distances.h>
+#include <faiss/utils/hamming.h>
+
 #include "distance.h"
 #include "distance_dispatch.h"
+#include "faiss_codec.h"
+#include "faiss_rq_distance.h"
+#include "ann_exception.h"
 
 BOOST_AUTO_TEST_SUITE(distance_tests)
 
@@ -131,6 +139,68 @@ BOOST_AUTO_TEST_CASE(rq_lut_distance_vectorizes_unpacked_uint8_and_uint16_codes)
 {
     check_rq_lut_distance<uint8_t>(256);
     check_rq_lut_distance<uint16_t>(1024);
+}
+
+BOOST_AUTO_TEST_CASE(centered_faiss_codecs_are_rejected)
+{
+    BOOST_CHECK_NO_THROW(diskann::validate_faiss_factory_string("RQ2x4_Nqint8"));
+    BOOST_CHECK_THROW(diskann::validate_faiss_factory_string("zmRQ2x4_Nqint8"), diskann::ANNException);
+
+    const std::vector<float> zero_centroid(8, 0.0f);
+    BOOST_CHECK_NO_THROW(diskann::validate_faiss_centroid(zero_centroid.data(), zero_centroid.size()));
+
+    std::vector<float> nonzero_centroid(8, 0.0f);
+    nonzero_centroid[3] = 4.25f;
+    BOOST_CHECK_THROW(diskann::validate_faiss_centroid(nonzero_centroid.data(), nonzero_centroid.size()),
+                      diskann::ANNException);
+}
+
+BOOST_AUTO_TEST_CASE(rq_packed_and_unpacked_lut_match_faiss_distance_computer)
+{
+    constexpr size_t dim = 8;
+    constexpr size_t train_count = 640;
+    constexpr size_t base_count = 7;
+
+    std::vector<float> training(train_count * dim);
+    for (size_t i = 0; i < train_count; ++i)
+        for (size_t d = 0; d < dim; ++d)
+            training[i * dim + d] =
+                10.0f + static_cast<float>((i * 17 + d * 31 + (i * d) % 23) % 101) * 0.125f;
+
+    faiss::IndexResidualQuantizer index(
+        dim, 2, 4, faiss::METRIC_L2, faiss::AdditiveQuantizer::ST_norm_qint8);
+    index.rq.cp.niter = 4;
+    index.train(train_count, training.data());
+    index.add(base_count, training.data() + 37 * dim);
+
+    std::vector<float> query(dim);
+    for (size_t d = 0; d < dim; ++d)
+        query[d] = 13.0f + static_cast<float>((d * 19 + 7) % 29) * 0.2f;
+
+    std::unique_ptr<faiss::FlatCodesDistanceComputer> dc(index.get_FlatCodesDistanceComputer());
+    dc->set_query(query.data());
+
+    faiss::AdditiveQuantizer *aq = index.aq;
+    std::vector<float> lut(aq->total_codebook_size);
+    aq->compute_LUT(1, query.data(), lut.data());
+    const float query_norm = faiss::fvec_norm_L2sqr(query.data(), dim);
+
+    std::vector<uint8_t> unpacked(aq->M);
+    for (size_t i = 0; i < base_count; ++i)
+    {
+        const uint8_t *packed_code = index.codes.data() + i * index.code_size;
+        const float expected = dc->distance_to_code(packed_code);
+        const float packed = query_norm + diskann::dist_from_LUT_unpack_codes(aq, packed_code, lut.data());
+
+        faiss::BitstringReader reader(packed_code, aq->code_size);
+        for (size_t m = 0; m < aq->M; ++m)
+            unpacked[m] = static_cast<uint8_t>(reader.read(aq->nbits[m]));
+        const uint8_t norm = static_cast<uint8_t>(reader.read(8));
+        const float unpacked_distance = query_norm + diskann::dist_from_LUT(aq, unpacked.data(), norm, lut.data());
+
+        BOOST_CHECK_SMALL(packed - expected, 1e-4f);
+        BOOST_CHECK_SMALL(unpacked_distance - expected, 1e-4f);
+    }
 }
 
 BOOST_AUTO_TEST_CASE(pq_preprocess_centers_and_rotates_query)

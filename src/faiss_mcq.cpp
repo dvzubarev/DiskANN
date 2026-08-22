@@ -16,36 +16,27 @@
 
 namespace diskann{
 
-
-
-void center_vecs(size_t num_train, uint32_t dim, float* train_data, std::vector<float>& centroid){
-
-
-    // If we use L2 distance, there is an option to
-    // translate all vectors to make them centered and
-    // then compute PQ. This needs to be set to false
-    // when using PQ for MIPS as such translations dont
-    // preserve inner products.
-    for (uint64_t d = 0; d < dim; d++)
+void validate_faiss_factory_string(const std::string &faiss_factory_str)
+{
+    if (faiss_factory_str.size() >= 2 && faiss_factory_str[0] == 'z' && faiss_factory_str[1] == 'm')
     {
-        for (uint64_t p = 0; p < num_train; p++)
-        {
-            centroid[d] += train_data[p * dim + d];
-        }
-        centroid[d] /= num_train;
-    }
-
-    for (uint64_t d = 0; d < dim; d++)
-    {
-        for (uint64_t p = 0; p < num_train; p++)
-        {
-            train_data[p * dim + d] -= centroid[d];
-        }
+        throw diskann::ANNException(
+            "The DiskANN-specific 'zm' Faiss factory prefix is no longer supported", -1);
     }
 }
 
-
-
+void validate_faiss_centroid(const float *centroid, size_t dim)
+{
+    for (size_t d = 0; d < dim; ++d)
+    {
+        if (centroid[d] != 0.0f)
+        {
+            throw diskann::ANNException(
+                "Centered Faiss codec metadata is no longer supported; rebuild the codec without the 'zm' prefix",
+                -1);
+        }
+    }
+}
 
 void set_index_opts(faiss::IndexFlatCodes* index){
     index->verbose = true;
@@ -67,15 +58,9 @@ void set_index_opts(faiss::IndexFlatCodes* index){
 int train_mcq(float* train_data,
               size_t num_train, uint32_t dim,
               const std::string& faiss_factory_str,
-              std::string mcq_path,
-              bool make_zero_mean)
+              std::string mcq_path)
 {
-    std::vector<float> centroid(dim);
-    std::fill(std::begin(centroid), std::end(centroid), 0);
-
-    if (make_zero_mean) {
-        center_vecs(num_train, dim, train_data, centroid);
-    }
+    std::vector<float> centroid(dim, 0.0f);
 
     auto index = faiss::index_factory(dim, faiss_factory_str.c_str(), faiss::MetricType::METRIC_L2);
     std::unique_ptr<faiss::IndexFlatCodes> storage;
@@ -157,6 +142,7 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
         << ", file_cols = " << temp << " but expecting " << data_file.dim << " entries in 1 dimension.";
         throw diskann::ANNException("Error reading mcq meta file.", -1, __FUNCSIG__, __FILE__, __LINE__);
     }
+    validate_faiss_centroid(centroid.get(), mcq_dim);
 
     std::unique_ptr<faiss::Index> index;
     FaissBackendIOReader reader(mcq_path);
@@ -187,11 +173,6 @@ int encode_vecs_with_mcq(const fbin_file_t& data_file,
 
         diskann::cout << "Processing points  [" << start_id << ", " << end_id << ").." << std::flush;
 
-        for (size_t p = 0; p < cur_blk_size; p++) {
-            for (uint64_t d = 0; d < data_file.dim; d++) {
-                block_data_float[p * data_file.dim + d] -= centroid[d];
-            }
-        }
         index->add(cur_blk_size, block_data_float.get());
 
         diskann::cout << ".done." << std::endl;
@@ -214,6 +195,8 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
                              const std::string& faiss_factory_str,
                              DiskannBuildWorkMode work_mode)
 {
+    validate_faiss_factory_string(faiss_factory_str);
+    (void)compareMetric;
 
     size_t train_size, train_dim;
     float *train_data;
@@ -229,19 +212,9 @@ void faiss_generate_mcq_data(const disk_builder_extra_opts_t& opts,
 
         diskann::cout << "Training Faisss quantizer with " << train_size << " samples loaded." << std::endl;
 
-        bool make_zero_mean = false;
-        std::string factory_str = faiss_factory_str;
-        if (faiss_factory_str.size() > 1 && faiss_factory_str[0]== 'z' && faiss_factory_str[1] == 'm'){
-            make_zero_mean = true;
-            factory_str = faiss_factory_str.substr(2);
-        }
-        if (compareMetric == diskann::Metric::INNER_PRODUCT)
-            make_zero_mean = false;
-
-
         //TODO pass metric to faiss?
         train_mcq(train_data, train_size, (uint32_t)train_dim,
-                  factory_str, mcq_path, make_zero_mean);
+                  faiss_factory_str, mcq_path);
     }
     else
     {
