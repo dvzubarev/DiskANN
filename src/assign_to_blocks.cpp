@@ -895,6 +895,7 @@ blocks_mapping_t nns_max_assign_algo(const disk_builder_extra_opts_t &opts, cons
                                      faiss::gpu::StandardGpuResources * = nullptr)
 {
     mmaped_fbin_file_t mapped_data(data_file);
+    mapped_data.advise_random_access();
     const uint32_t l2_rerank_k = vector_layout_options
         ? opts.block_assigning_vector_l2_rerank_k
         : opts.block_assigning_graph_l2_rerank_k;
@@ -913,6 +914,7 @@ blocks_mapping_t nns_max_w_clust_assign_algo(const disk_builder_extra_opts_t &op
         throw std::invalid_argument("assign_points_to_blocks: nns_max_clust topk must be in [1, min(128, centers_num)]");
 
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    mmaped_data_file.advise_random_access();
     Timer timer;
     auto assignments = assign_centers_batched<T>(center_vecs, centers_num, data_file.dim, topk,
                                                   mmaped_data_file.buf_as<T>(), data_file.num_points, opts, gpu_res);
