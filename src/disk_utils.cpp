@@ -1344,10 +1344,13 @@ template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
                         const blocks_mapping_t& block_mapping)
 {
-    uint32_t npts, ndims;
-
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    T* base_vecs = mmaped_data_file.buf_as<T>();
+    // block_mapping orders points by graph locality rather than by their
+    // position in the base file.  In particular, do not let every sparse page
+    // fault trigger sequential read-ahead when the base file is larger than
+    // the page cache.
+    mmaped_data_file.advise_random_access();
+    const T* base_vecs = mmaped_data_file.buf_as<T>();
 
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
 
@@ -1370,15 +1373,8 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
 
-
-    // defaults::SECTOR_LEN buffer for each sector
-    std::unique_ptr<char[]> sector_buf = std::make_unique<char[]>(defaults::SECTOR_LEN);
-    std::unique_ptr<char[]> multisector_buf = std::make_unique<char[]>(ROUND_UP(max_node_len, defaults::SECTOR_LEN));
-    std::unique_ptr<char[]> node_buf = std::make_unique<char[]>(max_node_len);
-
     // number of sectors (1 for meta data)
     uint64_t n_sectors = ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector;
-    uint64_t n_data_nodes_per_sector = 0;
 
     uint64_t disk_index_file_size = (n_sectors +  1) * defaults::SECTOR_LEN;
 
@@ -1403,41 +1399,53 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 
     diskann::cout << "# sectors: " << n_sectors << std::endl;
 
-    // Write multiple nodes per sector
-    for (uint64_t sector = 0; sector < n_sectors; sector++)
+    // Build a bounded group of consecutive sectors in parallel, then write the
+    // whole group in one ordered operation.  This gives mmap page faults enough
+    // concurrency to keep high-latency storage busy without requiring a
+    // per-thread temporary file or an out-of-order writer.
+    constexpr uint64_t layout_chunk_bytes = 64ULL * 1024 * 1024;
+    const uint64_t sectors_per_chunk =
+        (std::max)(uint64_t{1}, layout_chunk_bytes / defaults::SECTOR_LEN);
+    const uint64_t max_chunk_sectors = (std::min)(n_sectors, sectors_per_chunk);
+    std::vector<char> chunk_buf(max_chunk_sectors * defaults::SECTOR_LEN);
+    uint64_t next_progress_sector = 0;
+
+    for (uint64_t first_sector = 0; first_sector < n_sectors; first_sector += sectors_per_chunk)
     {
-        if (sector % 100000 == 0)
+        const uint64_t chunk_sectors = (std::min)(sectors_per_chunk, n_sectors - first_sector);
+        const size_t chunk_size = chunk_sectors * defaults::SECTOR_LEN;
+        memset(chunk_buf.data(), 0, chunk_size);
+
+#pragma omp parallel for schedule(static)
+        for (int64_t chunk_sector = 0; chunk_sector < static_cast<int64_t>(chunk_sectors); ++chunk_sector)
         {
-            diskann::cout << "Sector #" << sector << "written" << std::endl;
+            const uint64_t sector = first_sector + static_cast<uint64_t>(chunk_sector);
+            char *sector_buf = chunk_buf.data() + static_cast<size_t>(chunk_sector) * defaults::SECTOR_LEN;
+            const std::span<const uint32_t> block_idxs = block_mapping.block_idxs(static_cast<uint32_t>(sector));
+
+            size_t node_num = 0;
+            for (const uint32_t idx : block_idxs)
+            {
+                assert(idx != blocks_mapping_t::EMPTY);
+                char *node_buf = sector_buf + node_num * max_node_len;
+                const T *node_coords = base_vecs + static_cast<uint64_t>(ndims_64) * idx;
+                memcpy(node_buf, node_coords, ndims_64 * sizeof(T));
+
+                const auto &nns = graph.get_neighbours(idx);
+                const uint32_t nns_num = (std::min)(static_cast<uint32_t>(nns.size()), width_u32);
+                memcpy(node_buf + ndims_64 * sizeof(T), &nns_num, sizeof(uint32_t));
+                memcpy(node_buf + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
+                       nns_num * sizeof(uint32_t));
+                ++node_num;
+            }
         }
-        memset(sector_buf.get(), 0, defaults::SECTOR_LEN);
-        std::span<const uint32_t> block_idxs = block_mapping.block_idxs(sector);
-        int node_num = 0;
-        for (auto idx : block_idxs){
-            assert (idx != blocks_mapping_t::EMPTY);
-            memset(node_buf.get(), 0, max_node_len);
-            T* node_coords = base_vecs + ((uint64_t) ndims_64 * idx);
-            memcpy(node_buf.get(), node_coords, ndims_64 * sizeof(T));
 
-            // write nnbrs
-
-            const auto& nns = graph.get_neighbours(idx);
-            uint32_t nns_num = (std::min)((uint32_t)nns.size(), width_u32);
-            *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = nns_num;
-
-            // write nhood next
-            memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
-                   (std::min)(nns_num, width_u32) * sizeof(uint32_t));
-
-            // get offset into sector_buf
-            char *sector_node_buf = sector_buf.get() + (node_num * max_node_len);
-
-            // copy node buf into sector_node_buf
-            memcpy(sector_node_buf, node_buf.get(), max_node_len);
-            node_num++;
+        diskann_writer->write(chunk_buf.data(), chunk_size);
+        if (first_sector >= next_progress_sector)
+        {
+            diskann::cout << "Sector #" << first_sector + chunk_sectors << " written" << std::endl;
+            next_progress_sector = first_sector + 100000;
         }
-        // flush sector to disk
-        diskann_writer->write(sector_buf.get(), defaults::SECTOR_LEN);
     }
 
     diskann::finalize_writer(output_file, diskann_writer);

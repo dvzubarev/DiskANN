@@ -431,6 +431,9 @@ struct BuildConfig
     // exercise the partitioned-build path end to end.
     bool partitioned = false;
 
+    // Optional graph-locality block assignment. "none" keeps identity layout.
+    std::string block_assigning_algo = "none";
+
     // Experimental graph-only + mandatory full-vector file layout.
     bool separate_graph_vector_data = false;
     uint32_t vector_block_size = 4096;
@@ -442,7 +445,7 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
                diskann::DiskannBuildWorkMode work_mode, size_t points_limit,
                uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
                uint32_t partition_num = 0, bool separate_graph_vector_data = false,
-               uint32_t vector_block_size = 4096)
+               uint32_t vector_block_size = 4096, const std::string &block_assigning_algo = "none")
 {
     diskann::defaults::init_block_size(4096);
 
@@ -454,6 +457,7 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.partition_num = partition_num;
     opts.separate_graph_vector_data = separate_graph_vector_data;
     opts.vector_block_size = vector_block_size;
+    opts.block_assigning_algo = block_assigning_algo;
 
     omp_set_num_threads((int)num_threads);
 
@@ -563,19 +567,29 @@ int run_assign_starters(const diskann::index_artifacts_t &artifacts, const Build
                       cfg.base_limit, cfg.T, cfg.create_n_starters);
 }
 
-/// Step 6: create the on-disk layout, producing `<out>/..._disk.index`.
-/// Reads build_graph (from build_graph) and starter vecs (from train_starters).
+/// Optional step: assign points to graph-locality blocks. The generated maps
+/// are consumed by both layout creation and search.
+int run_assign_points_to_blocks(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_POINTS_TO_BLOCKS,
+                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
+                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo);
+}
+
+/// Final step: create the on-disk layout, producing `<out>/..._disk.index`.
+/// Reads build_graph (from build_graph) and optional block maps.
 int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
                            const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T,
                       /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
-                      cfg.separate_graph_vector_data, cfg.vector_block_size);
+                      cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo);
 }
 
-/// Run all six build steps in sequence, asserting each succeeds and produces
-/// its expected output file. Each step writes into its own sub-directory under
+/// Run the six required build steps and optional block-assignment step,
+/// asserting each succeeds and produces its expected output file. Each step writes into its own sub-directory under
 /// `work_prefix` (mirroring the per-step cache dirs of the bash pipeline) and
 /// downstream steps wire their inputs to the upstream dirs via
 /// index_artifacts_t::set_input — the exact mechanism the S3 backend needs
@@ -588,6 +602,7 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
     std::string encode_base_dir = work_prefix + "/encode_base";
     std::string build_graph_dir = work_prefix + "/build_graph";
     std::string assign_starters_dir = work_prefix + "/assign_starters";
+    std::string assign_points_to_blocks_dir = work_prefix + "/assign_points_to_blocks";
     std::string create_disc_layout_dir = work_prefix + "/create_disc_layout";
     // Partitioned build: each stage writes to its own directory.
     std::string partition_init_dir = work_prefix + "/partition_init";
@@ -722,7 +737,24 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::assign_starters) + "_starters.bin_graph.bin"));
     }
 
-    BOOST_TEST_MESSAGE("[6/6] create_disc_layout");
+    if (cfg.block_assigning_algo != "none")
+    {
+        BOOST_TEST_MESSAGE("[6/7] assign_points_to_blocks");
+        diskann::index_artifacts_t a;
+        a.output_prefix = assign_points_to_blocks_dir;
+        a.base_path = paths.base_file;
+        if (cfg.partitioned)
+            a.set_input(diskann::Artifact::partition_merge, partition_merge_dir);
+        else
+            a.set_input(diskann::Artifact::build_graph, build_graph_dir);
+        a.set_input(diskann::Artifact::train_starters, train_starters_dir);
+        BOOST_TEST(run_assign_points_to_blocks(a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(assign_points_to_blocks_dir + "_idx2block_map.ibin"));
+        BOOST_TEST(diskann::file_exists(assign_points_to_blocks_dir + "_block2idx_map.ibin"));
+    }
+
+    BOOST_TEST_MESSAGE((cfg.block_assigning_algo == "none" ? "[6/6] create_disc_layout"
+                                                            : "[7/7] create_disc_layout"));
     {
         diskann::index_artifacts_t a;
         a.output_prefix = create_disc_layout_dir;
@@ -732,9 +764,18 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             a.set_input(diskann::Artifact::partition_merge, partition_merge_dir);
         else
             a.set_input(diskann::Artifact::build_graph, build_graph_dir);   // read graph from step 4
+        if (cfg.block_assigning_algo != "none")
+            a.set_input(diskann::Artifact::assign_points_to_blocks, assign_points_to_blocks_dir);
         BOOST_TEST(run_create_disc_layout(a, cfg) == 0);
         const std::string disk_index = a.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
         BOOST_TEST(diskann::file_exists(disk_index));
+        if (cfg.block_assigning_algo != "none" && !cfg.separate_graph_vector_data)
+        {
+            // These compatibility copies are emitted only by the combined
+            // create_disk_layout overload that consumes blocks_mapping_t.
+            BOOST_TEST(diskann::file_exists(disk_index + "_idx2block_map.ibin"));
+            BOOST_TEST(diskann::file_exists(disk_index + "_block2idx_map.ibin"));
+        }
         if (cfg.separate_graph_vector_data)
             BOOST_TEST(diskann::file_exists(diskann::separate_vector_path(disk_index)));
 
@@ -808,6 +849,7 @@ diskann::index_artifacts_t search_artifacts(const std::string &work_prefix, cons
     a.set_input(diskann::Artifact::train_starters, work_prefix + "/train_starters");
     a.set_input(diskann::Artifact::encode_base, work_prefix + "/encode_base");
     a.set_input(diskann::Artifact::assign_starters, work_prefix + "/assign_starters");
+    a.set_input(diskann::Artifact::assign_points_to_blocks, work_prefix + "/assign_points_to_blocks");
     a.set_input(diskann::Artifact::create_disc_layout, work_prefix + "/create_disc_layout");
     a.base_path = paths.base_file;
     a.gt_path = paths.gt_file;
@@ -1077,6 +1119,48 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     // (~13.4%@L=10 .. ~63.3%@L=50); these floors catch regressions without
     // being flaky. Reproducible thanks to the fixed seed.
     check_recall(res, /*min_first=*/10.0, /*min_last=*/60.0);
+}
+
+// ---------------------------------------------------------------------------
+// Combined layout with graph-locality block mapping enabled.
+//
+// This is local-only and intentionally small. It exercises the complete
+// WM_ASSIGN_POINTS_TO_BLOCKS -> mapped WM_CREATE_DISC_LAYOUT -> mapped search
+// path, including parallel construction of the mapped combined layout.
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_blocks_mapping, DiskIndexE2EFixture)
+{
+    setup(BackendKind::Local);
+
+    std::string data_dir = this->data_dir();
+    SyntheticDatasetConfig dcfg;
+    dcfg.base_num = 4000;
+    dcfg.query_num = 40;
+    dcfg.dim = 32;
+    dcfg.gt_k = 20;
+    dcfg.num_clusters = 100;
+    generate_synthetic_dataset(data_dir, dcfg);
+
+    const auto paths = resolve_synthetic_dataset(data_dir);
+    const std::string index_prefix = index_path_prefix();
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num;
+    bcfg.graph_R = 16;
+    bcfg.graph_L = 32;
+    bcfg.disk_layout_L = 32;
+    bcfg.create_n_starters = 100;
+    bcfg.block_assigning_algo = "nns_max";
+
+    build_disk_pipeline(paths, index_prefix, bcfg);
+
+    SearchConfig scfg;
+    scfg.K = 10;
+    scfg.Lvec = {10, 20, 32};
+    scfg.beamwidth = 2;
+    scfg.num_threads = bcfg.T;
+    const SearchResult result = run_search(search_artifacts(index_prefix, paths), scfg);
+    check_recall(result, /*min_first=*/80.0, /*min_last=*/99.0);
 }
 
 // ---------------------------------------------------------------------------
