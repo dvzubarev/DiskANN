@@ -192,10 +192,14 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
         size_t slot = 0;
     };
 
-    // Vector buffers live for the query because exact reranking happens after
-    // traversal. Graph buffers are released immediately after a graph CQE is
-    // consumed and are therefore bounded by the graph beam width.
+    // I/O slots retain their allocations across queries. Completed vector reads
+    // can release their slots after exact-distance calculation. A completed graph
+    // buffer may be retained while its replacement I/O runs, so graph buffers are
+    // bounded by the graph beam width plus one.
+    void reserve_vector_io_buffers(size_t count, size_t size, size_t alignment);
     void *acquire_vector_io_buffer(size_t size, size_t alignment);
+    void release_vector_io_buffer(void *data);
+    void reserve_graph_io_buffers(size_t count, size_t size, size_t alignment);
     GraphIoBuffer acquire_graph_io_buffer(size_t size, size_t alignment);
     void release_graph_io_buffer(size_t slot);
     void reset();
@@ -210,7 +214,6 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
     };
     std::vector<IoSlot> _vector_io_slots;
     std::vector<IoSlot> _graph_io_slots;
-    size_t _next_vector_io_slot = 0;
 };
 
 template <typename T> class BasicScrath : public AbstractScratch<T>

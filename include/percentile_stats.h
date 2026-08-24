@@ -55,7 +55,6 @@ struct QueryStats
     float vector_final_wait_us = 0;
     unsigned vector_candidates = 0;
     unsigned max_vector_inflight = 0;
-    unsigned graph_hops_with_vector_inflight = 0;
     float graph_service_us = 0;
     float vector_service_us = 0;
 

@@ -2237,6 +2237,12 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
         throw ANNException("async I/O queue depth must be at least 2", -1, __FUNCSIG__, __FILE__, __LINE__);
 
     SSDQueryScratch<T> *scratch = &req_data->scratch;
+    const size_t vector_read_blocks = _separate_metadata.vectors_per_block
+                                          ? 1
+                                          : std::max<uint64_t>(1, _separate_metadata.blocks_per_vector);
+    scratch->reserve_vector_io_buffers(extra_args.async_io_queue_depth,
+                                       vector_read_blocks * _vector_block_size, _vector_block_size);
+
     WorkerIoContext::Options io_options;
     io_options.queue_depth = extra_args.async_io_queue_depth;
     io_options.use_page_cache = extra_args.async_use_page_cache;
@@ -2248,6 +2254,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     struct VectorBlock
     {
         WorkerIoContext::Request request;
+        void *buffer = nullptr;
         std::vector<std::pair<uint32_t, uint64_t>> candidates;
     };
     struct PendingGraphBlock
@@ -2264,6 +2271,70 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     // Declared after request containers so it drains I/O before their elements
     // are destroyed if traversal exits through an exception.
     auto io_query = io.begin_query();
+    T *aligned_vector = scratch->coord_scratch;
+    std::vector<Neighbor> exact;
+    exact.reserve(l_search);
+    std::unordered_set<uint32_t> exact_ids;
+    exact_ids.reserve(l_search);
+
+    auto calculate_exact = [&](uint32_t id, const std::byte *coordinates)
+    {
+        if (!exact_ids.insert(id).second)
+            return;
+        std::fill_n(aligned_vector, _aligned_dim, T{});
+        std::memcpy(aligned_vector, coordinates, _vector_bytes_per_point);
+        exact.emplace_back(id, _dist_cmp->compare(scratch->aligned_query_T(), aligned_vector,
+                                                   static_cast<uint32_t>(_aligned_dim)));
+    };
+
+    auto process_ready_vector_blocks = [&]
+    {
+        for (auto block = vector_blocks.begin(); block != vector_blocks.end();)
+        {
+            VectorBlock &state = block->second;
+            if (!state.request.ready())
+            {
+                ++block;
+                continue;
+            }
+
+            const std::byte *bytes = state.request.data();
+            Timer distance_timer;
+            if (extra_args.use_all_cached_orig_vecs && _separate_metadata.vectors_per_block)
+            {
+                const uint64_t first_position = block->first * _separate_metadata.vectors_per_block;
+                const uint64_t count = std::min<uint64_t>(_separate_metadata.vectors_per_block,
+                                                           _num_points - first_position);
+                for (uint64_t slot = 0; slot < count; ++slot)
+                {
+                    const uint64_t position = first_position + slot;
+                    const uint32_t id = _vector_id_by_position ? _vector_id_by_position[position] :
+                                        (_id_by_position ? _id_by_position[position]
+                                                         : static_cast<uint32_t>(position));
+                    candidate_ids.insert(id);
+                    calculate_exact(id, bytes + slot * _vector_bytes_per_point);
+                }
+            }
+            else
+            {
+                for (const auto &[id, within] : state.candidates)
+                    calculate_exact(id, bytes + within);
+            }
+
+            if (stats)
+            {
+                stats->full_vector_distance_us += static_cast<float>(distance_timer.elapsed());
+                const float service_us = static_cast<float>(state.request.service_us());
+                stats->vector_service_us += service_us;
+                if (stats->read_call_metrics)
+                    stats->read_call_metrics->async_vector_service_us.push_back(service_us);
+                stats->vector_candidates = static_cast<unsigned>(candidate_ids.size());
+            }
+            scratch->release_vector_io_buffer(state.buffer);
+            block = vector_blocks.erase(block);
+        }
+    };
+
     auto submit_candidate = [&](uint32_t id)
     {
         if (!candidate_ids.insert(id).second)
@@ -2289,9 +2360,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
         {
             found = vector_blocks.try_emplace(block).first;
             const size_t read_size = read_blocks * _vector_block_size;
-            void *buffer = scratch->acquire_vector_io_buffer(read_size, _vector_block_size);
+            found->second.buffer = scratch->acquire_vector_io_buffer(read_size, _vector_block_size);
             io.submit(found->second.request, WorkerIoContext::FileClass::vector,
-                      (1 + block) * _vector_block_size, read_size, buffer);
+                      (1 + block) * _vector_block_size, read_size, found->second.buffer);
             if (stats)
             {
                 ++stats->vector_ios;
@@ -2315,6 +2386,10 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     uint32_t graph_ios = 0;
     uint64_t next_graph_sequence = 0;
     size_t graph_candidates_outstanding = 0;
+    const size_t graph_pipeline_target = std::max<uint64_t>(1, beam_width);
+    const size_t graph_buffer_count = std::min<size_t>(graph_pipeline_target, io_limit);
+    scratch->reserve_graph_io_buffers(graph_buffer_count == 0 ? 0 : graph_buffer_count + 1,
+                                      _graph_block_size, _graph_block_size);
 
     auto process_neighborhood = [&](uint32_t id, const uint32_t *neighbors, uint32_t count)
     {
@@ -2332,8 +2407,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     // Cached expansions execute immediately and do not consume an I/O slot.
     auto fill_graph_pipeline = [&]
     {
-        const size_t target = std::max<uint64_t>(1, beam_width);
-        while (graph_candidates_outstanding < target && retset.has_unexpanded_node() && graph_ios < io_limit)
+        while (graph_candidates_outstanding < graph_pipeline_target && retset.has_unexpanded_node() &&
+               graph_ios < io_limit)
         {
             const Neighbor node = retset.closest_unexpanded();
             auto local = cache.nhood_cache_.find(node.id);
@@ -2391,30 +2466,41 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             requests.push_back(&pending_graph.find(sector)->second.request);
 
         Timer graph_timer;
-        const auto graph_begin = std::chrono::steady_clock::now();
         const size_t completed_index = io.wait_any(requests);
-        const auto graph_end = std::chrono::steady_clock::now();
         const float graph_elapsed = static_cast<float>(graph_timer.elapsed());
         auto completed = pending_graph.find(ordered_sectors[completed_index].second);
         PendingGraphBlock &block = completed->second;
-        graph_candidates_outstanding -= block.requested_ids.size();
+        const float service_us = static_cast<float>(block.request.service_us());
+        const uint64_t sector = block.sector;
+        const auto buffer = block.buffer;
+        std::vector<uint32_t> requested_ids = std::move(block.requested_ids);
+        graph_candidates_outstanding -= requested_ids.size();
 
-        if (stats)
+        // Validate completion before parsing the caller-owned scratch buffer.
+        (void) block.request.data();
+        const char *block_data = reinterpret_cast<const char *>(buffer.data);
+        const uint64_t first_position = (sector - 1) * _graph_nodes_per_block;
+        const uint64_t valid = std::min<uint64_t>(_graph_nodes_per_block, _num_points - first_position);
+
+        // First do only the work needed to discover the next graph reads.
+        // Vector reads for expanded nodes are also submitted before the PQ work.
+        for (uint32_t id : requested_ids)
         {
-            ++stats->n_hops;
-            stats->graph_io_us += graph_elapsed;
-            const float service_us = static_cast<float>(block.request.service_us());
-            stats->graph_service_us += service_us;
-            if (stats->read_call_metrics)
-                stats->read_call_metrics->async_graph_service_us.push_back(service_us);
-            const bool overlapped = std::any_of(vector_blocks.begin(), vector_blocks.end(),
-                [&](const auto &entry) { return entry.second.request.overlapped(graph_begin, graph_end); });
-            if (overlapped) ++stats->graph_hops_with_vector_inflight;
+            const uint64_t position = _position_by_id ? _position_by_id[id] : id;
+            const uint64_t slot = position % _graph_nodes_per_block;
+            const uint32_t *record = reinterpret_cast<const uint32_t *>(block_data + slot * _graph_record_bytes);
+            if (record[0] > _max_degree)
+                throw ANNException("Corrupt graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
+            process_neighborhood(id, record + 1, record[0]);
         }
 
-        const char *block_data = reinterpret_cast<const char *>(block.request.data());
-        const uint64_t first_position = (block.sector - 1) * _graph_nodes_per_block;
-        const uint64_t valid = std::min<uint64_t>(_graph_nodes_per_block, _num_points - first_position);
+        // Remove the completed sector before refilling so a newly discovered
+        // node in the same sector cannot coalesce into an already completed read.
+        pending_graph.erase(completed);
+        fill_graph_pipeline();
+
+        // The replacement graph reads are now running. Do block-wide caching,
+        // speculative vector submission, and statistics afterwards.
         for (uint64_t slot = 0; slot < valid; ++slot)
         {
             const uint32_t id = _id_by_position ? _id_by_position[first_position + slot]
@@ -2425,16 +2511,16 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             if (extra_args.cache_block_points) cache.insert_nhood(id, record + 1, record[0]);
             if (extra_args.async_vector_candidate_policy == "graph_block_all") submit_candidate(id);
         }
-        for (uint32_t id : block.requested_ids)
+        if (stats)
         {
-            const uint64_t position = _position_by_id ? _position_by_id[id] : id;
-            const uint64_t slot = position % _graph_nodes_per_block;
-            const uint32_t *record = reinterpret_cast<const uint32_t *>(block_data + slot * _graph_record_bytes);
-            process_neighborhood(id, record + 1, record[0]);
+            ++stats->n_hops;
+            stats->graph_io_us += graph_elapsed;
+            stats->graph_service_us += service_us;
+            if (stats->read_call_metrics)
+                stats->read_call_metrics->async_graph_service_us.push_back(service_us);
         }
-        scratch->release_graph_io_buffer(block.buffer.slot);
-        pending_graph.erase(completed);
-        fill_graph_pipeline();
+        scratch->release_graph_io_buffer(buffer.slot);
+        process_ready_vector_blocks();
     }
 
     std::vector<WorkerIoContext::Request *> vector_requests;
@@ -2447,32 +2533,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     {
         stats->vector_final_wait_us += static_cast<float>(wait_timer.elapsed());
         stats->max_vector_inflight = io_query.max_vector_inflight();
-        for (const auto &[unused, state] : vector_blocks)
-        {
-            const float service_us = static_cast<float>(state.request.service_us());
-            stats->vector_service_us += service_us;
-            if (stats->read_call_metrics)
-                stats->read_call_metrics->async_vector_service_us.push_back(service_us);
-        }
     }
-    Timer rerank_timer;
-    T *aligned_vector = scratch->coord_scratch;
-    std::vector<Neighbor> exact;
-    exact.reserve(candidate_ids.size());
-    for (const auto &[block, state] : vector_blocks)
-    {
-        const std::byte *bytes = state.request.data();
-        for (const auto &[id, within] : state.candidates)
-        {
-            std::fill_n(aligned_vector, _aligned_dim, T{});
-            std::memcpy(aligned_vector, bytes + within, _vector_bytes_per_point);
-            exact.emplace_back(id, _dist_cmp->compare(scratch->aligned_query_T(), aligned_vector,
-                                                       static_cast<uint32_t>(_aligned_dim)));
-        }
-    }
+    process_ready_vector_blocks();
     std::sort(exact.begin(), exact.end());
-    if (stats)
-        stats->full_vector_distance_us += static_cast<float>(rerank_timer.elapsed());
     if (exact.size() < k_search)
         throw ANNException("Separate graph/vector traversal produced fewer exact candidates than k_search", -1,
                            __FUNCSIG__, __FILE__, __LINE__);
@@ -2531,9 +2594,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         if (stats) stats->full_vector_distance_us += static_cast<float>(timer.elapsed());
         return distance;
     };
-    auto process_neighborhood = [&](uint32_t id, const T *coords, const uint32_t *neighbors, uint32_t count)
+    auto process_approximate_neighborhood = [&](const uint32_t *neighbors, uint32_t count)
     {
-        full_retset.emplace_back(id, exact_distance(coords));
         Timer timer;
         compute_dists(neighbors, count, dist_scratch);
         if (stats)
@@ -2565,13 +2627,23 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     uint64_t next_sequence = 0;
     size_t candidates_outstanding = 0;
     uint32_t graph_ios = 0;
+    std::vector<std::pair<uint32_t, const T *>> deferred_cached_exact;
+    auto finish_deferred_cached_exact = [&]
+    {
+        for (const auto &[id, coords] : deferred_cached_exact)
+            full_retset.emplace_back(id, exact_distance(coords));
+        deferred_cached_exact.clear();
+    };
     const uint64_t sectors_per_node = _nnodes_per_sector ? 1 : DIV_ROUND_UP(_max_node_len, defaults::SECTOR_LEN);
     const size_t read_bytes = sectors_per_node * defaults::SECTOR_LEN;
+    const size_t pipeline_target = std::max<uint64_t>(1, beam_width);
+    const size_t graph_buffer_count = std::min<size_t>(pipeline_target, io_limit);
+    scratch->reserve_graph_io_buffers(graph_buffer_count == 0 ? 0 : graph_buffer_count + 1,
+                                      read_bytes, defaults::SECTOR_LEN);
 
     auto fill_pipeline = [&]
     {
-        const size_t target = std::max<uint64_t>(1, beam_width);
-        while (candidates_outstanding < target &&
+        while (candidates_outstanding < pipeline_target &&
                (full_starters.has_unexpanded_node() || retset.has_unexpanded_node()) && graph_ios < io_limit)
         {
             const Neighbor node = full_starters.has_unexpanded_node() ? full_starters.closest_unexpanded()
@@ -2586,7 +2658,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     throw ANNException("Combined-layout cache is missing coordinates", -1,
                                        __FUNCSIG__, __FILE__, __LINE__);
                 if (stats) ++stats->n_cache_hits;
-                process_neighborhood(node.id, coords->second, cached->second.second, cached->second.first);
+                process_approximate_neighborhood(cached->second.second, cached->second.first);
+                deferred_cached_exact.emplace_back(node.id, coords->second);
                 continue;
             }
 
@@ -2632,35 +2705,25 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         const float wait_us = static_cast<float>(wait_timer.elapsed());
         auto found = pending.find(ordered[completed_index].second);
         PendingBlock &block = found->second;
-        candidates_outstanding -= block.requested_ids.size();
+        const float service_us = static_cast<float>(block.request.service_us());
+        const uint64_t sector = block.sector;
+        const auto buffer = block.buffer;
+        std::vector<uint32_t> requested_ids = std::move(block.requested_ids);
+        candidates_outstanding -= requested_ids.size();
 
-        if (stats)
-        {
-            ++stats->n_hops;
-            stats->graph_io_us += wait_us;
-            const float service_us = static_cast<float>(block.request.service_us());
-            stats->graph_service_us += service_us;
-            if (stats->read_call_metrics)
-            {
-                stats->read_call_metrics->request_counts.push_back(1);
-                stats->read_call_metrics->completion_us.push_back(wait_us);
-                stats->read_call_metrics->async_graph_service_us.push_back(service_us);
-            }
-        }
-
-        char *bytes = const_cast<char *>(reinterpret_cast<const char *>(block.request.data()));
+        char *bytes = const_cast<char *>(reinterpret_cast<const char *>(buffer.data));
         std::vector<uint32_t> block_ids;
         if (_nnodes_per_sector == 0)
-            block_ids = block.requested_ids;
+            block_ids = requested_ids;
         else if (_block2idx_map)
         {
-            const size_t offset = (block.sector - 1) * _nnodes_per_sector;
+            const size_t offset = (sector - 1) * _nnodes_per_sector;
             const size_t count = std::min<uint64_t>(_nnodes_per_sector, _num_points - offset);
             block_ids.assign(_block2idx_map.get() + offset, _block2idx_map.get() + offset + count);
         }
         else
         {
-            const uint64_t first = (block.sector - 1) * _nnodes_per_sector;
+            const uint64_t first = (sector - 1) * _nnodes_per_sector;
             const uint64_t count = std::min<uint64_t>(_nnodes_per_sector, _num_points - first);
             for (uint64_t i = 0; i < count; ++i) block_ids.push_back(static_cast<uint32_t>(first + i));
         }
@@ -2682,7 +2745,45 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             return offset_to_node(bytes, id);
         };
 
-        std::unordered_set<uint32_t> requested(block.requested_ids.begin(), block.requested_ids.end());
+        // Parse and expand only the requested neighborhoods first. This is the
+        // minimum CPU work needed to discover replacement graph reads.
+        for (uint32_t id : requested_ids)
+        {
+            char *record = record_for(id);
+            uint32_t *nhood = offset_to_node_nhood(record);
+            if (nhood[0] > _max_degree)
+                throw ANNException("Corrupt combined graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
+            process_approximate_neighborhood(nhood + 1, nhood[0]);
+        }
+
+        // Detach the completed sector before refilling. Its buffer remains
+        // valid until the deferred block work below has finished.
+        pending.erase(found);
+        fill_pipeline();
+        finish_deferred_cached_exact();
+
+        if (stats)
+        {
+            ++stats->n_hops;
+            stats->graph_io_us += wait_us;
+            stats->graph_service_us += service_us;
+            if (stats->read_call_metrics)
+            {
+                stats->read_call_metrics->request_counts.push_back(1);
+                stats->read_call_metrics->completion_us.push_back(wait_us);
+                stats->read_call_metrics->async_graph_service_us.push_back(service_us);
+            }
+        }
+        // Cached expansions are handled above. These requested nodes came from
+        // the completed disk block and still need their exact distances.
+        for (uint32_t id : requested_ids)
+        {
+            char *record = record_for(id);
+            full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
+        }
+
+        std::unordered_set<uint32_t> requested(requested_ids.begin(), requested_ids.end());
+        bool discovered_block_neighbors = false;
         for (uint32_t id : block_ids)
         {
             char *record = record_for(id);
@@ -2691,29 +2792,36 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             if (count > _max_degree)
                 throw ANNException("Corrupt combined graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
             if (requested.find(id) != requested.end()) continue;
-            if (extra_args.cache_block_points and !extra_args.calc_dist_from_block_points){
-                cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim), nhood + 1, count);
-            } else if (extra_args.calc_dist_from_block_points and visited.insert(id).second)
+            if (extra_args.cache_block_points && !extra_args.calc_dist_from_block_points)
             {
-                full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
+                cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim), nhood + 1, count);
+            }
+            else if (extra_args.calc_dist_from_block_points && visited.insert(id).second)
+            {
                 Timer timer;
                 compute_dists(nhood + 1, count, dist_scratch);
-                if (stats) { stats->n_cmps += count; stats->distance_compute_us += static_cast<float>(timer.elapsed()); }
+                if (stats)
+                {
+                    stats->n_cmps += count;
+                    stats->distance_compute_us += static_cast<float>(timer.elapsed());
+                }
                 for (uint32_t i = 0; i < count; ++i)
                     if (visited.insert(nhood[i + 1]).second)
                         retset.insert(Neighbor(nhood[i + 1], dist_scratch[i]));
                 if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
+                full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
+                discovered_block_neighbors = true;
             }
         }
-        for (uint32_t id : block.requested_ids)
+        scratch->release_graph_io_buffer(buffer.slot);
+
+        // Block-point expansion can discover work that was unavailable to the
+        // first refill. Submit it now, after releasing the completed buffer.
+        if (discovered_block_neighbors)
         {
-            char *record = record_for(id);
-            uint32_t *nhood = offset_to_node_nhood(record);
-            process_neighborhood(id, offset_to_node_coords(record), nhood + 1, nhood[0]);
+            fill_pipeline();
+            finish_deferred_cached_exact();
         }
-        scratch->release_graph_io_buffer(block.buffer.slot);
-        pending.erase(found);
-        fill_pipeline();
     }
 
     if (extra_args.use_all_cached_orig_vecs)

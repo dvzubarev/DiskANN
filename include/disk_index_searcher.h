@@ -325,7 +325,6 @@ struct search_result_t
     double logical_read_kib_per_query = 0;
     double starters_diversification = -1;
     uint32_t max_vector_inflight = 0;
-    uint64_t graph_hops_with_vector_inflight = 0;
     uint64_t graph_ios = 0;
     uint64_t vector_ios = 0;
     uint64_t graph_hops = 0;

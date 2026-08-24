@@ -179,12 +179,21 @@ void WorkerIoContext::submit(Request &request, FileClass file_class, uint64_t of
 
     io_uring_sqe *sqe = io_uring_get_sqe(&_impl->ring);
     if (sqe == nullptr)
-    {
-        flush();
-        sqe = io_uring_get_sqe(&_impl->ring);
-        if (sqe == nullptr)
-            throw std::runtime_error("io_uring submission queue remained full after submit");
-    }
+        throw std::runtime_error("io_uring submission queue is full despite immediate submission");
+
+    const int fd = file_class == FileClass::graph ? _impl->graph_fd : _impl->vector_fd;
+    io_uring_prep_read(sqe, fd, buffer, size, offset);
+    sqe->ioprio = file_class == FileClass::graph
+                      ? static_cast<unsigned short>((2 << 13) | 0)
+                      : static_cast<unsigned short>((2 << 13) | 4);
+    io_uring_sqe_set_data(sqe, &request);
+
+    const auto issued_at = clock_type::now();
+    const int result = io_uring_submit(&_impl->ring);
+    if (result < 0)
+        throw system_failure("io_uring_submit", -result);
+    if (result != 1)
+        throw std::runtime_error("io_uring_submit did not submit the prepared request");
 
     request._owner = this;
     request._file_class = file_class;
@@ -193,34 +202,13 @@ void WorkerIoContext::submit(Request &request, FileClass file_class, uint64_t of
     request._submitted = true;
     request._complete = false;
     request._result = 0;
-    request._issued_at = clock_type::now();
+    request._issued_at = issued_at;
     request._completed_at = {};
-
-    const int fd = file_class == FileClass::graph ? _impl->graph_fd : _impl->vector_fd;
-    io_uring_prep_read(sqe, fd, buffer, size, offset);
-    sqe->ioprio = file_class == FileClass::graph
-                      ? static_cast<unsigned short>((2 << 13) | 0)
-                      : static_cast<unsigned short>((2 << 13) | 4);
-    io_uring_sqe_set_data(sqe, &request);
     ++_impl->outstanding;
     if (file_class == FileClass::vector)
     {
         ++_impl->vector_inflight;
         _impl->max_vector_inflight = std::max(_impl->max_vector_inflight, _impl->vector_inflight);
-    }
-}
-
-void WorkerIoContext::flush()
-{
-    if (!_impl->initialized)
-        throw std::logic_error("worker I/O context is not initialized");
-    while (io_uring_sq_ready(&_impl->ring) != 0)
-    {
-        const int result = io_uring_submit(&_impl->ring);
-        if (result < 0)
-            throw system_failure("io_uring_submit", -result);
-        if (result == 0)
-            throw std::runtime_error("io_uring_submit made no progress");
     }
 }
 
@@ -231,7 +219,6 @@ size_t WorkerIoContext::wait_any(std::span<Request *const> requests)
     for (Request *request : requests)
         _impl->check_request(*request);
 
-    flush();
     for (;;)
     {
         _impl->reap_available();
@@ -246,7 +233,6 @@ void WorkerIoContext::wait_all(std::span<Request *const> requests)
 {
     for (Request *request : requests)
         _impl->check_request(*request);
-    flush();
     for (;;)
     {
         _impl->reap_available();
@@ -261,7 +247,6 @@ void WorkerIoContext::wait_all(std::span<Request *const> requests)
 
 void WorkerIoContext::drain()
 {
-    flush();
     _impl->reap_available();
     while (_impl->outstanding != 0)
         _impl->wait_one();
@@ -284,13 +269,6 @@ uint64_t WorkerIoContext::Request::service_us() const
     if (!_complete)
         throw std::logic_error("I/O request is not complete");
     return micros(_completed_at - _issued_at);
-}
-
-bool WorkerIoContext::Request::overlapped(clock_type::time_point begin, clock_type::time_point end) const noexcept
-{
-    if (!_submitted || _issued_at >= end)
-        return false;
-    return !_complete || _completed_at > begin;
 }
 
 WorkerIoContext::Query::Query(Query &&other) noexcept : _context(other._context)

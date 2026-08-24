@@ -17,8 +17,6 @@
 namespace diskann
 {
 // A direct io_uring context owned by one exclusively leased SSDThreadData.
-// It has no worker thread or shared scheduler: the query thread prepares SQEs,
-// submits them in batches, and consumes its own CQEs.
 class WorkerIoContext
 {
   public:
@@ -49,8 +47,6 @@ class WorkerIoContext
         const std::byte *data() const;
         size_t size() const noexcept { return _length; }
         uint64_t service_us() const;
-        bool overlapped(std::chrono::steady_clock::time_point begin,
-                        std::chrono::steady_clock::time_point end) const noexcept;
 
       private:
         friend class WorkerIoContext;
@@ -98,7 +94,6 @@ class WorkerIoContext
 
     // The caller owns the aligned buffer and Request until completion.
     void submit(Request &request, FileClass file_class, uint64_t offset, size_t size, void *buffer);
-    void flush();
     size_t wait_any(std::span<Request *const> requests);
     void wait_all(std::span<Request *const> requests);
     void drain();

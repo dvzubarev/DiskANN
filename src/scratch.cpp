@@ -1,6 +1,8 @@
 // Copyright (c) Microsoft Corporation. All rights reserved.
 // Licensed under the MIT license.
 
+#include <algorithm>
+#include <iterator>
 #include <vector>
 #include <boost/dynamic_bitset.hpp>
 
@@ -157,7 +159,8 @@ template <typename T> void SSDQueryScratch<T>::reset()
     retset.clear();
     full_starters_queue.clear();
     full_retset.clear();
-    _next_vector_io_slot = 0;
+    for (auto &slot : _vector_io_slots)
+        slot.in_use = false;
     for (auto &slot : _graph_io_slots)
         slot.in_use = false;
 
@@ -196,14 +199,16 @@ template <typename T> SSDQueryScratch<T>::~SSDQueryScratch()
     delete this->_pq_scratch;
 }
 
-template <typename T> void *SSDQueryScratch<T>::acquire_vector_io_buffer(size_t size, size_t alignment)
+template <typename T>
+void SSDQueryScratch<T>::reserve_vector_io_buffers(size_t count, size_t size, size_t alignment)
 {
-    if (_next_vector_io_slot == _vector_io_slots.size())
-        _vector_io_slots.emplace_back();
-
-    IoSlot &slot = _vector_io_slots[_next_vector_io_slot++];
-    if (slot.capacity < size || slot.alignment < alignment)
+    if (_vector_io_slots.size() < count)
+        _vector_io_slots.resize(count);
+    for (size_t i = 0; i < count; ++i)
     {
+        IoSlot &slot = _vector_io_slots[i];
+        if (slot.capacity >= size && slot.alignment >= alignment)
+            continue;
         if (slot.data != nullptr)
             diskann::aligned_free(slot.data);
         slot.data = nullptr;
@@ -213,7 +218,60 @@ template <typename T> void *SSDQueryScratch<T>::acquire_vector_io_buffer(size_t 
         slot.capacity = size;
         slot.alignment = alignment;
     }
-    return slot.data;
+}
+
+template <typename T> void *SSDQueryScratch<T>::acquire_vector_io_buffer(size_t size, size_t alignment)
+{
+    auto slot = std::find_if(_vector_io_slots.begin(), _vector_io_slots.end(),
+                             [](const IoSlot &candidate) { return !candidate.in_use; });
+    if (slot == _vector_io_slots.end())
+    {
+        _vector_io_slots.emplace_back();
+        slot = std::prev(_vector_io_slots.end());
+    }
+    if (slot->capacity < size || slot->alignment < alignment)
+    {
+        if (slot->data != nullptr)
+            diskann::aligned_free(slot->data);
+        slot->data = nullptr;
+        slot->capacity = 0;
+        slot->alignment = 0;
+        diskann::alloc_aligned(&slot->data, size, alignment);
+        slot->capacity = size;
+        slot->alignment = alignment;
+    }
+    slot->in_use = true;
+    return slot->data;
+}
+
+template <typename T> void SSDQueryScratch<T>::release_vector_io_buffer(void *data)
+{
+    auto slot = std::find_if(_vector_io_slots.begin(), _vector_io_slots.end(),
+                             [data](const IoSlot &candidate) { return candidate.data == data; });
+    if (slot == _vector_io_slots.end() || !slot->in_use)
+        throw std::logic_error("invalid vector I/O buffer release");
+    slot->in_use = false;
+}
+
+template <typename T>
+void SSDQueryScratch<T>::reserve_graph_io_buffers(size_t count, size_t size, size_t alignment)
+{
+    if (_graph_io_slots.size() < count)
+        _graph_io_slots.resize(count);
+    for (size_t i = 0; i < count; ++i)
+    {
+        IoSlot &slot = _graph_io_slots[i];
+        if (slot.capacity >= size && slot.alignment >= alignment)
+            continue;
+        if (slot.data != nullptr)
+            diskann::aligned_free(slot.data);
+        slot.data = nullptr;
+        slot.capacity = 0;
+        slot.alignment = 0;
+        diskann::alloc_aligned(&slot.data, size, alignment);
+        slot.capacity = size;
+        slot.alignment = alignment;
+    }
 }
 
 template <typename T>

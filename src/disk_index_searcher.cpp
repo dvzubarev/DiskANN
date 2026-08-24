@@ -501,7 +501,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.mean_cpu_us += res.mean_cpu_us / count;
         result.mean_cache_hits += res.mean_cache_hits / count;
         result.max_vector_inflight = std::max(result.max_vector_inflight, res.max_vector_inflight);
-        result.graph_hops_with_vector_inflight += res.graph_hops_with_vector_inflight;
         result.graph_ios += res.graph_ios;
         result.vector_ios += res.vector_ios;
         result.graph_hops += res.graph_hops;
@@ -1379,7 +1378,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
         result.stages.full_vector_distance_work_us += stats[i].full_vector_distance_us;
         result.max_vector_inflight = std::max(result.max_vector_inflight, stats[i].max_vector_inflight);
-        result.graph_hops_with_vector_inflight += stats[i].graph_hops_with_vector_inflight;
         result.graph_ios += stats[i].graph_ios;
         result.vector_ios += stats[i].vector_ios;
         result.graph_hops += stats[i].n_hops;

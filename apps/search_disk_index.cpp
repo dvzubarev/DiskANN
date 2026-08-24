@@ -211,7 +211,6 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("traversal_wall_mean_us_per_query", r.mean_cpu_us);
                 add("starters_diversification", r.starters_diversification);
                 add("async_max_vector_inflight", r.max_vector_inflight);
-                add("async_graph_hops_with_vector_inflight", r.graph_hops_with_vector_inflight);
 
                 add_distribution("query_latency_us", r.per_query.total_latency_us);
                 add_distribution("query_graph_io_wait_us", r.per_query.graph_io_wait_us);
@@ -559,8 +558,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         diskann::cout << std::setw(6) << "L" << std::setw(18) << "Graph latency" << std::setw(18)
                       << "Vector latency" << std::setw(18) << "Final wait/q" << std::setw(15)
                       << "Vector IOs/q" << std::setw(17) << "Candidates/q" << std::setw(16)
-                      << "Coalesced/q" << std::setw(17) << "Max vec/query" << std::setw(16)
-                      << "Overlap hops %" << std::endl;
+                      << "Coalesced/q" << std::setw(17) << "Max vec/query" << std::endl;
         for (size_t level = 0; level < Lvec.size(); ++level)
         {
             const auto &scheduler = aggregated_results[level].async_scheduler;
@@ -576,13 +574,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                           << std::setw(17) << mean(scheduler.vector_candidates, aggregated_results[level].query_count)
                           << std::setw(16) << mean(scheduler.vector_blocks_coalesced,
                                                   aggregated_results[level].query_count)
-                          << std::setw(17) << aggregated_results[level].max_vector_inflight
-                          << std::setw(16)
-                          << (aggregated_results[level].graph_hops
-                                  ? 100.0 * aggregated_results[level].graph_hops_with_vector_inflight /
-                                        aggregated_results[level].graph_hops
-                                  : 0.0)
-                          << std::endl;
+                          << std::setw(17) << aggregated_results[level].max_vector_inflight << std::endl;
         }
     }
 
@@ -662,8 +654,6 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                  scheduler.vector_blocks_coalesced);
             emit(Lvec[level], ar, "async_vector_max_inflight_per_query", "requests",
                  ar.max_vector_inflight);
-            emit(Lvec[level], ar, "async_graph_hops_with_vector_inflight_total", "hops",
-                 ar.graph_hops_with_vector_inflight);
             if (scheduler.graph_requests)
                 emit(Lvec[level], ar, "async_graph_service_time_mean", "microseconds_per_request",
                      scheduler.graph_service_us_total / scheduler.graph_requests);

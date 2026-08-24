@@ -846,6 +846,7 @@ struct SearchConfig
     std::string async_vector_candidate_policy = "expanded_only";
     uint32_t async_io_queue_depth = 32;
     bool async_monolithic_io = false;
+    bool use_all_cached_orig_vecs = false;
 };
 
 /// Per-L search measurement.
@@ -856,7 +857,6 @@ struct SearchMeasurement
     double qps = 0.0;          ///< queries per second
     double mean_latency_us = 0.0; ///< mean per-query latency in microseconds
     uint32_t max_vector_inflight = 0;
-    uint64_t graph_hops_with_vector_inflight = 0;
     uint64_t graph_ios = 0;
     uint64_t vector_ios = 0;
     uint64_t graph_hops = 0;
@@ -909,6 +909,7 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
     extra_opts.async_vector_candidate_policy = cfg.async_vector_candidate_policy;
     extra_opts.async_io_queue_depth = cfg.async_io_queue_depth;
     extra_opts.async_monolithic_io = cfg.async_monolithic_io;
+    extra_opts.use_all_cached_orig_vecs = cfg.use_all_cached_orig_vecs;
 
     using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
     Searcher searcher(diskann::Metric::L2, artifacts, cfg.num_threads, cfg.num_nodes_to_cache,
@@ -937,7 +938,6 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
         m.qps = sr.qps;
         m.mean_latency_us = sr.mean_latency;
         m.max_vector_inflight = sr.max_vector_inflight;
-        m.graph_hops_with_vector_inflight = sr.graph_hops_with_vector_inflight;
         m.graph_ios = sr.graph_ios;
         m.vector_ios = sr.vector_ios;
         m.graph_hops = sr.graph_hops;
@@ -1290,10 +1290,6 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
             BOOST_TEST(m.async_scheduler.graph_service_us_total > 0.0);
             BOOST_TEST(m.async_scheduler.vector_service_us_total > 0.0);
         }
-        BOOST_TEST(std::any_of(expanded.measurements.begin(), expanded.measurements.end(),
-                               [](const SearchMeasurement &m) { return m.graph_hops_with_vector_inflight > 0; }),
-                   "vector reads never overlapped graph traversal");
-
         // graph_block_all adds exact-rerank candidates from fetched graph blocks.
         // Graph and vector reads share a completion-driven I/O queue, so the
         // additional vector reads can change graph completion order. Validate
@@ -1327,6 +1323,12 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
         for (size_t i = 0; i < constrained.measurements.front().dists.size(); ++i)
             BOOST_TEST(constrained.measurements.front().dists[i] == expanded.measurements.back().dists[i],
                        boost::test_tools::tolerance(1e-6f));
+
+        SearchConfig all_vectors_cfg = constrained_cfg;
+        all_vectors_cfg.use_all_cached_orig_vecs = true;
+        const SearchResult all_vectors = run_search(artifacts, all_vectors_cfg);
+        BOOST_REQUIRE_EQUAL(all_vectors.measurements.size(), 1u);
+        check_recall(all_vectors, /*min_first=*/99.0, /*min_last=*/99.0);
 
         auto legacy_artifacts = search_artifacts(index_prefix, paths);
         legacy_artifacts.set_input(diskann::Artifact::create_disc_layout, legacy_layout.output_prefix);

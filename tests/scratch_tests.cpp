@@ -21,6 +21,7 @@ BOOST_AUTO_TEST_SUITE(ScratchCacheTests)
 BOOST_AUTO_TEST_CASE(vector_io_arena_grows_without_moving_live_buffers_and_reuses_slots)
 {
     diskann::SSDQueryScratch<float> scratch(32, 64);
+    scratch.reserve_vector_io_buffers(2, 8192, 4096);
     auto *first = static_cast<std::byte *>(scratch.acquire_vector_io_buffer(4096, 4096));
     first[0] = std::byte{0x2a};
 
@@ -30,9 +31,32 @@ BOOST_AUTO_TEST_CASE(vector_io_arena_grows_without_moving_live_buffers_and_reuse
     BOOST_TEST(reinterpret_cast<uintptr_t>(first) % 4096 == 0u);
     BOOST_TEST(reinterpret_cast<uintptr_t>(second) % 4096 == 0u);
 
+    scratch.release_vector_io_buffer(first);
+    BOOST_TEST(scratch.acquire_vector_io_buffer(4096, 4096) == first);
+
     scratch.reset();
     BOOST_TEST(scratch.acquire_vector_io_buffer(4096, 4096) == first);
     BOOST_TEST(scratch.acquire_vector_io_buffer(4096, 4096) == second);
+}
+
+BOOST_AUTO_TEST_CASE(graph_io_arena_can_be_preallocated_and_reuses_released_slots)
+{
+    diskann::SSDQueryScratch<float> scratch(32, 64);
+    scratch.reserve_graph_io_buffers(3, 4096, 4096);
+
+    const auto first = scratch.acquire_graph_io_buffer(4096, 4096);
+    const auto second = scratch.acquire_graph_io_buffer(4096, 4096);
+    const auto third = scratch.acquire_graph_io_buffer(4096, 4096);
+    BOOST_TEST(first.data != second.data);
+    BOOST_TEST(second.data != third.data);
+    BOOST_TEST(reinterpret_cast<uintptr_t>(first.data) % 4096 == 0u);
+    BOOST_TEST(reinterpret_cast<uintptr_t>(second.data) % 4096 == 0u);
+    BOOST_TEST(reinterpret_cast<uintptr_t>(third.data) % 4096 == 0u);
+
+    scratch.release_graph_io_buffer(second.slot);
+    const auto reused = scratch.acquire_graph_io_buffer(4096, 4096);
+    BOOST_TEST(reused.slot == second.slot);
+    BOOST_TEST(reused.data == second.data);
 }
 
 BOOST_AUTO_TEST_CASE(float16_insert_copies_only_the_coordinate)
