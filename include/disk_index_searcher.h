@@ -418,8 +418,6 @@ class DiskIndexSearcher
                 const std::vector<std::string> &query_filters);
 
     /// Populate the kernel ZFS ARC with this index file's indirect blocks.
-    /// FAISS codes are unpacked first when requested, so their allocation
-    /// cannot immediately evict the warmed metadata.
     void warmup_zfs_metadata();
 
     size_t query_num() const;

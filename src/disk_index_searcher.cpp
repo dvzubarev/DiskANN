@@ -1160,6 +1160,9 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
         throw diskann::ANNException("Failed to load flash index: " + artifacts_.output_prefix, res);
     }
 
+    if (opts_.batch_size > 1 && opts_.unpack_faiss_codes)
+        flash_index_->unpack_faiss_codes();
+
     // --- node caching ---------------------------------------------------
     diskann::cout << "Caching " << num_nodes_to_cache_ << " nodes around medoid(s)" << std::endl;
     std::vector<uint32_t> node_list;
@@ -1251,11 +1254,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
     if (opts_.batch_size > 1)
     {
-        if (opts_.unpack_faiss_codes)
-        {
-            flash_index_->unpack_faiss_codes();
-        }
-
         faiss::IndexFlatCodes *storage = flash_index_->get_faiss_storage();
         BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
                                         query_aligned_dim_, stats.get(),
@@ -1472,12 +1470,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 template <typename T, typename CT, typename LabelT>
 void DiskIndexSearcher<T, CT, LabelT>::warmup_zfs_metadata()
 {
-    // This allocation can consume tens of GiB and force ARC reclamation, so it
-    // must precede the metadata traversal. Later calls from search()/warmup()
-    // are harmless because unpack_faiss_codes() retains the unpacked storage.
-    if (opts_.batch_size > 1 && opts_.unpack_faiss_codes)
-        flash_index_->unpack_faiss_codes();
-
     const std::string index_file =
         artifacts_.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
     if (!index_is_on_zfs(index_file))
@@ -1515,39 +1507,46 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup_zfs_metadata()
     }
 
     const auto started = std::chrono::steady_clock::now();
-    off_t offset = 0;
-    while (offset < st.st_size)
-    {
-        // On ZFS SEEK_HOLE walks block pointers (and therefore reads indirect
-        // blocks) but never reads the level-0 data blocks. For a dense file,
-        // this single call traverses the complete tree to EOF.
-        errno = 0;
-        const off_t hole = ::lseek(fd, offset, SEEK_HOLE);
-        if (hole < 0)
-        {
-            const std::string error = std::strerror(errno);
-            ::close(fd);
-            throw std::runtime_error("SEEK_HOLE failed during ZFS metadata warm-up: " + error);
-        }
-        if (hole >= st.st_size)
-            break;
 
+    // A 128 KiB ZFS indirect block contains 1024 128-byte block pointers.
+    // st_blksize is the file's data record size on ZFS, so this stride visits
+    // one logical offset covered by every lowest-level indirect block. Unlike
+    // SEEK_HOLE on a dense file, SEEK_DATA must descend to that level. It does
+    // not read the pointed-to L0 data block.
+    constexpr off_t block_pointers_per_indirect = 1024;
+    constexpr uint64_t indirect_block_bytes = 128ULL * 1024;
+    const off_t record_size = std::max<off_t>(1, st.st_blksize);
+    const off_t stride = record_size * block_pointers_per_indirect;
+    const uint64_t lowest_indirect_blocks =
+        (static_cast<uint64_t>(st.st_size) + static_cast<uint64_t>(stride) - 1) /
+        static_cast<uint64_t>(stride);
+    const double estimated_metadata_gib =
+        lowest_indirect_blocks * indirect_block_bytes / (1024.0 * 1024.0 * 1024.0);
+    diskann::cout << "ZFS metadata warm-up plan: record size=" << record_size / 1024.0
+                  << " KiB, stride=" << stride / (1024.0 * 1024.0) << " MiB, estimated lowest-level indirects="
+                  << estimated_metadata_gib << " GiB" << std::endl;
+    if (before.available && before.target_size < lowest_indirect_blocks * indirect_block_bytes)
+        diskann::cout << "Warning: current ARC target is smaller than the estimated lowest-level indirect tree; "
+                         "the complete tree may not remain resident"
+                      << std::endl;
+
+    uint64_t seeks = 0;
+    for (off_t offset = 0; offset < st.st_size; )
+    {
         errno = 0;
-        const off_t data = ::lseek(fd, hole, SEEK_DATA);
+        const off_t data = ::lseek(fd, offset, SEEK_DATA);
         if (data < 0)
         {
-            if (errno == ENXIO) // no data after the final hole
+            if (errno == ENXIO) // no data at or after this offset
                 break;
             const std::string error = std::strerror(errno);
             ::close(fd);
             throw std::runtime_error("SEEK_DATA failed during ZFS metadata warm-up: " + error);
         }
-        if (data <= offset)
-        {
-            ::close(fd);
-            throw std::runtime_error("ZFS metadata warm-up made no progress while traversing " + local_path);
-        }
-        offset = data;
+        ++seeks;
+        if (st.st_size - offset <= stride)
+            break;
+        offset += stride;
     }
     ::close(fd);
 
@@ -1555,7 +1554,8 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup_zfs_metadata()
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     const zfs_arc_snapshot_t after = read_zfs_arc_snapshot();
     print_arc("after metadata warm-up", after);
-    diskann::cout << "ZFS metadata warm-up complete in " << elapsed << " s";
+    diskann::cout << "ZFS metadata warm-up complete in " << elapsed << " s; " << seeks
+                  << " SEEK_DATA calls at " << stride / (1024.0 * 1024.0) << " MiB stride";
     if (before.available && after.available)
     {
         diskann::cout << "; demand-metadata delta: hits="
@@ -1614,8 +1614,6 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
 
     if (opts_.batch_size > 1)
     {
-        if (opts_.unpack_faiss_codes)
-            flash_index_->unpack_faiss_codes();
         auto stats = std::make_unique<diskann::QueryStats[]>(pass_queries);
         BatchedSearch<T, CT, LabelT> bs(flash_index_->get_faiss_storage(), std::move(starters_copy()), opts_,
                                         warm_queries.data(), pass_queries, query_aligned_dim_, stats.get(), nullptr);

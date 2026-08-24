@@ -65,8 +65,6 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 prepare_index_page_cache(artifacts.resolve(diskann::Artifact::create_disc_layout) + "_disk.index",
                                          extra_opts);
 
-            // This method unpacks FAISS codes first; that large persistent
-            // allocation would otherwise evict the metadata immediately.
             if (!zfs_metadata_warmup_complete)
             {
                 searcher.warmup_zfs_metadata();
@@ -814,7 +812,7 @@ int main(int argc, char **argv)
         optional_configs.add_options()("warmup", po::bool_switch(&extra_opts.warmup)->default_value(false),
                                        "Warm up a deterministic strided query subset before measured runs.");
         optional_configs.add_options()("zfs_metadata_warmup", po::bool_switch(&extra_opts.zfs_metadata_warmup)->default_value(false),
-                                       "Warm the ZFS ARC with disk-index indirect blocks, after unpacking FAISS codes, without reading index data blocks.");
+                                       "Warm the ZFS ARC with disk-index indirect blocks, without reading index data blocks.");
         optional_configs.add_options()("warmup_seconds", po::value<double>(&extra_opts.warmup_seconds)->default_value(extra_opts.warmup_seconds),
                                        "Minimum warm-up elapsed time in seconds.");
         optional_configs.add_options()("warmup_min_queries", po::value<uint64_t>(&extra_opts.warmup_min_queries)->default_value(extra_opts.warmup_min_queries),
