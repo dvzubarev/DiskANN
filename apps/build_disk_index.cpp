@@ -23,6 +23,7 @@ int main(int argc, char **argv)
     std::string data_type, dist_fn, data_path, index_path_prefix, label_file, universal_label,
         label_type;
     std::string work_mode_str;
+    std::string partition_shard_data_reader = "async";
     std::vector<std::string> input_prefix_args;
 
     uint32_t num_threads, R, L, disk_PQ, build_PQ, QD, Lf, filter_threshold;
@@ -251,6 +252,13 @@ int main(int argc, char **argv)
         optional_configs.add_options()("separate_graph_vector_data",
                                        po::bool_switch(&extra_opts.separate_graph_vector_data)->default_value(false),
                                        "Experimental graph-only _disk.index plus mandatory .vectors file.");
+        optional_configs.add_options()("partition_shard_data_reader",
+                                       po::value<std::string>(&partition_shard_data_reader)->default_value("async"),
+                                       "Partition-shard base-vector reader: async (io_uring) or mmap.")
+                                      ("partition_shard_async_io_queue_depth",
+                                       po::value<uint32_t>(&extra_opts.partition_shard_async_io_queue_depth)
+                                           ->default_value(extra_opts.partition_shard_async_io_queue_depth),
+                                       "Maximum in-flight 4 KiB reads for --partition_shard_data_reader=async.");
 
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
@@ -307,6 +315,15 @@ int main(int argc, char **argv)
             return 0;
         }
         po::notify(vm);
+        if (partition_shard_data_reader == "async")
+            extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::async;
+        else if (partition_shard_data_reader == "mmap")
+            extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::mmap;
+        else
+            throw std::runtime_error("--partition_shard_data_reader must be async or mmap");
+        if (extra_opts.partition_shard_async_io_queue_depth == 0 ||
+            extra_opts.partition_shard_async_io_queue_depth > std::numeric_limits<uint16_t>::max())
+            throw std::runtime_error("--partition_shard_async_io_queue_depth must be in [1, 65535]");
         if (extra_opts.graph == "cagra")
         {
             if (extra_opts.graph_cagra_num_devices == 0)

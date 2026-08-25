@@ -25,6 +25,7 @@
 #include "starters_utils.h"
 #include "faiss_graph_builders.h"
 #include "mmaped_graph_store.h"
+#include "layout_vector_reader.h"
 
 namespace diskann
 {
@@ -935,7 +936,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                 {
                     // Populate the Index-owned buffer while scanning the base file.
                     // This avoids materializing and then rereading a shard .bin file.
-                    const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, _index);
+                    const uint32_t populated =
+                        retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, _index, extra_opts);
                     if (populated != shard_base_pts)
                         throw std::runtime_error("Populated shard size does not match its id map");
                     _index.build(shard_base_pts);
@@ -973,7 +975,8 @@ int build_merged_vamana_index(const disk_builder_extra_opts_t& extra_opts,
                 if (base_dim != 0 && shard_base_pts > std::numeric_limits<size_t>::max() / base_dim)
                     throw std::runtime_error("Shard is too large to materialize in memory");
                 auto shard_data = std::make_unique<T[]>(static_cast<size_t>(shard_base_pts) * base_dim);
-                const uint32_t populated = retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_data.get());
+                const uint32_t populated =
+                    retrieve_shard_data_from_ids<T>(data_file, shard_ids_file, shard_data.get(), extra_opts);
                 if (populated != shard_base_pts)
                     throw std::runtime_error("Populated shard size does not match its id map");
                 dispatch_index_building<T>(extra_opts, shard_data.get(), populated, base_dim, compareMetric,
@@ -1341,23 +1344,19 @@ void create_separate_disk_layout(const fbin_file_t &data_file, const std::string
     diskann::cout << "Separate graph/vector index written to " << graph_file << " and " << vector_file << std::endl;
 }
 
+
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
                         const blocks_mapping_t& block_mapping)
 {
-    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
-    // block_mapping orders points by graph locality rather than by their
-    // position in the base file.  In particular, do not let every sparse page
-    // fault trigger sequential read-ahead when the base file is larger than
-    // the page cache.
-    mmaped_data_file.advise_random_access();
-    const T* base_vecs = mmaped_data_file.buf_as<T>();
-
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
 
     mmaped_graph_t graph(mem_index_file, data_file.num_points);
     assert (graph.num_nodes() == data_file.num_points);
-
+    // A 4 GiB output chunk contains only a sparse subset of a graph much
+    // larger than RAM. Default mmap readahead otherwise pulls most of the
+    // graph from storage again for every chunk.
+    graph.advise_random_access();
 
     uint32_t width_u32 = graph.max_observed_degree();
     uint64_t medoid, max_node_len, nnodes_per_sector;
@@ -1400,51 +1399,98 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
 
     diskann::cout << "# sectors: " << n_sectors << std::endl;
 
-    // Build a bounded group of consecutive sectors in parallel, then write the
-    // whole group in one ordered operation.  This gives mmap page faults enough
-    // concurrency to keep high-latency storage busy without requiring a
-    // per-thread temporary file or an out-of-order writer.
-    constexpr uint64_t layout_chunk_bytes = 64ULL * 1024 * 1024;
+    // A large chunk amortizes sorting and gives more opportunities to combine
+    // vectors sharing a source page. The completed chunk is still emitted by a
+    // single ordered write and no temporary files are used.
+    constexpr uint64_t layout_chunk_bytes = 4ULL * 1024 * 1024 * 1024;
     const uint64_t sectors_per_chunk =
         (std::max)(uint64_t{1}, layout_chunk_bytes / defaults::SECTOR_LEN);
     const uint64_t max_chunk_sectors = (std::min)(n_sectors, sectors_per_chunk);
     std::vector<char> chunk_buf(max_chunk_sectors * defaults::SECTOR_LEN);
+    std::vector<layout_node_task_t> tasks;
+    tasks.reserve(static_cast<size_t>(max_chunk_sectors * nnodes_per_sector));
     uint64_t next_progress_sector = 0;
+
+#ifndef _WINDOWS
+    const std::string local_data_path = ensure_local_fbin(data_file.path, data_file.num_points);
+    const uint64_t local_data_size = get_file_size(local_data_path);
+    layout_vector_reader_t vector_reader(local_data_path, local_data_size);
+#else
+    diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    mmaped_data_file.advise_random_access();
+    const T *base_vecs = mmaped_data_file.buf_as<T>();
+#endif
 
     for (uint64_t first_sector = 0; first_sector < n_sectors; first_sector += sectors_per_chunk)
     {
+        Timer stage_timer;
         const uint64_t chunk_sectors = (std::min)(sectors_per_chunk, n_sectors - first_sector);
         const size_t chunk_size = chunk_sectors * defaults::SECTOR_LEN;
         memset(chunk_buf.data(), 0, chunk_size);
+        const uint64_t first_node = first_sector * nnodes_per_sector;
+        const size_t chunk_nodes = static_cast<size_t>(
+            (std::min)(npts_64 - first_node, chunk_sectors * nnodes_per_sector));
+        tasks.resize(chunk_nodes);
 
 #pragma omp parallel for schedule(static)
         for (int64_t chunk_sector = 0; chunk_sector < static_cast<int64_t>(chunk_sectors); ++chunk_sector)
         {
             const uint64_t sector = first_sector + static_cast<uint64_t>(chunk_sector);
-            char *sector_buf = chunk_buf.data() + static_cast<size_t>(chunk_sector) * defaults::SECTOR_LEN;
             const std::span<const uint32_t> block_idxs = block_mapping.block_idxs(static_cast<uint32_t>(sector));
-
-            size_t node_num = 0;
-            for (const uint32_t idx : block_idxs)
+            for (size_t node_num = 0; node_num < block_idxs.size(); ++node_num)
             {
+                const uint32_t idx = block_idxs[node_num];
                 assert(idx != blocks_mapping_t::EMPTY);
-                char *node_buf = sector_buf + node_num * max_node_len;
-                const T *node_coords = base_vecs + static_cast<uint64_t>(ndims_64) * idx;
-                memcpy(node_buf, node_coords, ndims_64 * sizeof(T));
-
-                const auto &nns = graph.get_neighbours(idx);
-                const uint32_t nns_num = (std::min)(static_cast<uint32_t>(nns.size()), width_u32);
-                memcpy(node_buf + ndims_64 * sizeof(T), &nns_num, sizeof(uint32_t));
-                memcpy(node_buf + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
-                       nns_num * sizeof(uint32_t));
-                ++node_num;
+                const size_t task_number = static_cast<size_t>(chunk_sector) * nnodes_per_sector + node_num;
+                tasks[task_number] = {
+                    idx, static_cast<uint32_t>(static_cast<size_t>(chunk_sector) * defaults::SECTOR_LEN +
+                                               node_num * max_node_len)};
             }
         }
+        const float prepare_seconds = stage_timer.elapsed_seconds();
+        stage_timer.reset();
+
+        std::sort(tasks.begin(), tasks.end(), [](const layout_node_task_t &left, const layout_node_task_t &right) {
+            return left.id < right.id;
+        });
+        const float sort_seconds = stage_timer.elapsed_seconds();
+        stage_timer.reset();
+
+        // Sorted ids also turn graph access into ascending source-file access.
+#pragma omp parallel for schedule(static)
+        for (int64_t task_number = 0; task_number < static_cast<int64_t>(tasks.size()); ++task_number)
+        {
+            const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
+            char *node_buf = chunk_buf.data() + task.destination;
+            const auto &nns = graph.get_neighbours(task.id);
+            const uint32_t nns_num = (std::min)(static_cast<uint32_t>(nns.size()), width_u32);
+            memcpy(node_buf + ndims_64 * sizeof(T), &nns_num, sizeof(uint32_t));
+            memcpy(node_buf + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(), nns_num * sizeof(uint32_t));
+        }
+        const float graph_seconds = stage_timer.elapsed_seconds();
+        stage_timer.reset();
+
+#ifndef _WINDOWS
+        gather_layout_vectors(vector_reader, ndims_64 * sizeof(T), tasks, chunk_buf.data());
+#else
+#pragma omp parallel for schedule(static)
+        for (int64_t task_number = 0; task_number < static_cast<int64_t>(tasks.size()); ++task_number)
+        {
+            const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
+            memcpy(chunk_buf.data() + task.destination,
+                   base_vecs + static_cast<uint64_t>(ndims_64) * task.id, ndims_64 * sizeof(T));
+        }
+#endif
+        const float vector_seconds = stage_timer.elapsed_seconds();
+        stage_timer.reset();
 
         diskann_writer->write(chunk_buf.data(), chunk_size);
+        const float write_seconds = stage_timer.elapsed_seconds();
         if (first_sector >= next_progress_sector)
         {
-            diskann::cout << "Sector #" << first_sector + chunk_sectors << " written" << std::endl;
+            diskann::cout << "Sector #" << first_sector + chunk_sectors << " written; chunk seconds: prepare="
+                          << prepare_seconds << ", sort=" << sort_seconds << ", graph=" << graph_seconds
+                          << ", vectors=" << vector_seconds << ", write=" << write_seconds << std::endl;
             next_progress_sector = first_sector + 100000;
         }
     }

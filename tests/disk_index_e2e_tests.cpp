@@ -434,10 +434,15 @@ struct BuildConfig
     // Optional graph-locality block assignment. "none" keeps identity layout.
     std::string block_assigning_algo = "none";
     uint32_t block_assigning_clust_topk = 1;
+    uint32_t block_size = 4096;
 
     // Experimental graph-only + mandatory full-vector file layout.
     bool separate_graph_vector_data = false;
     uint32_t vector_block_size = 4096;
+
+    diskann::partition_shard_data_reader_t partition_shard_data_reader =
+        diskann::partition_shard_data_reader_t::async;
+    uint32_t partition_shard_async_io_queue_depth = 512;
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
@@ -447,9 +452,13 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
                uint32_t num_threads, uint32_t create_n_starters = 0, const std::string &faiss_index = "",
                uint32_t partition_num = 0, bool separate_graph_vector_data = false,
                uint32_t vector_block_size = 4096, const std::string &block_assigning_algo = "none",
-               uint32_t block_assigning_clust_topk = 1, uint32_t create_base_topk_assignment = 0)
+               uint32_t block_assigning_clust_topk = 1, uint32_t create_base_topk_assignment = 0,
+               uint32_t block_size = 4096,
+               diskann::partition_shard_data_reader_t partition_shard_data_reader =
+                   diskann::partition_shard_data_reader_t::async,
+               uint32_t partition_shard_async_io_queue_depth = 512)
 {
-    diskann::defaults::init_block_size(4096);
+    diskann::defaults::init_block_size(block_size);
 
     diskann::disk_builder_extra_opts_t opts;
     opts.work_mode = work_mode;
@@ -462,6 +471,8 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.block_assigning_algo = block_assigning_algo;
     opts.block_assigning_clust_topk = block_assigning_clust_topk;
     opts.create_base_topk_assignment = create_base_topk_assignment;
+    opts.partition_shard_data_reader = partition_shard_data_reader;
+    opts.partition_shard_async_io_queue_depth = partition_shard_async_io_queue_depth;
 
     omp_set_num_threads((int)num_threads);
 
@@ -547,7 +558,11 @@ int run_partition_build_index(const diskann::index_artifacts_t &artifacts,
     return build_step(artifacts, params,
                       diskann::DiskannBuildWorkMode(diskann::DiskannBuildWorkMode::WM_BUILD_GRAPH |
                                                     diskann::DiskannBuildWorkMode::WM_PARTITION_BUILD_INDEX),
-                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num);
+                      cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", partition_num,
+                      /*separate_graph_vector_data=*/false, /*vector_block_size=*/4096,
+                      /*block_assigning_algo=*/"none", /*block_assigning_clust_topk=*/1,
+                      /*create_base_topk_assignment=*/0, /*block_size=*/4096,
+                      cfg.partition_shard_data_reader, cfg.partition_shard_async_io_queue_depth);
 }
 
 /// Step 4c: merge the per-shard indices, producing `<out>/..._mem.index`.
@@ -579,7 +594,7 @@ int run_assign_base_points_to_centers(const diskann::index_artifacts_t &artifact
                       cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
                       /*separate_graph_vector_data=*/false, /*vector_block_size=*/4096,
                       cfg.block_assigning_algo, cfg.block_assigning_clust_topk,
-                      cfg.block_assigning_clust_topk + 1);
+                      cfg.block_assigning_clust_topk + 1, cfg.block_size);
 }
 
 /// Optional step: assign points to graph-locality blocks. The generated maps
@@ -590,7 +605,7 @@ int run_assign_points_to_blocks(const diskann::index_artifacts_t &artifacts, con
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_POINTS_TO_BLOCKS,
                       cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
                       cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
-                      cfg.block_assigning_clust_topk);
+                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size);
 }
 
 /// Final step: create the on-disk layout, producing `<out>/..._disk.index`.
@@ -602,7 +617,7 @@ int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T,
                       /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
                       cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
-                      cfg.block_assigning_clust_topk);
+                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size);
 }
 
 /// Run the six required build steps and optional block-assignment step,
@@ -1140,6 +1155,10 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     bcfg.train_limit = dcfg.base_num; // train on the full synthetic base
     bcfg.M = 0.1f;        // tiny indexing RAM budget -> partitioned build
     bcfg.partitioned = true;
+    // Exercise the retained mmap reader locally and the asynchronous reader
+    // against remote-backed inputs in the same end-to-end test.
+    if (bk == BackendKind::Local)
+        bcfg.partition_shard_data_reader = diskann::partition_shard_data_reader_t::mmap;
     BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
     BOOST_TEST_MESSAGE("Partitioned build with indexing RAM budget M=" << bcfg.M << " GB");
 
@@ -1186,6 +1205,9 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_blocks_mapping, DiskInde
     bcfg.disk_layout_L = 32;
     bcfg.create_n_starters = 100;
     bcfg.block_assigning_algo = "nns_max_clust";
+    bcfg.block_size = 8192;
+    // Force repeated slot completion/refill cycles in the streaming gather.
+    bcfg.partition_shard_async_io_queue_depth = 2;
 
     build_disk_pipeline(paths, index_prefix, bcfg);
 

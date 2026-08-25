@@ -9,6 +9,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <utility>
 
 #include <omp.h>
 #include "tsl/robin_map.h"
@@ -21,12 +22,14 @@
 #include "utils.h"
 #include "math_utils.h"
 #include "index.h"
+#include "layout_vector_reader.h"
 #include "parameters.h"
 #include "memory_mapper.h"
 #include "partition.h"
 #include "faiss_gpu_utils.h"
 #include "faiss_graph_builders.h"
 #include "starters_utils.h"
+#include "timer.h"
 #ifdef _WINDOWS
 #include <xmmintrin.h>
 #endif
@@ -656,13 +659,13 @@ int retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::str
     return 0;
 }
 
-// Populate a caller-defined destination from a shard id map without scanning
-// the complete base file. This is shared by Index and contiguous-buffer
-// destinations so both retain the sparse mmap access pattern needed by remote
-// storage.
-template <typename T, typename Consumer>
-uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data_file,
-                                                const std::string &idmap_filename, Consumer &&consume)
+struct shard_id_map_t
+{
+    std::unique_ptr<uint32_t[]> ids;
+    uint64_t size;
+};
+
+shard_id_map_t load_shard_id_map(const diskann::fbin_file_t &data_file, const std::string &idmap_filename)
 {
     uint32_t *raw_shard_ids = nullptr;
     uint64_t shard_size = 0, id_dim = 0;
@@ -675,9 +678,8 @@ uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data
     if (shard_size == 0)
         throw diskann::ANNException("Shard is empty", -1, __FUNCSIG__, __FILE__, __LINE__);
 
-    // Validate before entering the OpenMP region so errors are reported as
-    // normal exceptions rather than escaping a worker thread. Shards are
-    // emitted in increasing point-id order, which preserves mmap locality.
+    // IDs are emitted in increasing point-id order. This preserves locality
+    // for mmap and makes them ready for the sorted async gather path.
     for (uint64_t i = 0; i < shard_size; ++i)
     {
         if (shard_ids[i] >= data_file.num_points)
@@ -687,43 +689,125 @@ uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data
             throw diskann::ANNException("Shard id map must contain strictly increasing ids", -1, __FUNCSIG__,
                                         __FILE__, __LINE__);
     }
+    return {std::move(shard_ids), shard_size};
+}
 
-    // Avoid sequentially reading the complete base file for each shard. On
-    // network-backed storage this faults only the pages containing selected
-    // vectors and permits several outstanding reads.
+// Previous sparse implementation: fault the selected base-file pages through
+// mmap. Retained for comparison and filesystems where mmap is preferable.
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data_file,
+                                                 const std::string &idmap_filename, Consumer &&consume)
+{
+    diskann::Timer timer;
+    auto shard_ids = load_shard_id_map(data_file, idmap_filename);
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
     mmaped_data_file.advise_random_access();
     const T *base = mmaped_data_file.buf_as<T>();
-    const size_t dim = data_file.dim;
 
     constexpr uint64_t chunks_per_configured_thread = 100;
     constexpr uint64_t io_thread_multiplier = 8;
     const int configured_threads = (std::max)(1, omp_get_max_threads());
     const uint64_t requested_io_threads = static_cast<uint64_t>(configured_threads) * io_thread_multiplier;
     const uint64_t io_thread_limit = std::min(requested_io_threads, 256ul);
-    const int io_threads = static_cast<int>(std::min(shard_size, io_thread_limit));
+    const int io_threads = static_cast<int>(std::min(shard_ids.size, io_thread_limit));
     const uint64_t target_chunks = chunks_per_configured_thread * io_threads;
-    const int64_t chunk_size = static_cast<int64_t>(1 + (shard_size - 1) / target_chunks);
+    const int64_t chunk_size = static_cast<int64_t>(1 + (shard_ids.size - 1) / target_chunks);
 
 #pragma omp parallel for num_threads(io_threads) schedule(dynamic, chunk_size)
-    for (int64_t i = 0; i < static_cast<int64_t>(shard_size); ++i)
-        consume(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids[i]) * dim);
+    for (int64_t i = 0; i < static_cast<int64_t>(shard_ids.size); ++i)
+        consume(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids.ids[i]) * data_file.dim);
 
-    return static_cast<uint32_t>(shard_size);
+    diskann::cout << timer.elapsed_seconds_for_step("retrieving shard data with mmap") << std::endl;
+    return static_cast<uint32_t>(shard_ids.size);
+}
+
+#ifndef _WINDOWS
+// Sparse, bounded asynchronous gather for base files much larger than RAM.
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_async_impl(const diskann::fbin_file_t &data_file,
+                                                  const std::string &idmap_filename, Consumer &&consume,
+                                                  uint32_t queue_depth)
+{
+    const uint64_t vector_bytes = static_cast<uint64_t>(sizeof(T)) * data_file.dim;
+    if (vector_bytes == 0 || vector_bytes > std::numeric_limits<uint32_t>::max())
+        throw diskann::ANNException("Shard vectors are too large for direct gather", -1, __FUNCSIG__, __FILE__,
+                                    __LINE__);
+
+    auto shard_ids = load_shard_id_map(data_file, idmap_filename);
+    constexpr uint64_t target_chunk_bytes = 1ULL * 1024 * 1024 * 1024;
+    const uint64_t vectors_per_chunk = (std::max)(uint64_t{1}, target_chunk_bytes / vector_bytes);
+    const uint64_t chunk_capacity = (std::min)(shard_ids.size, vectors_per_chunk);
+    std::vector<T> gathered_vectors(static_cast<size_t>(chunk_capacity * data_file.dim));
+    std::vector<diskann::layout_node_task_t> tasks;
+    tasks.reserve(static_cast<size_t>(chunk_capacity));
+
+    const uint64_t file_size = 8 + static_cast<uint64_t>(data_file.num_points) * vector_bytes;
+    const std::string local_data_path = diskann::ensure_local_fbin(data_file.path, data_file.num_points);
+    diskann::layout_vector_reader_t reader(local_data_path, file_size, queue_depth);
+    for (uint64_t chunk_begin = 0; chunk_begin < shard_ids.size; chunk_begin += chunk_capacity)
+    {
+        const uint64_t chunk_points = (std::min)(chunk_capacity, shard_ids.size - chunk_begin);
+        tasks.clear();
+        for (uint64_t local = 0; local < chunk_points; ++local)
+            tasks.push_back({shard_ids.ids[chunk_begin + local], static_cast<uint32_t>(local * vector_bytes)});
+
+        diskann::gather_layout_vectors(reader, vector_bytes, tasks, reinterpret_cast<char *>(gathered_vectors.data()));
+        for (uint64_t local = 0; local < chunk_points; ++local)
+            consume(static_cast<uint32_t>(chunk_begin + local),
+                    gathered_vectors.data() + static_cast<size_t>(local * data_file.dim));
+    }
+    return static_cast<uint32_t>(shard_ids.size);
+}
+#endif
+
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_sparse_impl(const diskann::fbin_file_t &data_file,
+                                                   const std::string &idmap_filename, Consumer &&consume,
+                                                   const diskann::disk_builder_extra_opts_t &extra_opts)
+{
+#ifndef _WINDOWS
+    if (extra_opts.partition_shard_data_reader == diskann::partition_shard_data_reader_t::async)
+        return retrieve_shard_data_from_ids_async_impl<T>(
+            data_file, idmap_filename, std::forward<Consumer>(consume),
+            extra_opts.partition_shard_async_io_queue_depth);
+#else
+    (void)extra_opts;
+#endif
+    return retrieve_shard_data_from_ids_mmap_impl<T>(data_file, idmap_filename, std::forward<Consumer>(consume));
+}
+
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      T *shard_data, const diskann::disk_builder_extra_opts_t &extra_opts)
+{
+    if (shard_data == nullptr)
+        throw diskann::ANNException("Shard data buffer must not be null", -1, __FUNCSIG__, __FILE__, __LINE__);
+
+    const uint32_t num_written = retrieve_shard_data_from_ids_sparse_impl<T>(
+        data_file, idmap_filename, [&](uint32_t i, const T *vector) {
+            std::memcpy(shard_data + static_cast<size_t>(i) * data_file.dim, vector, sizeof(T) * data_file.dim);
+        }, extra_opts);
+    diskann::cout << "Populated shard buffer with " << num_written << " points" << std::endl;
+    return num_written;
 }
 
 template <typename T>
 uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                       T *shard_data)
 {
-    if (shard_data == nullptr)
-        throw diskann::ANNException("Shard data buffer must not be null", -1, __FUNCSIG__, __FILE__, __LINE__);
+    return retrieve_shard_data_from_ids<T>(data_file, std::move(idmap_filename), shard_data,
+                                           diskann::disk_builder_extra_opts_t{});
+}
 
-    const uint32_t num_written = retrieve_shard_data_from_ids_mmap_impl<T>(
-        data_file, idmap_filename, [&](uint32_t i, const T *vector) {
-            std::memcpy(shard_data + static_cast<size_t>(i) * data_file.dim, vector, sizeof(T) * data_file.dim);
-        });
-    diskann::cout << "Populated shard buffer with " << num_written << " points" << std::endl;
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      diskann::Index<T, uint32_t, uint32_t> &index,
+                                      const diskann::disk_builder_extra_opts_t &extra_opts)
+{
+    const uint32_t num_written = retrieve_shard_data_from_ids_sparse_impl<T>(
+        data_file, idmap_filename,
+        [&](uint32_t i, const T *vector) { index.set_vector(i, vector); }, extra_opts);
+    diskann::cout << "Populated index with " << num_written << " points" << std::endl;
     return num_written;
 }
 
@@ -731,11 +815,8 @@ template <typename T>
 uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                       diskann::Index<T, uint32_t, uint32_t> &index)
 {
-    const uint32_t num_written = retrieve_shard_data_from_ids_mmap_impl<T>(
-        data_file, idmap_filename,
-        [&](uint32_t i, const T *vector) { index.set_vector(i, vector); });
-    diskann::cout << "Populated index with " << num_written << " points" << std::endl;
-    return num_written;
+    return retrieve_shard_data_from_ids<T>(data_file, std::move(idmap_filename), index,
+                                           diskann::disk_builder_extra_opts_t{});
 }
 
 // partitions a large base file into many shards using k-means hueristic
@@ -1030,7 +1111,9 @@ template DISKANN_DLLEXPORT int retrieve_shard_data_from_ids<diskann::float16_t>(
 
 #define INSTANTIATE_BUFFER_SHARD_RETRIEVAL(T)                                                                           \
     template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
-        const diskann::fbin_file_t &, std::string, T *)
+        const diskann::fbin_file_t &, std::string, T *);                                                               \
+    template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
+        const diskann::fbin_file_t &, std::string, T *, const diskann::disk_builder_extra_opts_t &)
 INSTANTIATE_BUFFER_SHARD_RETRIEVAL(float);
 INSTANTIATE_BUFFER_SHARD_RETRIEVAL(uint8_t);
 INSTANTIATE_BUFFER_SHARD_RETRIEVAL(int8_t);
@@ -1039,7 +1122,10 @@ INSTANTIATE_BUFFER_SHARD_RETRIEVAL(diskann::float16_t);
 
 #define INSTANTIATE_INDEX_SHARD_RETRIEVAL(T)                                                                            \
     template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
-        const diskann::fbin_file_t &, std::string, diskann::Index<T, uint32_t, uint32_t> &)
+        const diskann::fbin_file_t &, std::string, diskann::Index<T, uint32_t, uint32_t> &);                           \
+    template DISKANN_DLLEXPORT uint32_t retrieve_shard_data_from_ids<T>(                                                \
+        const diskann::fbin_file_t &, std::string, diskann::Index<T, uint32_t, uint32_t> &,                            \
+        const diskann::disk_builder_extra_opts_t &)
 INSTANTIATE_INDEX_SHARD_RETRIEVAL(float);
 INSTANTIATE_INDEX_SHARD_RETRIEVAL(uint8_t);
 INSTANTIATE_INDEX_SHARD_RETRIEVAL(int8_t);

@@ -8,8 +8,10 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <limits>
 #include <stdexcept>
+#include <system_error>
 
 #include "utils.h"
 
@@ -179,6 +181,12 @@ std::span<const location_t> mmaped_graph_t::get_neighbours(location_t i) const
     const uint32_t *kp = node_offsets_[i];
     uint32_t k = *kp;
     return std::span<const location_t>(kp + 1, k);
+}
+
+void mmaped_graph_t::advise_random_access() const
+{
+    if (buf_ != nullptr && fileSize_ != 0 && ::madvise(buf_, fileSize_, MADV_RANDOM) != 0)
+        throw std::system_error(errno, std::generic_category(), "madvise(MADV_RANDOM) graph");
 }
 
 } // namespace diskann

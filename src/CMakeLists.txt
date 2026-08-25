@@ -19,7 +19,7 @@ else()
         local_storage_backend.cpp s3_storage_backend.cpp storage_backend_common.cpp
         fbin_file.cpp faiss_mcq.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_centers.cpp assign_to_blocks.cpp
         disk_index_searcher.cpp index_artifacts.cpp separate_disk_layout.cpp
-        worker_io_context.cpp)
+        layout_vector_reader.cpp worker_io_context.cpp)
 
     # Per-ISA float distance kernels. Compiled with their own -m flags (set
     # below) on top of the AVX2 baseline. Common code (incl. distance.cpp)

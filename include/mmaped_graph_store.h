@@ -37,6 +37,10 @@ class mmaped_graph_t
     // Span of neighbour ids for node i (points into the mmap'd buffer).
     std::span<const location_t> get_neighbours(location_t i) const;
 
+    // Disable mmap readahead when callers visit a sparse subset of a graph
+    // whose working set is larger than the page cache.
+    void advise_random_access() const;
+
     size_t num_nodes() const { return nodes_read_; }
     uint32_t start() const { return start_; }
     size_t num_frozen_points() const { return file_frozen_pts_; }

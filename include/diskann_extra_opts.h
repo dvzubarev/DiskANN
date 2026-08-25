@@ -33,6 +33,12 @@ inline bool work_mode_is_partitioned(DiskannBuildWorkMode wm){
            wm & DiskannBuildWorkMode::WM_PARTITION_MERGE;
 }
 
+enum class partition_shard_data_reader_t : uint8_t
+{
+    mmap,
+    async,
+};
+
 struct disk_builder_extra_opts_t{
 
     std::string faiss_index;
@@ -133,6 +139,11 @@ struct disk_builder_extra_opts_t{
     // Upper bound on the number of shards expected by the caller. Defaults to
     // unlimited for backwards compatibility.
     uint32_t max_partitions_count = std::numeric_limits<uint32_t>::max();
+    // Sparse base-vector retrieval while building partition shards. async
+    // issues bounded io_uring reads; mmap retains the previous page-faulting
+    // implementation for comparison and filesystems where it performs better.
+    partition_shard_data_reader_t partition_shard_data_reader = partition_shard_data_reader_t::async;
+    uint32_t partition_shard_async_io_queue_depth = 256;
 
     // Storage configuration
     std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work

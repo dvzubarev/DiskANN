@@ -80,11 +80,20 @@ template <typename T>
 uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                       T *shard_data);
 
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      T *shard_data, const diskann::disk_builder_extra_opts_t &extra_opts);
+
 // Streams the selected vectors directly into an Index's already allocated
 // data store and returns the number of vectors populated.
 template <typename T>
 uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
                                       diskann::Index<T, uint32_t, uint32_t> &index);
+
+template <typename T>
+uint32_t retrieve_shard_data_from_ids(const diskann::fbin_file_t &data_file, std::string idmap_filename,
+                                      diskann::Index<T, uint32_t, uint32_t> &index,
+                                      const diskann::disk_builder_extra_opts_t &extra_opts);
 
 template <typename T>
 int partition(const std::string data_file, const float sampling_rate, size_t num_centers, size_t max_k_means_reps,
