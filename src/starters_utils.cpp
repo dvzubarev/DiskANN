@@ -1118,6 +1118,7 @@ void batched_assign_starters(const disk_builder_extra_opts_t& opts,
     // Finalize candidates using the memory graph.
     Timer graph_timer;
     mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    graph.advise_random_access();
     assert (graph.num_nodes() == data_file.num_points);
     diskann::cout << graph_timer.elapsed_seconds_for_step("StartersAssign: graph mmap/index setup") << std::endl;
 

@@ -742,6 +742,7 @@ blocks_mapping_t assign_points_to_blocks (const fbin_file_t& data_file,
               opts.block_assigning_algo == "nns_max_clust"){
         Timer graph_timer;
         mmaped_graph_t graph(mem_index_file, data_file.num_points);
+        graph.advise_random_access();
         if (graph.num_nodes() != data_file.num_points)
             throw std::runtime_error("assign_points_to_blocks: graph node count does not match data point count");
         diskann::cout << graph_timer.elapsed_seconds_for_step("BlocksAssign: graph mmap/index setup") << std::endl;

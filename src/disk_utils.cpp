@@ -1166,6 +1166,9 @@ void create_separate_disk_layout(const fbin_file_t &data_file, const std::string
     mmaped_fbin_file_t mapped_data(data_file);
     const T *base = mapped_data.buf_as<T>();
     mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    if(graph_block_mapping != nullptr)
+        graph.advise_random_access();
+
     if (graph.num_nodes() != data_file.num_points)
         throw std::invalid_argument("Graph and base point counts differ");
 

@@ -198,6 +198,7 @@ static void gen_random_slice_with_seed(const diskann::fbin_file_t &data_file, do
                                        size_t &slice_size, size_t &ndims, uint32_t random_seed)
 {
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
+    mmaped_data_file.advise_random_access();
     gen_random_slice_with_seed<T>(mmaped_data_file.buf_as<T>(), data_file.num_points, data_file.dim, p_val,
                                   sampled_data, slice_size, random_seed);
     ndims = data_file.dim;
