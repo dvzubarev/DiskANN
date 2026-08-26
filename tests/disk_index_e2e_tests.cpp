@@ -1255,13 +1255,29 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
     bcfg.create_n_starters = 100;
     bcfg.separate_graph_vector_data = true;
     bcfg.vector_block_size = 4096;
+    // Exercise mapped separate-layout construction, including the bounded
+    // streaming gather used instead of random access through an fbin mmap.
+    bcfg.block_assigning_algo = "nns_max_clust";
 
     build_disk_pipeline(paths, index_prefix, bcfg);
+
+    // Exercise the distinct identity-order overload as well. It intentionally
+    // keeps sequential mmap access and does not consume position maps.
+    BuildConfig identity_bcfg = bcfg;
+    identity_bcfg.block_assigning_algo = "none";
+    diskann::index_artifacts_t identity_layout;
+    identity_layout.output_prefix = index_prefix + "/identity_separate_layout";
+    identity_layout.base_path = paths.base_file;
+    identity_layout.set_input(diskann::Artifact::build_graph, index_prefix + "/build_graph");
+    BOOST_REQUIRE(run_create_disc_layout(identity_layout, identity_bcfg) == 0);
+    BOOST_TEST(diskann::file_exists(
+        diskann::separate_vector_path(identity_layout.output_prefix + "_disk.index")));
 
     // Produce a legacy combined layout from the identical graph so expanded-only
     // semantics can be checked against the pre-existing exact search path.
     BuildConfig legacy_bcfg = bcfg;
     legacy_bcfg.separate_graph_vector_data = false;
+    legacy_bcfg.block_assigning_algo = "none";
     diskann::index_artifacts_t legacy_layout;
     legacy_layout.output_prefix = index_prefix + "/legacy_layout";
     legacy_layout.base_path = paths.base_file;
@@ -1354,6 +1370,9 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
 
         auto legacy_artifacts = search_artifacts(index_prefix, paths);
         legacy_artifacts.set_input(diskann::Artifact::create_disc_layout, legacy_layout.output_prefix);
+        // The comparison layout is identity-ordered and must not inherit the
+        // mapped separate layout's position maps from search_artifacts().
+        legacy_artifacts.input_prefix[static_cast<size_t>(diskann::Artifact::assign_points_to_blocks)].clear();
         const SearchResult legacy = run_search(legacy_artifacts, constrained_cfg);
         BOOST_REQUIRE_EQUAL(legacy.measurements.size(), 1u);
         BOOST_TEST(legacy.measurements.front().ids == expanded.measurements.back().ids,

@@ -1149,190 +1149,468 @@ void write_separate_metadata_block(std::ostream &writer, const SeparateDiskLayou
     std::memcpy(block.data(), bytes.data(), bytes.size());
     writer.write(block.data(), block.size());
 }
-} // namespace
+
+struct separate_layout_geometry_t
+{
+    uint64_t point_count;
+    uint64_t max_degree;
+    uint64_t graph_record_bytes;
+    uint64_t graph_nodes_per_block;
+    uint64_t vector_bytes;
+    uint64_t vectors_per_block;
+    uint64_t blocks_per_vector;
+    uint64_t graph_blocks;
+    uint64_t vector_blocks;
+    uint64_t graph_file_size;
+    uint64_t vector_file_size;
+};
 
 template <typename T>
-void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
-                                 const std::string &graph_file, uint64_t graph_block_size,
-                                 uint64_t vector_block_size, const blocks_mapping_t *graph_block_mapping,
-                                 const blocks_mapping_t *vector_block_mapping)
+separate_layout_geometry_t make_separate_layout_geometry(const fbin_file_t &data_file, const mmaped_graph_t &graph,
+                                                         uint64_t graph_block_size, uint64_t vector_block_size)
 {
     auto valid_block_size = [](uint64_t size) { return size >= 4096 && (size & (size - 1)) == 0; };
     if (!valid_block_size(graph_block_size) || !valid_block_size(vector_block_size))
         throw std::invalid_argument("Graph and vector block sizes must be powers of two and at least 4096 bytes");
     if (data_file.num_points > std::numeric_limits<uint32_t>::max())
         throw std::overflow_error("Separate layout currently requires uint32 point IDs");
-
-    mmaped_fbin_file_t mapped_data(data_file);
-    const T *base = mapped_data.buf_as<T>();
-    mmaped_graph_t graph(mem_index_file, data_file.num_points);
-    if(graph_block_mapping != nullptr)
-        graph.advise_random_access();
-
     if (graph.num_nodes() != data_file.num_points)
         throw std::invalid_argument("Graph and base point counts differ");
 
-    const uint64_t point_count = data_file.num_points;
-    const uint64_t max_degree = graph.max_observed_degree();
-    const uint64_t graph_record_bytes = checked_mul(max_degree + 1, sizeof(uint32_t), "graph record size");
-    if (graph_record_bytes > graph_block_size)
+    separate_layout_geometry_t result{};
+    result.point_count = data_file.num_points;
+    result.max_degree = graph.max_observed_degree();
+    result.graph_record_bytes = checked_mul(result.max_degree + 1, sizeof(uint32_t), "graph record size");
+    if (result.graph_record_bytes > graph_block_size)
         throw std::invalid_argument("A graph record does not fit in one graph block");
-    const uint64_t graph_nodes_per_block = graph_block_size / graph_record_bytes;
-    const uint64_t vector_bytes = checked_mul(data_file.dim, sizeof(T), "vector size");
-    if (vector_bytes == 0)
+    if (graph.max_range_of_graph() > result.max_degree)
+        throw std::logic_error("Graph degree exceeds recorded maximum");
+    result.graph_nodes_per_block = graph_block_size / result.graph_record_bytes;
+    result.vector_bytes = checked_mul(data_file.dim, sizeof(T), "vector size");
+    if (result.vector_bytes == 0)
         throw std::invalid_argument("Zero-dimensional vectors are unsupported");
-    const uint64_t vectors_per_block = vector_bytes <= vector_block_size ? vector_block_size / vector_bytes : 0;
-    const uint64_t blocks_per_vector = vector_bytes <= vector_block_size ? 0 :
-        checked_add(vector_bytes, vector_block_size - 1, "vector packing") / vector_block_size;
-    const uint64_t graph_blocks = point_count == 0 ? 0 : (point_count - 1) / graph_nodes_per_block + 1;
-    const uint64_t vector_blocks = vectors_per_block != 0
-        ? (point_count == 0 ? 0 : (point_count - 1) / vectors_per_block + 1)
-        : checked_mul(point_count, blocks_per_vector, "vector block count");
-    const uint64_t graph_file_size = checked_add(graph_block_size,
-        checked_mul(graph_blocks, graph_block_size, "graph file size"), "graph file size");
-    const uint64_t vector_file_size = checked_add(vector_block_size,
-        checked_mul(vector_blocks, vector_block_size, "vector file size"), "vector file size");
+    result.vectors_per_block =
+        result.vector_bytes <= vector_block_size ? vector_block_size / result.vector_bytes : 0;
+    result.blocks_per_vector = result.vector_bytes <= vector_block_size
+                                   ? 0
+                                   : checked_add(result.vector_bytes, vector_block_size - 1, "vector packing") /
+                                         vector_block_size;
+    result.graph_blocks = result.point_count == 0
+                              ? 0
+                              : (result.point_count - 1) / result.graph_nodes_per_block + 1;
+    result.vector_blocks = result.vectors_per_block != 0
+                               ? (result.point_count == 0
+                                      ? 0
+                                      : (result.point_count - 1) / result.vectors_per_block + 1)
+                               : checked_mul(result.point_count, result.blocks_per_vector, "vector block count");
+    result.graph_file_size = checked_add(
+        graph_block_size, checked_mul(result.graph_blocks, graph_block_size, "graph file size"), "graph file size");
+    result.vector_file_size = checked_add(vector_block_size,
+                                          checked_mul(result.vector_blocks, vector_block_size, "vector file size"),
+                                          "vector file size");
+    return result;
+}
 
-    if (graph_block_mapping == nullptr && vector_block_mapping != nullptr)
-        throw std::invalid_argument("A vector block mapping requires a graph block mapping");
-    if (graph_block_mapping != nullptr)
-    {
-        graph_block_mapping->validate();
-        if (graph_block_mapping->idx2block_.size() != point_count ||
-            graph_block_mapping->points_per_block_ != graph_nodes_per_block)
-            throw std::invalid_argument("Graph block assignment capacity does not match graph layout capacity");
-        if (vector_block_mapping)
-        {
-            vector_block_mapping->validate();
-            const uint64_t vector_points_per_block = vectors_per_block != 0 ? vectors_per_block : 1;
-            if (vector_block_mapping->idx2block_.size() != point_count ||
-                vector_block_mapping->points_per_block_ != vector_points_per_block)
-                throw std::invalid_argument("Vector block assignment capacity does not match vector layout capacity");
-        }
-    }
-
+template <typename T>
+SeparateDiskLayoutMetadata make_separate_layout_metadata(const fbin_file_t &data_file, const mmaped_graph_t &graph,
+                                                         const separate_layout_geometry_t &geometry,
+                                                         uint64_t graph_block_size, uint64_t vector_block_size,
+                                                         SeparatePhysicalOrder physical_order,
+                                                         uint64_t mapping_version)
+{
     SeparateDiskLayoutMetadata metadata;
     metadata.build_id = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
     metadata.graph_block_size = graph_block_size;
     metadata.vector_block_size = vector_block_size;
-    metadata.point_count = point_count;
+    metadata.point_count = geometry.point_count;
     metadata.data_dim = data_file.dim;
     metadata.element_type = static_cast<uint64_t>(separate_element_type<T>());
     metadata.element_width = sizeof(T);
     metadata.medoid = graph.start();
     metadata.frozen_point_count = graph.num_frozen_points();
     metadata.frozen_location = metadata.frozen_point_count == 1 ? graph.start() : 0;
-    metadata.graph_record_bytes = graph_record_bytes;
-    metadata.max_degree = max_degree;
-    metadata.graph_nodes_per_block = graph_nodes_per_block;
-    metadata.vector_bytes = vector_bytes;
-    metadata.vectors_per_block = vectors_per_block;
-    metadata.blocks_per_vector = blocks_per_vector;
-    metadata.physical_order = static_cast<uint64_t>(vector_block_mapping
-        ? SeparatePhysicalOrder::separate_position_maps
-        : (graph_block_mapping ? SeparatePhysicalOrder::position_maps : SeparatePhysicalOrder::identity));
-    metadata.mapping_version = vector_block_mapping ? 2 : 1;
-    metadata.graph_file_size = graph_file_size;
-    metadata.vector_file_size = vector_file_size;
+    metadata.graph_record_bytes = geometry.graph_record_bytes;
+    metadata.max_degree = geometry.max_degree;
+    metadata.graph_nodes_per_block = geometry.graph_nodes_per_block;
+    metadata.vector_bytes = geometry.vector_bytes;
+    metadata.vectors_per_block = geometry.vectors_per_block;
+    metadata.blocks_per_vector = geometry.blocks_per_vector;
+    metadata.physical_order = static_cast<uint64_t>(physical_order);
+    metadata.mapping_version = mapping_version;
+    metadata.graph_file_size = geometry.graph_file_size;
+    metadata.vector_file_size = geometry.vector_file_size;
+    return metadata;
+}
 
+std::pair<std::vector<uint32_t>, std::vector<uint32_t>> make_separate_permutations(
+    const blocks_mapping_t &mapping, uint64_t point_count)
+{
+    std::pair<std::vector<uint32_t>, std::vector<uint32_t>> result;
+    result.first.resize(point_count);
+    result.second.resize(point_count);
+    for (uint64_t position = 0; position < point_count; ++position)
+    {
+        const uint32_t id = mapping.block2idx_[position];
+        if (id == blocks_mapping_t::EMPTY)
+            throw std::logic_error("Block assignment contains an empty physical position");
+        result.second[position] = id;
+        result.first[id] = static_cast<uint32_t>(position);
+    }
+    return result;
+}
+} // namespace
+
+template <typename T>
+void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
+                                 const std::string &graph_file, uint64_t graph_block_size,
+                                 uint64_t vector_block_size)
+{
+    mmaped_fbin_file_t mapped_data(data_file);
+    const T *base = mapped_data.buf_as<T>();
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    const auto geometry = make_separate_layout_geometry<T>(data_file, graph, graph_block_size, vector_block_size);
+    const auto metadata = make_separate_layout_metadata<T>(
+        data_file, graph, geometry, graph_block_size, vector_block_size, SeparatePhysicalOrder::identity, 1);
     const std::string vector_file = separate_vector_path(graph_file);
-    const std::string position_map_file = separate_position_map_path(graph_file);
-    const std::string id_map_file = separate_id_map_path(graph_file);
-    const std::string vector_position_map_file = separate_vector_position_map_path(graph_file);
-    const std::string vector_id_map_file = separate_vector_id_map_path(graph_file);
+
     try
     {
-        auto graph_writer = open_writer(graph_file, graph_file_size);
-        auto vector_writer = open_writer(vector_file, vector_file_size);
+        auto graph_writer = open_writer(graph_file, geometry.graph_file_size);
+        auto vector_writer = open_writer(vector_file, geometry.vector_file_size);
         write_separate_metadata_block(*graph_writer, metadata, graph_block_size);
         write_separate_metadata_block(*vector_writer, metadata, vector_block_size);
 
-        auto make_permutations = [&](const blocks_mapping_t *mapping) {
-            std::pair<std::vector<uint32_t>, std::vector<uint32_t>> result;
-            if (!mapping) return result;
-            result.first.resize(point_count);  // position by id
-            result.second.resize(point_count); // id by position
-            for (uint64_t position = 0; position < point_count; ++position)
-            {
-                const uint32_t id = mapping->block2idx_[position];
-                if (id == blocks_mapping_t::EMPTY)
-                    throw std::logic_error("Block assignment contains an empty physical position");
-                result.second[position] = id;
-                result.first[id] = static_cast<uint32_t>(position);
-            }
-            return result;
-        };
-        auto [graph_position_by_id, graph_id_by_position] = make_permutations(graph_block_mapping);
-        auto [vector_position_by_id, vector_id_by_position] =
-            make_permutations(vector_block_mapping ? vector_block_mapping : graph_block_mapping);
-        auto graph_id_at = [&](uint64_t position) -> uint32_t {
-            return graph_block_mapping ? graph_id_by_position[position] : static_cast<uint32_t>(position);
-        };
-        auto vector_id_at = [&](uint64_t position) -> uint32_t {
-            return graph_block_mapping ? vector_id_by_position[position] : static_cast<uint32_t>(position);
-        };
-
+        Timer graph_layout_timer;
         std::vector<char> graph_block(graph_block_size, 0);
-        for (uint64_t block = 0; block < graph_blocks; ++block)
+        for (uint64_t block = 0; block < geometry.graph_blocks; ++block)
         {
             std::fill(graph_block.begin(), graph_block.end(), 0);
-            for (uint64_t slot = 0; slot < graph_nodes_per_block; ++slot)
+            for (uint64_t slot = 0; slot < geometry.graph_nodes_per_block; ++slot)
             {
-                const uint64_t position = block * graph_nodes_per_block + slot;
-                if (position >= point_count) break;
-                const uint32_t id = graph_id_at(position);
-                const auto &neighbors = graph.get_neighbours(id);
-                if (neighbors.size() > max_degree)
-                    throw std::logic_error("Graph degree exceeds recorded maximum");
-                char *record = graph_block.data() + slot * graph_record_bytes;
+                const uint64_t id = block * geometry.graph_nodes_per_block + slot;
+                if (id >= geometry.point_count)
+                    break;
+                const auto neighbors = graph.get_neighbours(static_cast<uint32_t>(id));
+                char *record = graph_block.data() + slot * geometry.graph_record_bytes;
                 const uint32_t count = static_cast<uint32_t>(neighbors.size());
                 std::memcpy(record, &count, sizeof(count));
                 std::memcpy(record + sizeof(count), neighbors.data(), neighbors.size() * sizeof(uint32_t));
             }
             graph_writer->write(graph_block.data(), graph_block.size());
         }
+        diskann::cout << graph_layout_timer.elapsed_seconds_for_step("creating separate graph layout") << std::endl;
 
+        Timer vector_layout_timer;
         std::vector<char> vector_block(vector_block_size, 0);
-        if (vectors_per_block != 0)
+        if (geometry.vectors_per_block != 0)
         {
-            for (uint64_t block = 0; block < vector_blocks; ++block)
+            for (uint64_t block = 0; block < geometry.vector_blocks; ++block)
             {
                 std::fill(vector_block.begin(), vector_block.end(), 0);
-                for (uint64_t slot = 0; slot < vectors_per_block; ++slot)
+                for (uint64_t slot = 0; slot < geometry.vectors_per_block; ++slot)
                 {
-                    const uint64_t position = block * vectors_per_block + slot;
-                    if (position >= point_count) break;
-                    const uint32_t id = vector_id_at(position);
-                    std::memcpy(vector_block.data() + slot * vector_bytes, base + id * data_file.dim, vector_bytes);
+                    const uint64_t id = block * geometry.vectors_per_block + slot;
+                    if (id >= geometry.point_count)
+                        break;
+                    std::memcpy(vector_block.data() + slot * geometry.vector_bytes,
+                                base + id * data_file.dim, geometry.vector_bytes);
                 }
                 vector_writer->write(vector_block.data(), vector_block.size());
             }
         }
         else
         {
-            const uint64_t padded_bytes = blocks_per_vector * vector_block_size;
+            const uint64_t padded_bytes = geometry.blocks_per_vector * vector_block_size;
             std::vector<char> padded_vector(padded_bytes, 0);
-            for (uint64_t position = 0; position < point_count; ++position)
+            for (uint64_t id = 0; id < geometry.point_count; ++id)
             {
                 std::fill(padded_vector.begin(), padded_vector.end(), 0);
-                const uint32_t id = vector_id_at(position);
-                std::memcpy(padded_vector.data(), base + id * data_file.dim, vector_bytes);
+                std::memcpy(padded_vector.data(), base + id * data_file.dim, geometry.vector_bytes);
                 vector_writer->write(padded_vector.data(), padded_vector.size());
             }
         }
+        diskann::cout << vector_layout_timer.elapsed_seconds_for_step("creating separate vector layout") << std::endl;
+
         finalize_writer(graph_file, graph_writer);
         finalize_writer(vector_file, vector_writer);
+    }
+    catch (...)
+    {
+        delete_file(graph_file);
+        delete_file(vector_file);
+        throw;
+    }
+    diskann::cout << "Separate graph/vector index written to " << graph_file << " and " << vector_file << std::endl;
+}
 
-        if (graph_block_mapping)
+template <typename T>
+void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
+                                 const std::string &graph_file, uint64_t graph_block_size,
+                                 uint64_t vector_block_size, const blocks_mapping_t &graph_block_mapping,
+                                 const blocks_mapping_t &vector_block_mapping)
+{
+#ifndef _WINDOWS
+    const std::string local_data_path = ensure_local_fbin(data_file.path, data_file.num_points);
+    layout_vector_reader_t vector_reader(local_data_path, get_file_size(local_data_path));
+#else
+    mmaped_fbin_file_t mapped_data(data_file);
+    const T *base = mapped_data.buf_as<T>();
+#endif
+    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    graph.advise_random_access();
+    const auto geometry = make_separate_layout_geometry<T>(data_file, graph, graph_block_size, vector_block_size);
+
+    graph_block_mapping.validate();
+    vector_block_mapping.validate();
+    if (graph_block_mapping.idx2block_.size() != geometry.point_count ||
+        graph_block_mapping.points_per_block_ != geometry.graph_nodes_per_block)
+        throw std::invalid_argument("Graph block assignment capacity does not match graph layout capacity");
+    const uint64_t vector_points_per_block = geometry.vectors_per_block != 0 ? geometry.vectors_per_block : 1;
+    if (vector_block_mapping.idx2block_.size() != geometry.point_count ||
+        vector_block_mapping.points_per_block_ != vector_points_per_block)
+        throw std::invalid_argument("Vector block assignment capacity does not match vector layout capacity");
+
+    const auto metadata = make_separate_layout_metadata<T>(data_file, graph, geometry, graph_block_size,
+        vector_block_size, SeparatePhysicalOrder::separate_position_maps, 2);
+    const std::string vector_file = separate_vector_path(graph_file);
+    const std::string position_map_file = separate_position_map_path(graph_file);
+    const std::string id_map_file = separate_id_map_path(graph_file);
+    const std::string vector_position_map_file = separate_vector_position_map_path(graph_file);
+    const std::string vector_id_map_file = separate_vector_id_map_path(graph_file);
+
+    try
+    {
+        auto graph_writer = open_writer(graph_file, geometry.graph_file_size);
+        auto vector_writer = open_writer(vector_file, geometry.vector_file_size);
+        write_separate_metadata_block(*graph_writer, metadata, graph_block_size);
+        write_separate_metadata_block(*vector_writer, metadata, vector_block_size);
+
+        auto graph_permutations = make_separate_permutations(graph_block_mapping, geometry.point_count);
+        std::vector<uint32_t> graph_position_by_id = std::move(graph_permutations.first);
+        std::vector<uint32_t> graph_id_by_position = std::move(graph_permutations.second);
+        auto vector_permutations = make_separate_permutations(vector_block_mapping, geometry.point_count);
+        std::vector<uint32_t> vector_position_by_id = std::move(vector_permutations.first);
+        std::vector<uint32_t> vector_id_by_position = std::move(vector_permutations.second);
+
+        Timer graph_layout_timer;
+        constexpr uint64_t graph_chunk_bytes = 4ULL * 1024 * 1024 * 1024;
+        if (graph_block_size > graph_chunk_bytes)
+            throw std::invalid_argument("A mapped graph block exceeds the layout chunk size");
+        const uint64_t graph_blocks_per_chunk =
+            (std::max)(uint64_t{1}, graph_chunk_bytes / graph_block_size);
+        const uint64_t max_graph_chunk_blocks =
+            (std::min)(geometry.graph_blocks, graph_blocks_per_chunk);
+        std::vector<char> graph_chunk(max_graph_chunk_blocks * graph_block_size);
+        std::vector<layout_node_task_t> graph_tasks;
+        graph_tasks.reserve(static_cast<size_t>((std::min)(geometry.point_count,
+            checked_mul(max_graph_chunk_blocks, geometry.graph_nodes_per_block,
+                        "graph layout task capacity"))));
+
+        for (uint64_t first_block = 0; first_block < geometry.graph_blocks;
+             first_block += graph_blocks_per_chunk)
         {
-            save_bin(position_map_file, graph_position_by_id.data(), point_count, 1);
-            save_bin(id_map_file, graph_id_by_position.data(), point_count, 1);
-            if (vector_block_mapping)
+            Timer chunk_timer;
+            const uint64_t chunk_blocks =
+                (std::min)(graph_blocks_per_chunk, geometry.graph_blocks - first_block);
+            const size_t chunk_size = static_cast<size_t>(chunk_blocks * graph_block_size);
+            std::memset(graph_chunk.data(), 0, chunk_size);
+            const uint64_t first_position = first_block * geometry.graph_nodes_per_block;
+            const size_t chunk_points = static_cast<size_t>((std::min)(
+                geometry.point_count - first_position, chunk_blocks * geometry.graph_nodes_per_block));
+            graph_tasks.resize(chunk_points);
+
+#pragma omp parallel for schedule(static)
+            for (int64_t local = 0; local < static_cast<int64_t>(chunk_points); ++local)
             {
-                save_bin(vector_position_map_file, vector_position_by_id.data(), point_count, 1);
-                save_bin(vector_id_map_file, vector_id_by_position.data(), point_count, 1);
+                const uint64_t local_position = static_cast<uint64_t>(local);
+                const uint64_t destination =
+                    (local_position / geometry.graph_nodes_per_block) * graph_block_size +
+                    (local_position % geometry.graph_nodes_per_block) * geometry.graph_record_bytes;
+                graph_tasks[static_cast<size_t>(local)] = {
+                    graph_id_by_position[first_position + local_position], static_cast<uint32_t>(destination)};
+            }
+            const float prepare_seconds = chunk_timer.elapsed_seconds();
+            chunk_timer.reset();
+
+            std::sort(graph_tasks.begin(), graph_tasks.end(),
+                      [](const layout_node_task_t &left, const layout_node_task_t &right) {
+                          return left.id < right.id;
+                      });
+            const float sort_seconds = chunk_timer.elapsed_seconds();
+            chunk_timer.reset();
+
+#pragma omp parallel for schedule(static)
+            for (int64_t task_number = 0; task_number < static_cast<int64_t>(graph_tasks.size()); ++task_number)
+            {
+                const layout_node_task_t &task = graph_tasks[static_cast<size_t>(task_number)];
+                const auto neighbors = graph.get_neighbours(task.id);
+                char *record = graph_chunk.data() + task.destination;
+                const uint32_t count = static_cast<uint32_t>(neighbors.size());
+                std::memcpy(record, &count, sizeof(count));
+                std::memcpy(record + sizeof(count), neighbors.data(), neighbors.size() * sizeof(uint32_t));
+            }
+            const float populate_seconds = chunk_timer.elapsed_seconds();
+            chunk_timer.reset();
+
+            graph_writer->write(graph_chunk.data(), chunk_size);
+            const float write_seconds = chunk_timer.elapsed_seconds();
+            diskann::cout << "Separate graph blocks #" << first_block + chunk_blocks
+                          << " written; chunk seconds: prepare=" << prepare_seconds
+                          << ", sort=" << sort_seconds << ", graph=" << populate_seconds
+                          << ", write=" << write_seconds << std::endl;
+        }
+        diskann::cout << graph_layout_timer.elapsed_seconds_for_step("creating separate graph layout") << std::endl;
+
+        Timer vector_layout_timer;
+#ifndef _WINDOWS
+        constexpr uint64_t vector_chunk_bytes = 4ULL * 1024 * 1024 * 1024;
+        if (geometry.vector_bytes > std::numeric_limits<uint32_t>::max() ||
+            vector_block_size > vector_chunk_bytes)
+            throw std::invalid_argument("Mapped separate-layout vectors or vector blocks exceed gather limits");
+
+        std::vector<layout_node_task_t> vector_tasks;
+        if (geometry.vectors_per_block != 0)
+        {
+            const uint64_t blocks_per_chunk =
+                (std::max)(uint64_t{1}, vector_chunk_bytes / vector_block_size);
+            const uint64_t max_chunk_blocks = (std::min)(geometry.vector_blocks, blocks_per_chunk);
+            std::vector<char> vector_chunk(max_chunk_blocks * vector_block_size);
+            vector_tasks.reserve(static_cast<size_t>((std::min)(geometry.point_count,
+                checked_mul(max_chunk_blocks, geometry.vectors_per_block,
+                            "vector gather task capacity"))));
+
+            for (uint64_t first_block = 0; first_block < geometry.vector_blocks;
+                 first_block += blocks_per_chunk)
+            {
+                Timer chunk_timer;
+                const uint64_t chunk_blocks =
+                    (std::min)(blocks_per_chunk, geometry.vector_blocks - first_block);
+                const size_t chunk_size = static_cast<size_t>(chunk_blocks * vector_block_size);
+                std::memset(vector_chunk.data(), 0, chunk_size);
+                const uint64_t first_position = first_block * geometry.vectors_per_block;
+                const size_t chunk_points = static_cast<size_t>((std::min)(
+                    geometry.point_count - first_position, chunk_blocks * geometry.vectors_per_block));
+                vector_tasks.resize(chunk_points);
+
+#pragma omp parallel for schedule(static)
+                for (int64_t local = 0; local < static_cast<int64_t>(chunk_points); ++local)
+                {
+                    const uint64_t local_position = static_cast<uint64_t>(local);
+                    const uint64_t destination =
+                        (local_position / geometry.vectors_per_block) * vector_block_size +
+                        (local_position % geometry.vectors_per_block) * geometry.vector_bytes;
+                    vector_tasks[static_cast<size_t>(local)] = {
+                        vector_id_by_position[first_position + local_position],
+                        static_cast<uint32_t>(destination)};
+                }
+                const float prepare_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                std::sort(vector_tasks.begin(), vector_tasks.end(),
+                          [](const layout_node_task_t &left, const layout_node_task_t &right) {
+                              return left.id < right.id;
+                          });
+                const float sort_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                gather_layout_vectors(vector_reader, geometry.vector_bytes, vector_tasks, vector_chunk.data());
+                const float gather_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                vector_writer->write(vector_chunk.data(), chunk_size);
+                const float write_seconds = chunk_timer.elapsed_seconds();
+                diskann::cout << "Separate vector blocks #" << first_block + chunk_blocks
+                              << " written; chunk seconds: prepare=" << prepare_seconds
+                              << ", sort=" << sort_seconds << ", vectors=" << gather_seconds
+                              << ", write=" << write_seconds << std::endl;
             }
         }
+        else
+        {
+            const uint64_t padded_bytes = checked_mul(geometry.blocks_per_vector, vector_block_size,
+                                                       "padded vector size");
+            if (padded_bytes > vector_chunk_bytes)
+                throw std::invalid_argument("A padded mapped vector exceeds the gather chunk size");
+            const uint64_t vectors_per_chunk =
+                (std::max)(uint64_t{1}, vector_chunk_bytes / padded_bytes);
+            const uint64_t max_chunk_points = (std::min)(geometry.point_count, vectors_per_chunk);
+            std::vector<char> vector_chunk(max_chunk_points * padded_bytes);
+            vector_tasks.reserve(static_cast<size_t>(max_chunk_points));
+
+            for (uint64_t first_position = 0; first_position < geometry.point_count;
+                 first_position += vectors_per_chunk)
+            {
+                Timer chunk_timer;
+                const size_t chunk_points = static_cast<size_t>((std::min)(
+                    vectors_per_chunk, geometry.point_count - first_position));
+                const size_t chunk_size = static_cast<size_t>(chunk_points * padded_bytes);
+                std::memset(vector_chunk.data(), 0, chunk_size);
+                vector_tasks.resize(chunk_points);
+
+#pragma omp parallel for schedule(static)
+                for (int64_t local = 0; local < static_cast<int64_t>(chunk_points); ++local)
+                {
+                    const uint64_t local_position = static_cast<uint64_t>(local);
+                    vector_tasks[static_cast<size_t>(local)] = {
+                        vector_id_by_position[first_position + local_position],
+                        static_cast<uint32_t>(local_position * padded_bytes)};
+                }
+                const float prepare_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                std::sort(vector_tasks.begin(), vector_tasks.end(),
+                          [](const layout_node_task_t &left, const layout_node_task_t &right) {
+                              return left.id < right.id;
+                          });
+                const float sort_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                gather_layout_vectors(vector_reader, geometry.vector_bytes, vector_tasks, vector_chunk.data());
+                const float gather_seconds = chunk_timer.elapsed_seconds();
+                chunk_timer.reset();
+                vector_writer->write(vector_chunk.data(), chunk_size);
+                const float write_seconds = chunk_timer.elapsed_seconds();
+                diskann::cout << "Separate vectors #" << first_position + chunk_points
+                              << " written; chunk seconds: prepare=" << prepare_seconds
+                              << ", sort=" << sort_seconds << ", vectors=" << gather_seconds
+                              << ", write=" << write_seconds << std::endl;
+            }
+        }
+#else
+        std::vector<char> vector_block(vector_block_size, 0);
+        if (geometry.vectors_per_block != 0)
+        {
+            for (uint64_t block = 0; block < geometry.vector_blocks; ++block)
+            {
+                std::fill(vector_block.begin(), vector_block.end(), 0);
+                for (uint64_t slot = 0; slot < geometry.vectors_per_block; ++slot)
+                {
+                    const uint64_t position = block * geometry.vectors_per_block + slot;
+                    if (position >= geometry.point_count)
+                        break;
+                    const uint32_t id = vector_id_by_position[position];
+                    std::memcpy(vector_block.data() + slot * geometry.vector_bytes,
+                                base + id * data_file.dim, geometry.vector_bytes);
+                }
+                vector_writer->write(vector_block.data(), vector_block.size());
+            }
+        }
+        else
+        {
+            const uint64_t padded_bytes = geometry.blocks_per_vector * vector_block_size;
+            std::vector<char> padded_vector(padded_bytes, 0);
+            for (uint64_t position = 0; position < geometry.point_count; ++position)
+            {
+                std::fill(padded_vector.begin(), padded_vector.end(), 0);
+                const uint32_t id = vector_id_by_position[position];
+                std::memcpy(padded_vector.data(), base + id * data_file.dim, geometry.vector_bytes);
+                vector_writer->write(padded_vector.data(), padded_vector.size());
+            }
+        }
+#endif
+        diskann::cout << vector_layout_timer.elapsed_seconds_for_step("creating separate vector layout") << std::endl;
+
+        finalize_writer(graph_file, graph_writer);
+        finalize_writer(vector_file, vector_writer);
+        save_bin(position_map_file, graph_position_by_id.data(), geometry.point_count, 1);
+        save_bin(id_map_file, graph_id_by_position.data(), geometry.point_count, 1);
+        save_bin(vector_position_map_file, vector_position_by_id.data(), geometry.point_count, 1);
+        save_bin(vector_id_map_file, vector_id_by_position.data(), geometry.point_count, 1);
     }
     catch (...)
     {
@@ -1346,7 +1624,6 @@ void create_separate_disk_layout(const fbin_file_t &data_file, const std::string
     }
     diskann::cout << "Separate graph/vector index written to " << graph_file << " and " << vector_file << std::endl;
 }
-
 
 template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
@@ -2096,8 +2373,14 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
         {
             if (use_disk_pq || reorder_data || use_filters)
                 throw ANNException("--separate_graph_vector_data requires an unfiltered index without disk PQ or reorder data", -1);
-            create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                                           extra_opts.vector_block_size, graph_mapping.get(), vector_mapping.get());
+            if (graph_mapping && vector_mapping)
+                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
+                                               extra_opts.vector_block_size, *graph_mapping, *vector_mapping);
+            else if (!graph_mapping && !vector_mapping)
+                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
+                                               extra_opts.vector_block_size);
+            else
+                throw ANNException("Separate layout requires both graph and vector mappings", -1);
         }
         else if (!use_disk_pq)
         {
@@ -2188,14 +2471,19 @@ template DISKANN_DLLEXPORT void create_disk_layout<float>(const fbin_file_t& dat
                                                           const std::string output_file,
                                                           const blocks_mapping_t& block_mapping);
 
-template DISKANN_DLLEXPORT void create_separate_disk_layout<int8_t>(const fbin_file_t &, const std::string &,
-    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *, const blocks_mapping_t *);
-template DISKANN_DLLEXPORT void create_separate_disk_layout<uint8_t>(const fbin_file_t &, const std::string &,
-    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *, const blocks_mapping_t *);
-template DISKANN_DLLEXPORT void create_separate_disk_layout<float>(const fbin_file_t &, const std::string &,
-    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *, const blocks_mapping_t *);
-template DISKANN_DLLEXPORT void create_separate_disk_layout<diskann::float16_t>(const fbin_file_t &, const std::string &,
-    const std::string &, uint64_t, uint64_t, const blocks_mapping_t *, const blocks_mapping_t *);
+#define DISKANN_INSTANTIATE_SEPARATE_LAYOUT(T)                                                                        \
+    template DISKANN_DLLEXPORT void create_separate_disk_layout<T>(                                                  \
+        const fbin_file_t &, const std::string &, const std::string &, uint64_t, uint64_t);                          \
+    template DISKANN_DLLEXPORT void create_separate_disk_layout<T>(                                                  \
+        const fbin_file_t &, const std::string &, const std::string &, uint64_t, uint64_t, const blocks_mapping_t &, \
+        const blocks_mapping_t &)
+
+DISKANN_INSTANTIATE_SEPARATE_LAYOUT(int8_t);
+DISKANN_INSTANTIATE_SEPARATE_LAYOUT(uint8_t);
+DISKANN_INSTANTIATE_SEPARATE_LAYOUT(float);
+DISKANN_INSTANTIATE_SEPARATE_LAYOUT(diskann::float16_t);
+
+#undef DISKANN_INSTANTIATE_SEPARATE_LAYOUT
 
 template DISKANN_DLLEXPORT int8_t *load_warmup<int8_t>(const std::string &cache_warmup_file, uint64_t &warmup_num,
                                                        uint64_t warmup_dim, uint64_t warmup_aligned_dim);

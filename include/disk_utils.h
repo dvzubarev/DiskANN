@@ -134,8 +134,13 @@ DISKANN_DLLEXPORT void create_disk_layout(const fbin_file_t& data_file, const st
 template <typename T>
 DISKANN_DLLEXPORT void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
                                                    const std::string &graph_file, uint64_t graph_block_size,
+                                                   uint64_t vector_block_size);
+
+template <typename T>
+DISKANN_DLLEXPORT void create_separate_disk_layout(const fbin_file_t &data_file, const std::string &mem_index_file,
+                                                   const std::string &graph_file, uint64_t graph_block_size,
                                                    uint64_t vector_block_size,
-                                                   const blocks_mapping_t *graph_block_mapping = nullptr,
-                                                   const blocks_mapping_t *vector_block_mapping = nullptr);
+                                                   const blocks_mapping_t &graph_block_mapping,
+                                                   const blocks_mapping_t &vector_block_mapping);
 
 } // namespace diskann
