@@ -2385,7 +2385,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
 
     uint32_t graph_ios = 0;
     uint64_t next_graph_sequence = 0;
-    size_t graph_candidates_outstanding = 0;
     const size_t graph_pipeline_target = std::max<uint64_t>(1, beam_width);
     const size_t graph_buffer_count = std::min<size_t>(graph_pipeline_target, io_limit);
     scratch->reserve_graph_io_buffers(graph_buffer_count == 0 ? 0 : graph_buffer_count + 1,
@@ -2407,7 +2406,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     // Cached expansions execute immediately and do not consume an I/O slot.
     auto fill_graph_pipeline = [&]
     {
-        while (graph_candidates_outstanding < graph_pipeline_target && retset.has_unexpanded_node() &&
+        while (pending_graph.size() < graph_pipeline_target && retset.has_unexpanded_node() &&
                graph_ios < io_limit)
         {
             const Neighbor node = retset.closest_unexpanded();
@@ -2431,7 +2430,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             if (pending != pending_graph.end())
             {
                 pending->second.requested_ids.push_back(node.id);
-                ++graph_candidates_outstanding;
                 continue;
             }
             auto inserted = pending_graph.try_emplace(sector).first;
@@ -2442,7 +2440,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             block.buffer = scratch->acquire_graph_io_buffer(_graph_block_size, _graph_block_size);
             io.submit(block.request, WorkerIoContext::FileClass::graph,
                       sector * _graph_block_size, _graph_block_size, block.buffer.data);
-            ++graph_candidates_outstanding;
             ++graph_ios;
             if (stats)
             {
@@ -2474,13 +2471,31 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
         const uint64_t sector = block.sector;
         const auto buffer = block.buffer;
         std::vector<uint32_t> requested_ids = std::move(block.requested_ids);
-        graph_candidates_outstanding -= requested_ids.size();
 
         // Validate completion before parsing the caller-owned scratch buffer.
         (void) block.request.data();
         const char *block_data = reinterpret_cast<const char *>(buffer.data);
         const uint64_t first_position = (sector - 1) * _graph_nodes_per_block;
         const uint64_t valid = std::min<uint64_t>(_graph_nodes_per_block, _num_points - first_position);
+
+        // Populate the cache before expanding requested neighborhoods. Those
+        // expansions can discover another point from this block, and the next
+        // pipeline refill should reuse the completed read instead of issuing a
+        // redundant request.
+        if (extra_args.cache_block_points)
+        {
+            for (uint64_t slot = 0; slot < valid; ++slot)
+            {
+                const uint32_t id = _id_by_position ? _id_by_position[first_position + slot]
+                                                    : static_cast<uint32_t>(first_position + slot);
+                const uint32_t *record = reinterpret_cast<const uint32_t *>(
+                    block_data + slot * _graph_record_bytes);
+                if (record[0] > _max_degree)
+                    throw ANNException("Corrupt graph record degree", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                cache.insert_nhood(id, record + 1, record[0]);
+            }
+        }
 
         // First do only the work needed to discover the next graph reads.
         // Vector reads for expanded nodes are also submitted before the PQ work.
@@ -2499,8 +2514,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
         pending_graph.erase(completed);
         fill_graph_pipeline();
 
-        // The replacement graph reads are now running. Do block-wide caching,
-        // speculative vector submission, and statistics afterwards.
+        // The replacement graph reads are now running. Do speculative vector
+        // submission and statistics afterwards.
         for (uint64_t slot = 0; slot < valid; ++slot)
         {
             const uint32_t id = _id_by_position ? _id_by_position[first_position + slot]
@@ -2508,7 +2523,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             const uint32_t *record = reinterpret_cast<const uint32_t *>(block_data + slot * _graph_record_bytes);
             if (record[0] > _max_degree)
                 throw ANNException("Corrupt graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
-            if (extra_args.cache_block_points) cache.insert_nhood(id, record + 1, record[0]);
             if (extra_args.async_vector_candidate_policy == "graph_block_all") submit_candidate(id);
         }
         if (stats)
@@ -2625,7 +2639,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     std::unordered_map<uint64_t, PendingBlock> pending;
     [[maybe_unused]] auto io_query = io.begin_query();
     uint64_t next_sequence = 0;
-    size_t candidates_outstanding = 0;
     uint32_t graph_ios = 0;
     std::vector<std::pair<uint32_t, const T *>> deferred_cached_exact;
     auto finish_deferred_cached_exact = [&]
@@ -2643,7 +2656,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
 
     auto fill_pipeline = [&]
     {
-        while (candidates_outstanding < pipeline_target &&
+        while (pending.size() < pipeline_target &&
                (full_starters.has_unexpanded_node() || retset.has_unexpanded_node()) && graph_ios < io_limit)
         {
             const Neighbor node = full_starters.has_unexpanded_node() ? full_starters.closest_unexpanded()
@@ -2668,7 +2681,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             if (found != pending.end())
             {
                 found->second.requested_ids.push_back(node.id);
-                ++candidates_outstanding;
                 continue;
             }
             auto inserted = pending.try_emplace(sector).first;
@@ -2679,7 +2691,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             block.buffer = scratch->acquire_graph_io_buffer(read_bytes, defaults::SECTOR_LEN);
             io.submit(block.request, WorkerIoContext::FileClass::graph,
                       sector * defaults::SECTOR_LEN, read_bytes, block.buffer.data);
-            ++candidates_outstanding;
             ++graph_ios;
             if (stats)
             {
@@ -2709,7 +2720,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         const uint64_t sector = block.sector;
         const auto buffer = block.buffer;
         std::vector<uint32_t> requested_ids = std::move(block.requested_ids);
-        candidates_outstanding -= requested_ids.size();
 
         char *bytes = const_cast<char *>(reinterpret_cast<const char *>(buffer.data));
         std::vector<uint32_t> block_ids;
@@ -2744,6 +2754,25 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             }
             return offset_to_node(bytes, id);
         };
+
+        // Populate the cache before expanding requested neighborhoods. Those
+        // expansions can discover another point from this block, and the next
+        // pipeline refill should reuse the completed read instead of issuing a
+        // redundant request.
+        if (extra_args.cache_block_points && !extra_args.calc_dist_from_block_points)
+        {
+            for (uint32_t id : block_ids)
+            {
+                char *record = record_for(id);
+                uint32_t *nhood = offset_to_node_nhood(record);
+                const uint32_t count = nhood[0];
+                if (count > _max_degree)
+                    throw ANNException("Corrupt combined graph record degree", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim),
+                             nhood + 1, count);
+            }
+        }
 
         // Parse and expand only the requested neighborhoods first. This is the
         // minimum CPU work needed to discover replacement graph reads.
@@ -2792,11 +2821,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             if (count > _max_degree)
                 throw ANNException("Corrupt combined graph record degree", -1, __FUNCSIG__, __FILE__, __LINE__);
             if (requested.find(id) != requested.end()) continue;
-            if (extra_args.cache_block_points && !extra_args.calc_dist_from_block_points)
-            {
-                cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim), nhood + 1, count);
-            }
-            else if (extra_args.calc_dist_from_block_points && visited.insert(id).second)
+            if (extra_args.calc_dist_from_block_points && visited.insert(id).second)
             {
                 Timer timer;
                 compute_dists(nhood + 1, count, dist_scratch);
