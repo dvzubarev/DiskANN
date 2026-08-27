@@ -167,7 +167,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 };
 
                 const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[level];
-                add("schema_version", 2);
+                add("schema_version", 3);
                 add_text("run_tag", extra_opts.run_tag);
                 add("run_index", run_index + 1); // one-based within this invocation
                 add("l", Lvec[level]);
@@ -263,6 +263,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add_optional("device_discards", io.available, io.discards);
                 add_optional("device_io_milliseconds", io.available, io.io_ms);
                 add_optional("device_weighted_io_milliseconds", io.available, io.weighted_io_ms);
+                add_optional("device_metrics_elapsed_seconds", io.available, io.sampling_seconds);
                 add_optional("device_reads_per_second", io.available, io.reads_per_second);
                 add_optional("device_read_mib_per_second", io.available, io.read_mib_per_second);
                 add_optional("device_read_await_ms", io.available, io.read_await_ms);
@@ -662,6 +663,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             {
                 const auto &io = ar.block_io;
                 emit(Lvec[level], ar, "device_reads", "requests", io.reads);
+                emit(Lvec[level], ar, "device_metrics_elapsed_time_total", "seconds", io.sampling_seconds);
                 emit(Lvec[level], ar, "device_reads_rate", "requests_per_second", io.reads_per_second,
                      &v.reads_per_second);
                 emit(Lvec[level], ar, "device_read_throughput", "mebibytes_per_second", io.read_mib_per_second,
