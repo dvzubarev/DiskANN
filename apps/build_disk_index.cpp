@@ -253,7 +253,7 @@ int main(int argc, char **argv)
                                        po::bool_switch(&extra_opts.separate_graph_vector_data)->default_value(false),
                                        "Experimental graph-only _disk.index plus mandatory .vectors file.");
         optional_configs.add_options()("partition_shard_data_reader",
-                                       po::value<std::string>(&partition_shard_data_reader)->default_value("async"),
+                                       po::value<std::string>(&partition_shard_data_reader)->default_value("mmap"),
                                        "Partition-shard base-vector reader: async (io_uring) or mmap.")
                                       ("partition_shard_data_reader_parallelism",
                                        po::value<uint32_t>(&extra_opts.partition_shard_data_reader_parallelism)
