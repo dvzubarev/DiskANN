@@ -697,7 +697,8 @@ shard_id_map_t load_shard_id_map(const diskann::fbin_file_t &data_file, const st
 // mmap. Retained for comparison and filesystems where mmap is preferable.
 template <typename T, typename Consumer>
 uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data_file,
-                                                 const std::string &idmap_filename, Consumer &&consume)
+                                                 const std::string &idmap_filename, Consumer &&consume,
+                                                 uint32_t thread_count)
 {
     diskann::Timer timer;
     auto shard_ids = load_shard_id_map(data_file, idmap_filename);
@@ -705,16 +706,12 @@ uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data
     mmaped_data_file.advise_random_access();
     const T *base = mmaped_data_file.buf_as<T>();
 
-    constexpr uint64_t chunks_per_configured_thread = 100;
-    constexpr uint64_t io_thread_multiplier = 8;
-    const int configured_threads = (std::max)(1, omp_get_max_threads());
-    const uint64_t requested_io_threads = static_cast<uint64_t>(configured_threads) * io_thread_multiplier;
-    const uint64_t io_thread_limit = std::min(requested_io_threads, 256ul);
-    const int io_threads = static_cast<int>(std::min(shard_ids.size, io_thread_limit));
-    const uint64_t target_chunks = chunks_per_configured_thread * io_threads;
+    constexpr uint64_t chunks_per_thread = 100;
+    const int reader_threads = static_cast<int>(thread_count);
+    const uint64_t target_chunks = chunks_per_thread * reader_threads;
     const int64_t chunk_size = static_cast<int64_t>(1 + (shard_ids.size - 1) / target_chunks);
 
-#pragma omp parallel for num_threads(io_threads) schedule(dynamic, chunk_size)
+#pragma omp parallel for num_threads(reader_threads) schedule(dynamic, chunk_size)
     for (int64_t i = 0; i < static_cast<int64_t>(shard_ids.size); ++i)
         consume(static_cast<uint32_t>(i), base + static_cast<size_t>(shard_ids.ids[i]) * data_file.dim);
 
@@ -770,11 +767,12 @@ uint32_t retrieve_shard_data_from_ids_sparse_impl(const diskann::fbin_file_t &da
     if (extra_opts.partition_shard_data_reader == diskann::partition_shard_data_reader_t::async)
         return retrieve_shard_data_from_ids_async_impl<T>(
             data_file, idmap_filename, std::forward<Consumer>(consume),
-            extra_opts.partition_shard_async_io_queue_depth);
+            extra_opts.partition_shard_data_reader_parallelism);
 #else
     (void)extra_opts;
 #endif
-    return retrieve_shard_data_from_ids_mmap_impl<T>(data_file, idmap_filename, std::forward<Consumer>(consume));
+    return retrieve_shard_data_from_ids_mmap_impl<T>(data_file, idmap_filename, std::forward<Consumer>(consume),
+                                                     extra_opts.partition_shard_data_reader_parallelism);
 }
 
 template <typename T>

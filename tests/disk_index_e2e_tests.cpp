@@ -442,7 +442,7 @@ struct BuildConfig
 
     diskann::partition_shard_data_reader_t partition_shard_data_reader =
         diskann::partition_shard_data_reader_t::async;
-    uint32_t partition_shard_async_io_queue_depth = 512;
+    uint32_t partition_shard_data_reader_parallelism = 512;
 };
 
 /// Convenience wrapper around diskann::build_disk_index<uint8_t>.
@@ -456,7 +456,7 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
                uint32_t block_size = 4096,
                diskann::partition_shard_data_reader_t partition_shard_data_reader =
                    diskann::partition_shard_data_reader_t::async,
-               uint32_t partition_shard_async_io_queue_depth = 512)
+               uint32_t partition_shard_data_reader_parallelism = 512)
 {
     diskann::defaults::init_block_size(block_size);
 
@@ -472,7 +472,7 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.block_assigning_clust_topk = block_assigning_clust_topk;
     opts.create_base_topk_assignment = create_base_topk_assignment;
     opts.partition_shard_data_reader = partition_shard_data_reader;
-    opts.partition_shard_async_io_queue_depth = partition_shard_async_io_queue_depth;
+    opts.partition_shard_data_reader_parallelism = partition_shard_data_reader_parallelism;
 
     omp_set_num_threads((int)num_threads);
 
@@ -562,7 +562,7 @@ int run_partition_build_index(const diskann::index_artifacts_t &artifacts,
                       /*separate_graph_vector_data=*/false, /*vector_block_size=*/4096,
                       /*block_assigning_algo=*/"none", /*block_assigning_clust_topk=*/1,
                       /*create_base_topk_assignment=*/0, /*block_size=*/4096,
-                      cfg.partition_shard_data_reader, cfg.partition_shard_async_io_queue_depth);
+                      cfg.partition_shard_data_reader, cfg.partition_shard_data_reader_parallelism);
 }
 
 /// Step 4c: merge the per-shard indices, producing `<out>/..._mem.index`.
@@ -1207,7 +1207,7 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_blocks_mapping, DiskInde
     bcfg.block_assigning_algo = "nns_max_clust";
     bcfg.block_size = 8192;
     // Force repeated slot completion/refill cycles in the streaming gather.
-    bcfg.partition_shard_async_io_queue_depth = 2;
+    bcfg.partition_shard_data_reader_parallelism = 2;
 
     build_disk_pipeline(paths, index_prefix, bcfg);
 

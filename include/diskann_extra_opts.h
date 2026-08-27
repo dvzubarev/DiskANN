@@ -140,10 +140,11 @@ struct disk_builder_extra_opts_t{
     // unlimited for backwards compatibility.
     uint32_t max_partitions_count = std::numeric_limits<uint32_t>::max();
     // Sparse base-vector retrieval while building partition shards. async
-    // issues bounded io_uring reads; mmap retains the previous page-faulting
-    // implementation for comparison and filesystems where it performs better.
+    // issues bounded io_uring reads; mmap retains the page-faulting
+    // implementation for filesystems where it performs better. Parallelism is
+    // the async queue depth or the number of mmap reader threads, respectively.
     partition_shard_data_reader_t partition_shard_data_reader = partition_shard_data_reader_t::async;
-    uint32_t partition_shard_async_io_queue_depth = 256;
+    uint32_t partition_shard_data_reader_parallelism = 256;
 
     // Storage configuration
     std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work

@@ -255,10 +255,10 @@ int main(int argc, char **argv)
         optional_configs.add_options()("partition_shard_data_reader",
                                        po::value<std::string>(&partition_shard_data_reader)->default_value("async"),
                                        "Partition-shard base-vector reader: async (io_uring) or mmap.")
-                                      ("partition_shard_async_io_queue_depth",
-                                       po::value<uint32_t>(&extra_opts.partition_shard_async_io_queue_depth)
-                                           ->default_value(extra_opts.partition_shard_async_io_queue_depth),
-                                       "Maximum in-flight 4 KiB reads for --partition_shard_data_reader=async.");
+                                      ("partition_shard_data_reader_parallelism",
+                                       po::value<uint32_t>(&extra_opts.partition_shard_data_reader_parallelism)
+                                           ->default_value(extra_opts.partition_shard_data_reader_parallelism),
+                                       "Maximum in-flight reads for the async reader, or thread count for mmap.");
 
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
@@ -321,9 +321,9 @@ int main(int argc, char **argv)
             extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::mmap;
         else
             throw std::runtime_error("--partition_shard_data_reader must be async or mmap");
-        if (extra_opts.partition_shard_async_io_queue_depth == 0 ||
-            extra_opts.partition_shard_async_io_queue_depth > std::numeric_limits<uint16_t>::max())
-            throw std::runtime_error("--partition_shard_async_io_queue_depth must be in [1, 65535]");
+        if (extra_opts.partition_shard_data_reader_parallelism == 0 ||
+            extra_opts.partition_shard_data_reader_parallelism > std::numeric_limits<uint16_t>::max())
+            throw std::runtime_error("--partition_shard_data_reader_parallelism must be in [1, 65535]");
         if (extra_opts.graph == "cagra")
         {
             if (extra_opts.graph_cagra_num_devices == 0)
