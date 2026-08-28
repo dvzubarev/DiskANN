@@ -87,8 +87,6 @@ struct block_counters_t
     uint64_t io_ms = 0, weighted_io_ms = 0;
     uint64_t discards = 0, sectors_discarded = 0, discard_ms = 0;
     std::chrono::steady_clock::time_point sampled_at;
-    bool temperature_available = false;
-    double temperature_celsius = 0;
 };
 
 struct filesystem_cache_counters_t
@@ -268,11 +266,6 @@ block_counters_t read_block_counters(const std::string &configured_device)
         counters.sectors_discarded = fields[13];
         counters.discard_ms = fields[14];
     }
-    if (const auto temperature = read_nvme_temperature_celsius(counters.device))
-    {
-        counters.temperature_available = true;
-        counters.temperature_celsius = *temperature;
-    }
     counters.available = true;
 #else
     throw std::runtime_error("--iostat_device is supported only on Linux");
@@ -319,12 +312,6 @@ block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const 
     stats.physical_read_kib_per_query = query_count > 0 ? physical_read_bytes / 1024.0 / query_count : 0;
     stats.logical_read_kib_per_query = query_count > 0 ? logical_read_bytes / 1024.0 / query_count : 0;
     stats.read_amplification = logical_read_bytes > 0 ? physical_read_bytes / logical_read_bytes : 0;
-    if (before.temperature_available && after.temperature_available)
-    {
-        stats.temperature_available = true;
-        stats.temperature_before_celsius = before.temperature_celsius;
-        stats.temperature_after_celsius = after.temperature_celsius;
-    }
     return stats;
 }
 
@@ -1243,10 +1230,13 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
 
     const std::string disk_index_file =
         artifacts_.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
-    block_counters_t block_before = read_block_counters(opts_.iostat_device);
     filesystem_cache_counters_t filesystem_cache_before;
     if (opts_.batch_size <= 1)
         filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
+    // Complete diagnostics before taking the block-counter baseline so the IO
+    // sampling window starts with the search.
+    auto temperature_before = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
+    block_counters_t block_before = read_block_counters(opts_.iostat_device);
     uint64_t process_cpu_start_ns = process_cpu_time_ns();
     auto wall_started = std::chrono::system_clock::now();
     auto s = std::chrono::steady_clock::now();
@@ -1259,9 +1249,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
                                         query_aligned_dim_, stats.get(),
                                         read_call_metrics.empty() ? nullptr : &read_call_metrics);
 
-        // Do not add preparation time to the total time.
-        block_before = read_block_counters(opts_.iostat_device);
+        // Do not add preparation or diagnostics time to the search counters.
         filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
+        temperature_before = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
+        block_before = read_block_counters(opts_.iostat_device);
         process_cpu_start_ns = process_cpu_time_ns();
         wall_started = std::chrono::system_clock::now();
         s = std::chrono::steady_clock::now();
@@ -1329,6 +1320,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     const auto wall_ended = std::chrono::system_clock::now();
     const uint64_t process_cpu_end_ns = process_cpu_time_ns();
     const block_counters_t block_after = read_block_counters(opts_.iostat_device);
+    const auto temperature_after = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
     const filesystem_cache_counters_t filesystem_cache_after =
         read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
     std::chrono::duration<double> diff = e - s;
@@ -1398,6 +1390,12 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         std::chrono::duration<double>(block_after.sampled_at - block_before.sampled_at).count();
     result.block_io =
         calculate_block_io_stats(block_before, block_after, block_sampling_seconds, query_num_, logical_read_bytes);
+    if (temperature_before && temperature_after)
+    {
+        result.block_io.temperature_available = true;
+        result.block_io.temperature_before_celsius = *temperature_before;
+        result.block_io.temperature_after_celsius = *temperature_after;
+    }
     result.filesystem_cache = calculate_filesystem_cache_stats(filesystem_cache_before, filesystem_cache_after);
 
     if (!opts_.run_stats_csv.empty())
