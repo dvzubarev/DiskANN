@@ -2698,6 +2698,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     NeighborPriorityQueue &full_starters = scratch->full_starters_queue;
     std::vector<Neighbor> &full_retset = scratch->full_retset;
     auto &visited = scratch->visited;
+    // `visited` tracks discovery/queue insertion, not neighborhood expansion.
+    // Keep those states separate so block traversal also expands points that
+    // were discovered before their containing block completed.
+    tsl::robin_set<uint64_t> expanded_neighborhoods;
+    if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.reserve(3*l_search);
     float *dist_scratch = scratch->pq_scratch()->aligned_dist_scratch;
     T *aligned_query = scratch->aligned_query_T();
     T *data_buf = scratch->coord_scratch;
@@ -2811,6 +2816,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         {
             const Neighbor node = full_starters.has_unexpanded_node() ? full_starters.closest_unexpanded()
                                                                        : retset.closest_unexpanded();
+            // Block traversal may expand a point while its queue entry is still
+            // waiting. closest_unexpanded() marks that stale entry expanded;
+            // avoid issuing another read for the same neighborhood.
+            if (extra_args.calc_dist_from_block_points && expanded_neighborhoods.find(node.id) !=
+                                                              expanded_neighborhoods.end()){
+                if (stats) ++stats->n_cache_hits;
+                continue;
+            }
             if (_count_visited_nodes)
                 reinterpret_cast<std::atomic<uint32_t> &>(_node_visit_counter[node.id].second).fetch_add(1);
             auto cached = cache.nhood_cache_.find(node.id);
@@ -2889,6 +2902,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             for (const DeferredCached &entry : deferred_cached)
             {
                 process_approximate_neighborhood(entry.neighbors, entry.count);
+                if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.insert(entry.id);
                 full_retset.emplace_back(entry.id, exact_distance(entry.coords));
             }
             deferred_cached.clear();
@@ -2967,6 +2981,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     throw ANNException("Corrupt combined graph record degree", -1,
                                        __FUNCSIG__, __FILE__, __LINE__);
                 process_approximate_neighborhood(nhood + 1, nhood[0]);
+                if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.insert(id);
             }
 
             // Detach each completed sector and refill immediately. Other sectors
@@ -3020,33 +3035,42 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             }
 
             bool discovered_block_neighbors = false;
-            for (size_t slot = 0; slot < completed.block_ids.size(); ++slot)
-            {
-                const uint32_t id = completed.block_ids[slot];
-                char *record = record_at(completed, slot, id);
-                uint32_t *nhood = offset_to_node_nhood(record);
-                const uint32_t count = nhood[0];
-                if (count > _max_degree)
-                    throw ANNException("Corrupt combined graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
-                if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
-                    completed.requested_ids.end())
-                    continue;
-                if (extra_args.calc_dist_from_block_points && visited.insert(id).second)
+            if (extra_args.calc_dist_from_block_points) {
+                for (size_t slot = 0; slot < completed.block_ids.size(); ++slot)
                 {
-                    Timer timer;
-                    compute_dists(nhood + 1, count, dist_scratch);
-                    if (stats)
+                    const uint32_t id = completed.block_ids[slot];
+                    char *record = record_at(completed, slot, id);
+                    uint32_t *nhood = offset_to_node_nhood(record);
+                    const uint32_t count = nhood[0];
+                    if (count > _max_degree)
+                        throw ANNException("Corrupt combined graph record degree", -1,
+                                           __FUNCSIG__, __FILE__, __LINE__);
+                    if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
+                        completed.requested_ids.end())
+                        continue;
+                    // A point can already be in `visited` merely because it is waiting
+                    // in retset. It still needs expansion as part of block traversal.
+                    // The separate expansion set only suppresses requested/deferred
+                    // neighborhoods that were processed earlier from this block.
+                    if (expanded_neighborhoods.insert(id).second)
                     {
-                        stats->n_cmps += count;
-                        stats->distance_compute_us += static_cast<float>(timer.elapsed());
+                        // Mark the block point discovered, but do not use that state
+                        // to decide whether its neighborhood needs expansion.
+                        visited.insert(id);
+                        Timer timer;
+                        compute_dists(nhood + 1, count, dist_scratch);
+                        if (stats)
+                        {
+                            stats->n_cmps += count;
+                            stats->distance_compute_us += static_cast<float>(timer.elapsed());
+                        }
+                        for (uint32_t i = 0; i < count; ++i)
+                            if (visited.insert(nhood[i + 1]).second)
+                                retset.insert(Neighbor(nhood[i + 1], dist_scratch[i]));
+                        if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
+                        full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
+                        discovered_block_neighbors = true;
                     }
-                    for (uint32_t i = 0; i < count; ++i)
-                        if (visited.insert(nhood[i + 1]).second)
-                            retset.insert(Neighbor(nhood[i + 1], dist_scratch[i]));
-                    if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
-                    full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
-                    discovered_block_neighbors = true;
                 }
             }
             completed.retained = false;
