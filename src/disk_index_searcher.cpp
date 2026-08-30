@@ -216,12 +216,9 @@ bool read_zfs_arc_counters(uint64_t &hits, uint64_t &misses)
     return snapshot.available;
 }
 
-filesystem_cache_counters_t read_filesystem_cache_counters(const std::string &index_file, bool enabled)
+filesystem_cache_counters_t read_filesystem_cache_counters(const std::string &index_file)
 {
     filesystem_cache_counters_t counters;
-    if (!enabled)
-        return counters;
-
     const float resident_ratio = diskann::cached_pages_percentage(index_file);
     if (resident_ratio >= 0)
     {
@@ -1231,8 +1228,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     const std::string disk_index_file =
         artifacts_.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
     filesystem_cache_counters_t filesystem_cache_before;
-    if (opts_.batch_size <= 1)
-        filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
+    if (opts_.filesystem_cache_metrics && opts_.batch_size <= 1)
+        filesystem_cache_before = read_filesystem_cache_counters(disk_index_file);
     // Complete diagnostics before taking the block-counter baseline so the IO
     // sampling window starts with the search.
     auto temperature_before = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
@@ -1250,7 +1247,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
                                         read_call_metrics.empty() ? nullptr : &read_call_metrics);
 
         // Do not add preparation or diagnostics time to the search counters.
-        filesystem_cache_before = read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
+        if (opts_.filesystem_cache_metrics)
+            filesystem_cache_before = read_filesystem_cache_counters(disk_index_file);
         temperature_before = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
         block_before = read_block_counters(opts_.iostat_device);
         process_cpu_start_ns = process_cpu_time_ns();
@@ -1321,8 +1319,9 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     const uint64_t process_cpu_end_ns = process_cpu_time_ns();
     const block_counters_t block_after = read_block_counters(opts_.iostat_device);
     const auto temperature_after = read_nvme_temperature_celsius(block_device_name(opts_.iostat_device));
-    const filesystem_cache_counters_t filesystem_cache_after =
-        read_filesystem_cache_counters(disk_index_file, opts_.filesystem_cache_metrics);
+    filesystem_cache_counters_t filesystem_cache_after;
+    if (opts_.filesystem_cache_metrics)
+        filesystem_cache_after = read_filesystem_cache_counters(disk_index_file);
     std::chrono::duration<double> diff = e - s;
 
     search_result_t result;
