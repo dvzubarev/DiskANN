@@ -17,11 +17,20 @@
 
 # Some variables like MSVC are defined only after project(), so put that first.
 cmake_minimum_required(VERSION 3.15)
-project(diskann)
+project(diskann LANGUAGES CXX CUDA)
 
 set(CMAKE_STANDARD 23)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
+# CUDA is used only by small kernel translation units; keeping their language
+# level at C++17 avoids imposing the host project's C++23 requirement on nvcc.
+set(CMAKE_CUDA_STANDARD 17)
+set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+# Emit native cubins for the GPU generations used by the search deployment.
+# Keeping the newest entry virtual as well lets a newer driver JIT it forward.
+if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
+    set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 89)
+endif()
 
 # if(NOT MSVC)
 # 	set(CMAKE_CXX_COMPILER g++)

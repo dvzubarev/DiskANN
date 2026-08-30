@@ -13,6 +13,7 @@
 #include "faiss_io.h"
 #include "faiss_codec.h"
 #include "faiss_rq_distance.h"
+#include "rq_gpu_distance.h"
 
 #include <faiss/index_io.h>
 #include <faiss/impl/mapped_io.h>
@@ -1988,6 +1989,7 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
     Timer cpu_timer;
 
     std::function<void(const uint32_t*, const uint64_t, float *)> dist_func;
+    float rq_query_norm = 0.0f;
 
     if (extra_args.LUT.empty()){
         dist_comp->set_query(prepared_query);
@@ -2000,7 +2002,8 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
         };
     }else if (faiss::IndexAdditiveQuantizer const* iaq = dynamic_cast<faiss::IndexAdditiveQuantizer*>(_faiss_storage.get())){
 
-        float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
+        const float norm_q = faiss::fvec_norm_L2sqr(prepared_query, _aligned_dim);
+        rq_query_norm = norm_q;
         const float* LUT = extra_args.LUT.data();
 
         if (!_faiss_norms){
@@ -2088,11 +2091,13 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
     auto io_limit = std::numeric_limits<uint32_t>::max();
     if (stats)
         stats->query_prepare_us += (float)query_timer.elapsed();
+    search_extra_args implementation_args = extra_args;
+    implementation_args.rq_query_norm = rq_query_norm;
     cached_beam_search_impl(query1, data, dist_func, query_norm,
                             k_search, l_search, indices, distances,
                             beam_width,
                             false, dummy_filter,
-                            io_limit, false, stats, extra_args);
+                            io_limit, false, stats, implementation_args);
     if (stats != nullptr){
         stats->total_us += (float)query_timer.elapsed();
     }
@@ -2707,6 +2712,21 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     T *aligned_query = scratch->aligned_query_T();
     T *data_buf = scratch->coord_scratch;
 
+    auto compute_block_dists = [&](const uint32_t *ids, uint64_t count, float *out)
+    {
+        // Kernel launch and PCIe latency dominate tiny neighborhoods. Whole
+        // disk blocks are large enough to amortize both; retain the CPU path
+        // below this crossover.
+        if (extra_args.rq_gpu_distance && _faiss_codes8 && _faiss_norms &&
+            count >= extra_args.rq_gpu_distance->minimum_count())
+            extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
+                                                _faiss_codes8.get(), _faiss_norms.get(), ids,
+                                                count, extra_args.rq_device_lut,
+                                                extra_args.rq_query_norm, out);
+        else
+            compute_dists(ids, count, out);
+    };
+
     auto exact_distance = [&](const T *coords)
     {
         Timer timer;
@@ -2996,6 +3016,25 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         // Cached neighborhoods may be expensive, but replacement reads are now
         // running. Expand them before releasing any retained block they reference.
         drain_deferred_cached();
+        struct BlockExpansion
+        {
+            uint32_t id;
+            char *record;
+        };
+        std::vector<BlockExpansion> expansions;
+        std::vector<uint32_t> block_neighbors;
+        if (extra_args.calc_dist_from_block_points)
+        {
+            size_t ready_points = 0;
+            for (size_t i = 0; i < completed_count; ++i)
+                ready_points += completed_slots[i].block_ids.size();
+            expansions.reserve(ready_points);
+            block_neighbors.reserve(ready_points * _max_degree);
+        }
+
+        // Parse every completion returned by wait_any before submitting RQ
+        // work. A single GPU request now covers all blocks that were already
+        // ready, rather than one request per completed_index.
         for (size_t completed_index = 0; completed_index < completed_count; ++completed_index)
         {
             CompletedBlock &completed = completed_slots[completed_index];
@@ -3034,8 +3073,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                 full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
             }
 
-            bool discovered_block_neighbors = false;
-            if (extra_args.calc_dist_from_block_points) {
+            if (extra_args.calc_dist_from_block_points)
+            {
                 for (size_t slot = 0; slot < completed.block_ids.size(); ++slot)
                 {
                     const uint32_t id = completed.block_ids[slot];
@@ -3048,41 +3087,51 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
                         completed.requested_ids.end())
                         continue;
-                    // A point can already be in `visited` merely because it is waiting
-                    // in retset. It still needs expansion as part of block traversal.
-                    // The separate expansion set only suppresses requested/deferred
-                    // neighborhoods that were processed earlier from this block.
                     if (expanded_neighborhoods.insert(id).second)
                     {
-                        // Mark the block point discovered, but do not use that state
-                        // to decide whether its neighborhood needs expansion.
                         visited.insert(id);
-                        Timer timer;
-                        compute_dists(nhood + 1, count, dist_scratch);
-                        if (stats)
-                        {
-                            stats->n_cmps += count;
-                            stats->distance_compute_us += static_cast<float>(timer.elapsed());
-                        }
                         for (uint32_t i = 0; i < count; ++i)
                             if (visited.insert(nhood[i + 1]).second)
-                                retset.insert(Neighbor(nhood[i + 1], dist_scratch[i]));
-                        if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
-                        full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
-                        discovered_block_neighbors = true;
+                                block_neighbors.push_back(nhood[i + 1]);
+                        expansions.push_back(BlockExpansion{id, record});
                     }
                 }
             }
+        }
+
+        if (!block_neighbors.empty())
+        {
+            std::vector<float> block_distances(block_neighbors.size());
+            Timer timer;
+            compute_block_dists(block_neighbors.data(), block_neighbors.size(), block_distances.data());
+            if (stats)
+            {
+                stats->n_cmps += static_cast<uint32_t>(block_neighbors.size());
+                stats->distance_compute_us += static_cast<float>(timer.elapsed());
+            }
+            for (size_t i = 0; i < block_neighbors.size(); ++i)
+                retset.insert(Neighbor(block_neighbors[i], block_distances[i]));
+            if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
+        }
+        for (const BlockExpansion &expansion : expansions)
+            full_retset.emplace_back(expansion.id,
+                exact_distance(offset_to_node_coords(expansion.record)));
+
+        // Keep every completed buffer alive until the shared GPU batch and all
+        // exact reads above have consumed their records.
+        for (size_t completed_index = 0; completed_index < completed_count; ++completed_index)
+        {
+            CompletedBlock &completed = completed_slots[completed_index];
             completed.retained = false;
             scratch->release_graph_io_buffer(completed.buffer.slot);
+        }
 
-            // Block-point expansion can discover work that was unavailable to
-            // the first refill. Submit it after releasing the completed buffer.
-            if (discovered_block_neighbors)
-            {
-                fill_pipeline();
-                drain_deferred_cached();
-            }
+        // Block-point expansion can discover work that was unavailable to the
+        // first refill. All completed slots are free before those reads start.
+        if (!expansions.empty())
+        {
+            fill_pipeline();
+            drain_deferred_cached();
         }
     }
 
@@ -3195,6 +3244,21 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     {
         Timer timer;
         compute_dists(ids, count, out);
+        if (stats)
+            stats->distance_compute_us += (float)timer.elapsed();
+    };
+    auto timed_compute_block_dists = [this, &extra_args, &compute_dists, stats]
+        (const uint32_t *ids, const uint64_t count, float *out)
+    {
+        Timer timer;
+        if (extra_args.rq_gpu_distance && _faiss_codes8 && _faiss_norms &&
+            count >= extra_args.rq_gpu_distance->minimum_count())
+            extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
+                                                _faiss_codes8.get(), _faiss_norms.get(), ids,
+                                                count, extra_args.rq_device_lut,
+                                                extra_args.rq_query_norm, out);
+        else
+            compute_dists(ids, count, out);
         if (stats)
             stats->distance_compute_us += (float)timer.elapsed();
     };
@@ -3410,8 +3474,18 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 }
             }
 
+            std::vector<uint32_t> block_neighbor_ids;
+            if (extra_args.calc_dist_from_block_points)
+            {
+                block_neighbor_ids.reserve(block_idxs.size() * _max_degree);
+                cpu_timer.reset();
+            }
+
             for (auto bidx : block_idxs){
                 uint32_t nns = *(uint32_t*)(block + _disk_bytes_per_point);
+                if (nns > _max_degree)
+                    throw ANNException("Corrupt combined graph record degree", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
                 if (bidx == cur_idx){
                     node_disk_buf = block;
                     node_buf = offset_to_node_nhood(node_disk_buf);
@@ -3423,27 +3497,34 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                      (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
                                      nns);
                     }else if (extra_args.calc_dist_from_block_points) {
-                        cpu_timer.reset();
                         if (visited.insert(bidx).second) {
                             auto distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
                             full_retset.push_back(Neighbor(bidx, distance));
                         }
                         const uint32_t* nntemp = (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
-                        timed_compute_dists(nntemp, nns, dist_scratch);
-                        if (stats != nullptr) {
-                            stats->n_cmps += (uint32_t)nns;
-                            stats->cpu_us += (float)cpu_timer.elapsed();
-                        }
-                        cpu_timer.reset();
-                        for (uint64_t m = 0; m < nns; ++m) {
-                            uint32_t id = nntemp[m];
-                            if (visited.insert(id).second)
-                                retset.insert(Neighbor(id, dist_scratch[m]));
-                        }
+                        // Update discovery in the original point order so exact
+                        // candidate selection is unchanged, and scan only rows
+                        // whose distances can actually enter the queue.
+                        for (uint32_t m = 0; m < nns; ++m)
+                            if (visited.insert(nntemp[m]).second)
+                                block_neighbor_ids.push_back(nntemp[m]);
                     }
 
                 }
                 block = block + _max_node_len;
+            }
+            if (!block_neighbor_ids.empty())
+            {
+                std::vector<float> block_distances(block_neighbor_ids.size());
+                timed_compute_block_dists(block_neighbor_ids.data(), block_neighbor_ids.size(),
+                                          block_distances.data());
+                for (size_t i = 0; i < block_neighbor_ids.size(); ++i)
+                    retset.insert(Neighbor(block_neighbor_ids[i], block_distances[i]));
+                if (stats != nullptr) {
+                    stats->n_cmps += static_cast<uint32_t>(block_neighbor_ids.size());
+                    stats->cpu_us += (float)cpu_timer.elapsed();
+                }
+                cpu_timer.reset();
             }
             if (_nnodes_per_sector == 0){
                 //one node does not fit into the block

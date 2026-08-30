@@ -28,6 +28,8 @@
 namespace diskann
 {
 
+class RqGpuDistance;
+
 struct search_extra_args{
 
     std::span<float> LUT;
@@ -41,6 +43,13 @@ struct search_extra_args{
     bool calc_dist_from_block_points = false;
     bool use_all_cached_orig_vecs=false;
     bool cache_block_points = false;
+
+    // Optional GPU path for the large distance batches produced by block-point
+    // traversal. The ordinary CPU LUT remains available for small graph
+    // neighborhoods where a CUDA launch would cost more than it saves.
+    RqGpuDistance *rq_gpu_distance = nullptr;
+    const float *rq_device_lut = nullptr;
+    float rq_query_norm = 0.0f;
 
     uint32_t SL;
 

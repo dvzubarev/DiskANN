@@ -4,17 +4,20 @@
 #include <boost/test/unit_test.hpp>
 
 #include <memory>
+#include <thread>
 #include <type_traits>
 #include <vector>
 
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/utils/distances.h>
 #include <faiss/utils/hamming.h>
+#include <cuda_runtime_api.h>
 
 #include "distance.h"
 #include "distance_dispatch.h"
 #include "faiss_codec.h"
 #include "faiss_rq_distance.h"
+#include "rq_gpu_distance.h"
 #include "ann_exception.h"
 
 BOOST_AUTO_TEST_SUITE(distance_tests)
@@ -201,6 +204,85 @@ BOOST_AUTO_TEST_CASE(rq_packed_and_unpacked_lut_match_faiss_distance_computer)
         BOOST_CHECK_SMALL(packed - expected, 1e-4f);
         BOOST_CHECK_SMALL(unpacked_distance - expected, 1e-4f);
     }
+}
+
+BOOST_AUTO_TEST_CASE(rq_gpu_lut_distance_matches_scalar_accumulation)
+{
+    int device_count = 0;
+    if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0)
+    {
+        BOOST_TEST_MESSAGE("CUDA device unavailable; skipping RQ GPU distance test");
+        return;
+    }
+
+    constexpr uint32_t stages = 5;
+    constexpr uint32_t stride = 16;
+    constexpr size_t count = 257;
+    constexpr float norm_min = 2.0f;
+    constexpr float norm_max = 18.0f;
+    constexpr float query_norm = 7.25f;
+
+    std::vector<uint8_t> codes(count * stages);
+    std::vector<uint8_t> norms(count);
+    std::vector<uint32_t> ids(count);
+    std::vector<float> lut(stages * stride);
+    for (size_t i = 0; i < count; ++i)
+    {
+        ids[i] = static_cast<uint32_t>((i * 37) % count);
+        norms[i] = static_cast<uint8_t>((i * 29) & 255);
+        for (uint32_t m = 0; m < stages; ++m)
+            codes[i * stages + m] = static_cast<uint8_t>((i * 11 + m * 7) % stride);
+    }
+    for (size_t i = 0; i < lut.size(); ++i)
+        lut[i] = static_cast<float>(static_cast<int>(i % 19) - 9) * 0.125f;
+
+    float *device_lut = nullptr;
+    BOOST_REQUIRE_EQUAL(cudaMalloc(reinterpret_cast<void **>(&device_lut), lut.size() * sizeof(float)),
+                        cudaSuccess);
+    BOOST_REQUIRE_EQUAL(cudaMemcpy(device_lut, lut.data(), lut.size() * sizeof(float),
+                                   cudaMemcpyHostToDevice), cudaSuccess);
+
+    auto gpu = diskann::RqGpuDistance::create(0, stages, stride, norm_min, norm_max,
+                                               /*worker_count=*/2, /*initial_vectors=*/32);
+    std::vector<float> actual(count);
+    gpu->compute(1, codes.data(), norms.data(), ids.data(), ids.size(), device_lut,
+                 query_norm, actual.data());
+
+    for (size_t i = 0; i < count; ++i)
+    {
+        const uint32_t id = ids[i];
+        float inner_product = 0.0f;
+        for (uint32_t m = 0; m < stages; ++m)
+            inner_product += lut[m * stride + codes[id * stages + m]];
+        const float decoded_norm = (static_cast<float>(norms[id]) + 0.5f) / 256.0f *
+                                       (norm_max - norm_min) + norm_min;
+        const float expected = query_norm + decoded_norm - 2.0f * inner_product;
+        BOOST_CHECK_SMALL(actual[i] - expected, 1e-5f);
+    }
+
+    gpu.reset();
+
+    // More than eight workers selects the inter-query slot batcher. Exercise
+    // concurrent requests and chunking with worker-specific query norms.
+    constexpr uint32_t workers = 12;
+    auto batched_gpu = diskann::RqGpuDistance::create(
+        0, stages, stride, norm_min, norm_max, workers, /*initial_vectors=*/32);
+    std::vector<std::vector<float>> batched_results(workers, std::vector<float>(count));
+    std::vector<std::thread> threads;
+    for (uint32_t worker = 0; worker < workers; ++worker)
+        threads.emplace_back([&, worker]
+        {
+            batched_gpu->compute(worker, codes.data(), norms.data(), ids.data(), ids.size(),
+                                 device_lut, query_norm + worker, batched_results[worker].data());
+        });
+    for (std::thread &thread : threads)
+        thread.join();
+    for (uint32_t worker = 0; worker < workers; ++worker)
+        for (size_t i = 0; i < count; ++i)
+            BOOST_CHECK_SMALL(batched_results[worker][i] - actual[i] - worker, 1e-5f);
+
+    batched_gpu.reset();
+    BOOST_CHECK_EQUAL(cudaFree(device_lut), cudaSuccess);
 }
 
 BOOST_AUTO_TEST_CASE(pq_preprocess_centers_and_rotates_query)

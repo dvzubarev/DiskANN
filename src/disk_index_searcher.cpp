@@ -18,6 +18,7 @@
 #include "storage_backend.h"
 #include "timer.h"
 #include "percentile_stats.h"
+#include "rq_gpu_distance.h"
 
 #include <faiss/IndexAdditiveQuantizer.h>
 #include <faiss/gpu/GpuDistance.h>
@@ -742,6 +743,25 @@ class BatchedSearch
                     args.device = device_;
                     faiss::gpu::bfKnn(&gpu_res_, args);
                 };
+
+                // GPU accumulation is worthwhile for the hundreds or thousands
+                // of neighbors collected from a whole disk block. Keep a
+                // device copy of every in-flight query LUT; the CPU copy above
+                // is still used for latency-sensitive single-neighborhood work.
+                if (opts.calc_dist_from_block_points && opts.unpack_faiss_codes)
+                {
+                    const uint32_t lut_stride = uint32_t{1} << iaq->aq->nbits[0];
+                    rq_gpu_distance_ = diskann::RqGpuDistance::create(
+                        device_, static_cast<uint32_t>(iaq->aq->M), lut_stride,
+                        iaq->aq->norm_min, iaq->aq->norm_max,
+                        static_cast<uint32_t>(std::max(1, omp_get_max_threads())));
+                    const size_t lut_count = static_cast<size_t>(max_lut_slots_) * batch_size_ * NCb_;
+                    cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&rq_device_luts_),
+                                                   lut_count * sizeof(float));
+                    if (error != cudaSuccess)
+                        throw diskann::ANNException("Failed to allocate GPU RQ LUTs: code " +
+                                                       std::to_string(error), -1);
+                }
             }
         }
 
@@ -788,6 +808,10 @@ class BatchedSearch
         {
             cudaFree(starters_on_dev_ptr_);
         }
+        // Destroy stream users before releasing their LUT storage.
+        rq_gpu_distance_.reset();
+        if (rq_device_luts_)
+            cudaFree(rq_device_luts_);
     }
 
     void check_rq_input(faiss::IndexAdditiveQuantizer *iaq)
@@ -828,6 +852,21 @@ class BatchedSearch
 
         diskann::Timer wall_timer;
         precompute_func_(i0, i1, precomp_buf.data());
+        if (rq_device_luts_)
+        {
+            const size_t count = (i1 - i0) * NCb_;
+            float *device_lut = rq_device_luts_ + static_cast<size_t>(precomp_slot) * batch_size_ * NCb_;
+            // Keep LUT publication ordered on FAISS's stream and independent
+            // of the per-worker CUDA-graph streams used by RQ accumulation.
+            cudaStream_t stream = gpu_res_.getDefaultStream(device_);
+            cudaError_t error = cudaMemcpyAsync(device_lut, precomp_buf.data(), count * sizeof(float),
+                                                cudaMemcpyHostToDevice, stream);
+            if (error == cudaSuccess)
+                error = cudaStreamSynchronize(stream);
+            if (error != cudaSuccess)
+                throw diskann::ANNException("Failed to retain RQ LUT on GPU: code " +
+                                               std::to_string(error), -1);
+        }
         pipeline_stats_.precompute_wall_us += wall_timer.elapsed();
     }
 
@@ -975,6 +1014,12 @@ class BatchedSearch
                 diskann::search_extra_args args{};
                 if (precompute_lut_)
                     args.LUT = std::span(lut_slots_[precomp_slot].data() + (i - batch_i0) * NCb_, NCb_);
+                if (rq_gpu_distance_)
+                {
+                    args.rq_gpu_distance = rq_gpu_distance_.get();
+                    args.rq_device_lut = rq_device_luts_ +
+                        (static_cast<size_t>(precomp_slot) * batch_size_ + (i - batch_i0)) * NCb_;
+                }
                 if (compute_starters_)
                 {
                     args.centr_idxs = std::span(
@@ -1045,6 +1090,8 @@ class BatchedSearch
     std::function<void(size_t, size_t, float *)> precompute_func_;
     uint32_t NCb_;
     void *cbs_on_dev_ptr_ = nullptr;
+    std::unique_ptr<diskann::RqGpuDistance> rq_gpu_distance_;
+    float *rq_device_luts_ = nullptr;
 
     bool compute_starters_ = false;
     void *starters_on_dev_ptr_ = nullptr;
