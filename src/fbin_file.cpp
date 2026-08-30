@@ -74,7 +74,6 @@ fbin_file_t::fbin_file_t(const std::string& path, const size_t points_limit, boo
     if (points_limit and num_points_total_ > points_limit){
         diskann::cout << "Fbin file has "<<num_points_total_<<" points; limit="<<points_limit << std::endl;
         num_points = points_limit;
-
     }
 
 }
@@ -158,7 +157,7 @@ void mmaped_fbin_file_t::init_buf(){
     auto local_path = ensure_local_fbin(path, num_points);
 
     int fd = open(local_path.c_str(), O_RDONLY);
-    if (fd <= 0)
+    if (fd < 0)
     {
         std::cerr << "Failed to open: "<< local_path << std::endl;
         return;
@@ -171,9 +170,21 @@ void mmaped_fbin_file_t::init_buf(){
         return;
     }
     fileSize_ = sb.st_size;
-    buf_ = (char *)mmap(NULL, fileSize_, PROT_READ, MAP_PRIVATE, fd, 0);
-
+    if (fileSize_ < 8)
+    {
+        std::cerr << "File is too small to be an fbin file: " << local_path << std::endl;
+        fileSize_ = 0;
+        close(fd);
+        return;
+    }
+    buf_ = static_cast<char *>(mmap(nullptr, fileSize_, PROT_READ, MAP_PRIVATE, fd, 0));
     close(fd);
+    if (buf_ == MAP_FAILED)
+    {
+        std::cerr << "Failed to mmap: " << local_path << std::endl;
+        buf_ = nullptr;
+        fileSize_ = 0;
+    }
 
 
 }

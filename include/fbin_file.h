@@ -3,6 +3,7 @@
 #include <string>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 
 #include "utils.h"
 #include "pq_common.h"
@@ -54,13 +55,17 @@ struct mmaped_fbin_file_t: fbin_file_t{
                       std::is_same_v<T, int8_t> || std::is_same_v<T, uint8_t> ||
                       std::is_same_v<T, diskann::float16_t>,
                       "Unsupported data type for buf_as<T>()");
-        char* buf_start = buf_ + 8;
-        return (T*)buf_start;
+        if (buf_ == nullptr)
+            throw std::runtime_error("mmaped_fbin_file_t: file is not mapped: " + path);
+        if (fileSize_ < 8 || dim == 0 ||
+            num_points > (fileSize_ - 8) / dim / sizeof(T))
+            throw std::runtime_error("mmaped_fbin_file_t: file is truncated for the requested data type: " + path);
+        return reinterpret_cast<T*>(buf_ + 8);
     }
 private:
     void init_buf();
     char * buf_ = nullptr;
-    size_t fileSize_;
+    size_t fileSize_ = 0;
 
 
 };
