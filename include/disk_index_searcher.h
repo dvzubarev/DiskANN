@@ -32,6 +32,11 @@
 #include <string>
 #include <vector>
 
+namespace diskann
+{
+class cluster_assignment_view;
+}
+
 #ifndef _WINDOWS
 #include "linux_aligned_file_reader.h"
 #else
@@ -71,6 +76,11 @@ struct search_disk_extra_opts
 
     uint32_t local_cache_max_size = 3000;
     bool calc_dist_from_block_points = false;
+    // Block-point filtering compares the query's nearest centers with each
+    // base point's persisted center assignments. Both values must be nonzero
+    // to enable the filter.
+    uint32_t block_points_query_centers_topk = 0;
+    uint32_t block_points_base_centers_topk = 0;
     bool use_all_cached_orig_vecs = false;
     bool cache_block_points = false;
 
@@ -277,6 +287,7 @@ struct run_variation_t
     metric_variation_t mean_cache_hits;
     metric_variation_t query_prepare_work_us;
     metric_variation_t distance_compute_work_us;
+    metric_variation_t distance_comparisons_per_query;
     metric_variation_t graph_io_wait_work_us;
     metric_variation_t full_vector_distance_work_us;
     metric_variation_t other_work_us;
@@ -459,9 +470,10 @@ class DiskIndexSearcher
     std::shared_ptr<AlignedFileReader> reader_;
     std::unique_ptr<diskann::PQFlashIndex<T, CT, LabelT>> flash_index_;
 
-    // starters
+    // starters and optional point-to-starter-center assignments
     starters_t starters_;
     std::unique_ptr<float[]> starters_owned_; // owns the memory starters_.vecs points to
+    std::unique_ptr<diskann::cluster_assignment_view> block_point_centers_;
 
     // scratch (reused across calls)
     std::vector<uint32_t> result_ids_u32_;

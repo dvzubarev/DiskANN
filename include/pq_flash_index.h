@@ -34,8 +34,11 @@ struct search_extra_args{
 
     std::span<float> LUT;
 
+    // The starter and block-filter spans may be different prefixes of the
+    // same nearest-center result row.
     std::span<int64_t> centr_idxs;
     std::span<float> centr_dists;
+    std::span<int64_t> block_point_centr_idxs;
 
     size_t starters_max_degree;
 
@@ -43,6 +46,27 @@ struct search_extra_args{
     bool calc_dist_from_block_points = false;
     bool use_all_cached_orig_vecs=false;
     bool cache_block_points = false;
+
+    // Optional coarse filter for block-point expansion. The first
+    // block_point_centers_topk assignments in the point's persisted row are
+    // compared with the query centers in block_point_centr_idxs.
+    const uint32_t *block_point_centers = nullptr;
+    size_t block_point_centers_stride = 0;
+    size_t block_point_centers_topk = 0;
+
+    bool block_point_matches_query_center(uint32_t id) const
+    {
+        if (block_point_centers == nullptr || block_point_centers_topk == 0 ||
+            block_point_centr_idxs.empty())
+            return true;
+        const uint32_t *point_centers = block_point_centers +
+            static_cast<size_t>(id) * block_point_centers_stride;
+        for (size_t i = 0; i < block_point_centers_topk; ++i)
+            for (int64_t query_center : block_point_centr_idxs)
+                if (query_center >= 0 && point_centers[i] == static_cast<uint64_t>(query_center))
+                    return true;
+        return false;
+    }
 
     // Optional GPU path for the large distance batches produced by block-point
     // traversal. The ordinary CPU LUT remains available for small graph

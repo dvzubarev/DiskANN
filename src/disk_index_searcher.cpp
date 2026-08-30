@@ -11,6 +11,7 @@
 
 #include "disk_index_searcher.h"
 
+#include "assign_centers.h"
 #include "math_utils.h"
 #include "memory_mapper.h"
 #include "mem_utils.h"
@@ -596,6 +597,9 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.query_prepare_work_us; });
     v.distance_compute_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.distance_compute_work_us; });
+    v.distance_comparisons_per_query = summarize_metric(selected, [](const search_result_t &r) {
+        return r.query_count > 0 ? static_cast<double>(r.distance_comparisons) / r.query_count : 0.0;
+    });
     v.graph_io_wait_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.graph_io_wait_work_us; });
     v.full_vector_distance_work_us =
@@ -682,9 +686,11 @@ class BatchedSearch
   public:
     BatchedSearch(faiss::IndexFlatCodes *storage, starters_t &&starters, const search_disk_extra_opts &opts,
                   const T *query, size_t query_num, size_t dim, diskann::QueryStats *stats,
-                  std::vector<diskann::ReadCallMetrics> *read_call_metrics)
+                  std::vector<diskann::ReadCallMetrics> *read_call_metrics,
+                  const diskann::cluster_assignment_view *block_point_centers)
         : opts_(opts), batch_size_(opts.batch_size), query_(query), query_num_(query_num), query_dim_(dim),
-          stats_(stats), read_call_metrics_(read_call_metrics), max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
+          stats_(stats), read_call_metrics_(read_call_metrics), block_point_centers_(block_point_centers),
+          max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
           starter_dists_slots_(max_lut_slots_), slot_queries_remaining_(max_lut_slots_), cbs_on_dev_ptr_(nullptr)
     {
         if constexpr (std::is_same_v<float, T>)
@@ -765,13 +771,19 @@ class BatchedSearch
             }
         }
 
-        // Init starters
+        // Compute one nearest-center row wide enough for both starter
+        // selection and block-point filtering. Each consumer receives the
+        // prefix it requested.
         if (starters.vecs_num > 0)
         {
+            starters_topk_ = static_cast<uint32_t>(starters.k);
+            centers_topk_ = std::max(starters_topk_, opts.block_points_query_centers_topk);
+            if (centers_topk_ > starters.vecs_num)
+                throw diskann::ANNException("Requested center top-k exceeds the number of starter centers", -1);
             for (auto &st : starter_idxs_slots_)
-                st.resize(batch_size_ * starters.k);
+                st.resize(batch_size_ * centers_topk_);
             for (auto &st : starter_dists_slots_)
-                st.resize(batch_size_ * starters.k);
+                st.resize(batch_size_ * centers_topk_);
 
             if (starters.dim != query_dim_)
             {
@@ -779,7 +791,6 @@ class BatchedSearch
             }
             compute_starters_ = true;
             starters_num_ = starters.vecs_num;
-            starters_topk_ = starters.k;
             if (opts.precompute_on_gpu)
             {
                 if (device_ == -1)
@@ -878,7 +889,7 @@ class BatchedSearch
             faiss::gpu::GpuDistanceParams args;
             args.metric = faiss::MetricType::METRIC_L2;
 
-            args.k = starters_topk_;
+            args.k = centers_topk_;
             args.dims = query_dim_;
             args.vectors = starters_on_dev_ptr_;
             args.numVectors = starters_num_;
@@ -896,7 +907,7 @@ class BatchedSearch
             // CPU path: brute-force L2 k-NN of the query batch against the
             // starter vectors with faiss::knn_L2sqr.
             faiss::knn_L2sqr(query_float_ + i0 * query_dim_, starters_on_cpu_ptr_.get(), query_dim_,
-                            /*nq=*/i1 - i0, /*nb=*/starters_num_, starters_topk_,
+                            /*nq=*/i1 - i0, /*nb=*/starters_num_, centers_topk_,
                             starter_dists_slots_[precomp_slot].data(),
                             starter_idxs_slots_[precomp_slot].data());
         }
@@ -1022,14 +1033,25 @@ class BatchedSearch
                 }
                 if (compute_starters_)
                 {
+                    const size_t center_row = (i - batch_i0) * centers_topk_;
                     args.centr_idxs = std::span(
-                        starter_idxs_slots_[precomp_slot].data() + (i - batch_i0) * starters_topk_, starters_topk_);
+                        starter_idxs_slots_[precomp_slot].data() + center_row, starters_topk_);
                     args.centr_dists = std::span(
-                        starter_dists_slots_[precomp_slot].data() + (i - batch_i0) * starters_topk_, starters_topk_);
+                        starter_dists_slots_[precomp_slot].data() + center_row, starters_topk_);
+                    if (block_point_centers_)
+                        args.block_point_centr_idxs = std::span(
+                            starter_idxs_slots_[precomp_slot].data() + center_row,
+                            opts_.block_points_query_centers_topk);
                     args.starters_max_degree = opts_.starters_degree;
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+                if (block_point_centers_)
+                {
+                    args.block_point_centers = block_point_centers_->data();
+                    args.block_point_centers_stride = block_point_centers_->stored_topk();
+                    args.block_point_centers_topk = opts_.block_points_base_centers_topk;
+                }
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
                 args.cache_block_points = opts_.cache_block_points;
                 args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
@@ -1082,6 +1104,7 @@ class BatchedSearch
     size_t query_dim_;
     diskann::QueryStats *stats_;
     std::vector<diskann::ReadCallMetrics> *read_call_metrics_;
+    const diskann::cluster_assignment_view *block_point_centers_;
     pipeline_stats_t pipeline_stats_;
 
     faiss::gpu::StandardGpuResources gpu_res_;
@@ -1098,6 +1121,7 @@ class BatchedSearch
     std::unique_ptr<float[]> starters_on_cpu_ptr_;
     uint32_t starters_num_;
     uint32_t starters_topk_;
+    uint32_t centers_topk_;
 
     int device_ = -1;
 
@@ -1210,6 +1234,28 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
         starters_owned_ = flash_index_->get_starter_vecs(starters_.vecs_num, starters_.dim);
         starters_.vecs = starters_owned_.get();
     }
+
+    const bool query_center_filter_enabled = opts_.block_points_query_centers_topk != 0;
+    const bool base_center_filter_enabled = opts_.block_points_base_centers_topk != 0;
+    if (query_center_filter_enabled != base_center_filter_enabled)
+        throw std::invalid_argument(
+            "block_points_query_centers_topk and block_points_base_centers_topk must both be zero or nonzero");
+    if (query_center_filter_enabled)
+    {
+        if (!opts_.calc_dist_from_block_points)
+            throw std::invalid_argument("block-point center filtering requires calc_dist_from_block_points");
+        if (opts_.batch_size <= 1 || !opts_.enable_starters || opts_.starters_topk == 0)
+            throw std::invalid_argument(
+                "block-point center filtering requires batched search with at least one query starter");
+        const std::string assignments_file = diskann::center_assignments_path(
+            artifacts_.resolve(diskann::Artifact::assign_base_points_to_centers) + "_starters.bin");
+        block_point_centers_ = std::make_unique<diskann::cluster_assignment_view>(
+            assignments_file, flash_index_->get_num_points(), opts_.block_points_base_centers_topk);
+        diskann::cout << "Filtering block points using " << opts_.block_points_query_centers_topk
+                      << " nearest query centers and the first " << opts_.block_points_base_centers_topk
+                      << " of " << block_point_centers_->stored_topk()
+                      << " persisted base-point assignments" << std::endl;
+    }
 }
 
 template <typename T, typename CT, typename LabelT>
@@ -1291,7 +1337,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         faiss::IndexFlatCodes *storage = flash_index_->get_faiss_storage();
         BatchedSearch<T, CT, LabelT> bs(storage, std::move(starters_copy()), opts_, query_, query_num_,
                                         query_aligned_dim_, stats.get(),
-                                        read_call_metrics.empty() ? nullptr : &read_call_metrics);
+                                        read_call_metrics.empty() ? nullptr : &read_call_metrics,
+                                        block_point_centers_.get());
 
         // Do not add preparation or diagnostics time to the search counters.
         if (opts_.filesystem_cache_metrics)
@@ -1660,7 +1707,8 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
     {
         auto stats = std::make_unique<diskann::QueryStats[]>(pass_queries);
         BatchedSearch<T, CT, LabelT> bs(flash_index_->get_faiss_storage(), std::move(starters_copy()), opts_,
-                                        warm_queries.data(), pass_queries, query_aligned_dim_, stats.get(), nullptr);
+                                        warm_queries.data(), pass_queries, query_aligned_dim_, stats.get(), nullptr,
+                                        block_point_centers_.get());
         do
         {
             bs.search(flash_index_.get(), L, SL, recall_at, beamwidth, dists, ids, use_reorder_data);

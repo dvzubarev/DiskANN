@@ -2726,7 +2726,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         else
             compute_dists(ids, count, out);
     };
-
     auto exact_distance = [&](const T *coords)
     {
         Timer timer;
@@ -3078,15 +3077,17 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                 for (size_t slot = 0; slot < completed.block_ids.size(); ++slot)
                 {
                     const uint32_t id = completed.block_ids[slot];
+                    if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
+                        completed.requested_ids.end())
+                        continue;
+                    if (!extra_args.block_point_matches_query_center(id))
+                        continue;
                     char *record = record_at(completed, slot, id);
                     uint32_t *nhood = offset_to_node_nhood(record);
                     const uint32_t count = nhood[0];
                     if (count > _max_degree)
                         throw ANNException("Corrupt combined graph record degree", -1,
                                            __FUNCSIG__, __FILE__, __LINE__);
-                    if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
-                        completed.requested_ids.end())
-                        continue;
                     if (expanded_neighborhoods.insert(id).second)
                     {
                         visited.insert(id);
@@ -3496,7 +3497,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                         cache.insert(bidx, (const T*)block, get_data_dim(),
                                      (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
                                      nns);
-                    }else if (extra_args.calc_dist_from_block_points) {
+                    }else if (extra_args.calc_dist_from_block_points &&
+                               extra_args.block_point_matches_query_center(bidx)) {
                         if (visited.insert(bidx).second) {
                             auto distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
                             full_retset.push_back(Neighbor(bidx, distance));

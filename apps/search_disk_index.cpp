@@ -183,6 +183,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("unpack_faiss_codes", extra_opts.unpack_faiss_codes);
                 add("local_cache_max_size", extra_opts.local_cache_max_size);
                 add("calc_dist_from_block_points", extra_opts.calc_dist_from_block_points);
+                add("block_points_query_centers_topk", extra_opts.block_points_query_centers_topk);
+                add("block_points_base_centers_topk", extra_opts.block_points_base_centers_topk);
                 add("use_all_cached_orig_vecs", extra_opts.use_all_cached_orig_vecs);
                 add("cache_block_points", extra_opts.cache_block_points);
                 add("starters_enabled", extra_opts.enable_starters);
@@ -209,6 +211,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("traversal_wall_mean_us_per_query", r.mean_cpu_us);
                 add("starters_diversification", r.starters_diversification);
                 add("async_max_vector_inflight", r.max_vector_inflight);
+                add("pq_distance_comparisons_total", r.distance_comparisons);
+                add("pq_distance_comparisons_per_query",
+                    r.query_count > 0 ? static_cast<double>(r.distance_comparisons) / r.query_count : 0.0);
 
                 add_distribution("query_latency_us", r.per_query.total_latency_us);
                 add_distribution("query_graph_io_wait_us", r.per_query.graph_io_wait_us);
@@ -382,6 +387,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             print_variation(Lvec[level], "Cache hits/query", v.mean_cache_hits);
             print_variation(Lvec[level], "Prepare work (ms)", v.query_prepare_work_us, 1000.0);
             print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
+            print_variation(Lvec[level], "PQ comparisons/query", v.distance_comparisons_per_query);
             print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
             print_variation(Lvec[level], "Full-vector dist (ms)", v.full_vector_distance_work_us, 1000.0);
             print_variation(Lvec[level], "Other work(ms)", v.other_work_us, 1000.0);
@@ -428,6 +434,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     diskann::cout << std::setw(6) << "L" << std::setw(16) << "Query work s"
                   << std::setw(14) << "Prepare s" << std::setw(11) << "Prepare %"
                   << std::setw(15) << "PQ distance s" << std::setw(10) << "PQ dist %"
+                  << std::setw(16) << "PQ cmps/q"
                   << std::setw(15) << "Graph IO s" << std::setw(11) << "Graph IO %"
                   << std::setw(16) << "Full-vector s" << std::setw(11) << "Fullvec %"
                   << std::setw(12) << "Other s" << std::setw(10) << "Other %"
@@ -449,6 +456,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                       << std::setw(11) << percent(s.query_prepare_work_us)
                       << std::setw(15) << s.distance_compute_work_us / 1e6
                       << std::setw(10) << percent(s.distance_compute_work_us)
+                      << std::setw(16) << static_cast<double>(ar.distance_comparisons) / ar.query_count
                       << std::setw(15) << s.graph_io_wait_work_us / 1e6
                       << std::setw(11) << percent(s.graph_io_wait_work_us)
                       << std::setw(16) << s.full_vector_distance_work_us / 1e6
@@ -641,6 +649,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             emit(Lvec[level], ar, "vector_logical_read_requests_total", "requests", ar.vector_ios);
             emit(Lvec[level], ar, "graph_hops_total", "hops", ar.graph_hops);
             emit(Lvec[level], ar, "distance_comparisons_total", "comparisons", ar.distance_comparisons);
+            emit(Lvec[level], ar, "distance_comparisons_mean", "comparisons_per_query",
+                 static_cast<double>(ar.distance_comparisons) / ar.query_count,
+                 &v.distance_comparisons_per_query);
             const auto &scheduler = ar.async_scheduler;
             emit(Lvec[level], ar, "async_graph_service_time_total", "microseconds",
                  scheduler.graph_service_us_total);
@@ -839,6 +850,14 @@ int main(int argc, char **argv)
 
         optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
                                        "Add all points and their neighbour from the block to the search queue.");
+        optional_configs.add_options()("block_points_query_centers_topk",
+                                       po::value<uint32_t>(&extra_opts.block_points_query_centers_topk)->default_value(0),
+                                       "Number of nearest query centers used to filter block points. Must be used "
+                                       "with block_points_base_centers_topk.");
+        optional_configs.add_options()("block_points_base_centers_topk",
+                                       po::value<uint32_t>(&extra_opts.block_points_base_centers_topk)->default_value(0),
+                                       "Number of persisted center assignments per base point used by the block "
+                                       "filter. Must be used with block_points_query_centers_topk.");
         optional_configs.add_options()("use_all_cached_orig_vecs", po::bool_switch()->default_value(false),
                                        "Add all original vectors from the loaded blocks to the final neighbors list(full_retset).");
         optional_configs.add_options()("cache_block_points", po::bool_switch()->default_value(false),

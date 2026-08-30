@@ -38,6 +38,7 @@ class cluster_assignment_view
     uint32_t *data() { return data_; }
     const uint32_t *data() const { return data_; }
     std::span<const uint32_t> clusters(size_t point, size_t topk) const;
+    size_t stored_topk() const { return stored_topk_; }
     size_t temporary_bytes() const { return path_.empty() || persisted_ ? 0 : bytes_; }
     void save(const std::string &path, size_t points, size_t topk) const;
 
