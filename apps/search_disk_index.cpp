@@ -183,6 +183,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("unpack_faiss_codes", extra_opts.unpack_faiss_codes);
                 add("local_cache_max_size", extra_opts.local_cache_max_size);
                 add("calc_dist_from_block_points", extra_opts.calc_dist_from_block_points);
+                add("calc_dist_from_block_points_on_gpu", extra_opts.calc_dist_from_block_points_on_gpu);
                 add("block_points_query_centers_topk", extra_opts.block_points_query_centers_topk);
                 add("block_points_base_centers_topk", extra_opts.block_points_base_centers_topk);
                 add("use_all_cached_orig_vecs", extra_opts.use_all_cached_orig_vecs);
@@ -850,6 +851,8 @@ int main(int argc, char **argv)
 
         optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
                                        "Add all points and their neighbour from the block to the search queue.");
+        optional_configs.add_options()("calc_dist_from_block_points_on_gpu", po::bool_switch()->default_value(false),
+                                       "Calculate approx distances on GPU");
         optional_configs.add_options()("block_points_query_centers_topk",
                                        po::value<uint32_t>(&extra_opts.block_points_query_centers_topk)->default_value(0),
                                        "Number of nearest query centers used to filter block points. Must be used "
@@ -938,6 +941,8 @@ int main(int argc, char **argv)
             extra_opts.enable_starters = false;
         if (vm["calc_dist_from_block_points"].as<bool>())
             extra_opts.calc_dist_from_block_points = true;
+        if (vm["calc_dist_from_block_points_on_gpu"].as<bool>())
+            extra_opts.calc_dist_from_block_points_on_gpu = true;
         if (vm["use_all_cached_orig_vecs"].as<bool>())
             extra_opts.use_all_cached_orig_vecs = true;
         if (vm["cache_block_points"].as<bool>())

@@ -76,6 +76,7 @@ struct search_disk_extra_opts
 
     uint32_t local_cache_max_size = 3000;
     bool calc_dist_from_block_points = false;
+    bool calc_dist_from_block_points_on_gpu = false;
     // Block-point filtering compares the query's nearest centers with each
     // base point's persisted center assignments. Both values must be nonzero
     // to enable the filter.

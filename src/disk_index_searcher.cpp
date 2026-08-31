@@ -754,7 +754,7 @@ class BatchedSearch
                 // of neighbors collected from a whole disk block. Keep a
                 // device copy of every in-flight query LUT; the CPU copy above
                 // is still used for latency-sensitive single-neighborhood work.
-                if (opts.calc_dist_from_block_points && opts.unpack_faiss_codes)
+                if (opts.calc_dist_from_block_points && opts.calc_dist_from_block_points_on_gpu && opts.unpack_faiss_codes)
                 {
                     const uint32_t lut_stride = uint32_t{1} << iaq->aq->nbits[0];
                     rq_gpu_distance_ = diskann::RqGpuDistance::create(
