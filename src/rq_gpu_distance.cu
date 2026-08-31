@@ -6,6 +6,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <cstring>
 #include <exception>
@@ -159,7 +160,7 @@ class RqGpuDistanceDirect final : public RqGpuDistance
         return 512;
     }
 
-    void compute(uint32_t worker, const uint8_t *all_codes, const uint8_t *all_norms,
+    bool compute(uint32_t worker, const uint8_t *all_codes, const uint8_t *all_norms,
                  const uint32_t *ids, size_t count, const float *device_lut,
                  float query_norm, float *out) override
     {
@@ -190,6 +191,7 @@ class RqGpuDistanceDirect final : public RqGpuDistance
             std::memcpy(out + consumed, context.distances, chunk * sizeof(float));
             consumed += chunk;
         }
+        return true;
     }
 
   private:
@@ -286,6 +288,8 @@ class RqGpuDistanceBatched final : public RqGpuDistance
         bool queued = false;
         bool done = false;
         std::exception_ptr error;
+        std::mutex mutex;
+        std::condition_variable finished;
     };
 
   public:
@@ -294,7 +298,9 @@ class RqGpuDistanceBatched final : public RqGpuDistance
         : device_(device), stages_(stages), lut_stride_(lut_stride), norm_min_(norm_min),
           norm_scale_((norm_max - norm_min) / 256.0f),
           worker_count_(std::max(1u, worker_count)),
-          slot_capacity_(std::max<size_t>(1, slot_capacity)), states_(worker_count_)
+          slot_capacity_(std::max<size_t>(1, slot_capacity)),
+          states_(std::make_unique<SlotState[]>(worker_count_)),
+          max_active_requests_(std::max(1u, worker_count_ / 5))
     {
         if (stages == 0 || lut_stride == 0)
             throw std::invalid_argument("RQ GPU distance requires non-empty codes and LUTs");
@@ -309,32 +315,35 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             // Query threads gather scattered index codes directly into their
             // own pinned slots. The GPU worker can therefore snapshot the
             // ready queue without doing CPU-side preparation.
+            constexpr unsigned mapped_flags = cudaHostAllocMapped | cudaHostAllocPortable;
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_codes_), rows * stages_,
-                                     cudaHostAllocPortable), "allocate pinned RQ code slots");
+                                     mapped_flags), "allocate mapped RQ code slots");
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_norms_), rows,
-                                     cudaHostAllocPortable), "allocate pinned RQ norm slots");
+                                     mapped_flags), "allocate mapped RQ norm slots");
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_distances_), rows * sizeof(float),
-                                     cudaHostAllocPortable), "allocate pinned RQ result slots");
+                                     mapped_flags), "allocate mapped RQ result slots");
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_metadata_),
-                                     worker_count_ * sizeof(SlotMetadata), cudaHostAllocPortable),
-                       "allocate pinned RQ slot metadata");
+                                     worker_count_ * sizeof(SlotMetadata), mapped_flags),
+                       "allocate mapped RQ slot metadata");
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_batch_slots_),
-                                     worker_count_ * sizeof(uint32_t), cudaHostAllocPortable),
-                       "allocate pinned RQ batch descriptors");
+                                     worker_count_ * sizeof(uint32_t), mapped_flags),
+                       "allocate mapped RQ batch descriptors");
             std::memset(host_metadata_, 0, worker_count_ * sizeof(SlotMetadata));
 
-            check_cuda(cudaMalloc(reinterpret_cast<void **>(&device_codes_), rows * stages_),
-                       "allocate device RQ code slots");
-            check_cuda(cudaMalloc(reinterpret_cast<void **>(&device_norms_), rows),
-                       "allocate device RQ norm slots");
-            check_cuda(cudaMalloc(reinterpret_cast<void **>(&device_distances_), rows * sizeof(float)),
-                       "allocate device RQ result slots");
-            check_cuda(cudaMalloc(reinterpret_cast<void **>(&device_metadata_),
-                                  worker_count_ * sizeof(SlotMetadata)),
-                       "allocate device RQ slot metadata");
-            check_cuda(cudaMalloc(reinterpret_cast<void **>(&device_batch_slots_),
-                                  worker_count_ * sizeof(uint32_t)),
-                       "allocate device RQ batch descriptors");
+            // The batches are transfer-bound: each code is consumed exactly
+            // once and never reused on the device. Let the kernel read the
+            // gathered pinned slots over PCIe instead of issuing several small
+            // H2D/D2H copies per request through one serialized stream.
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_codes_),
+                                                host_codes_, 0), "map RQ code slots to GPU");
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_norms_),
+                                                host_norms_, 0), "map RQ norm slots to GPU");
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_distances_),
+                                                host_distances_, 0), "map RQ result slots to GPU");
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_metadata_),
+                                                host_metadata_, 0), "map RQ metadata to GPU");
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_batch_slots_),
+                                                host_batch_slots_, 0), "map RQ descriptors to GPU");
             check_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking),
                        "cudaStreamCreateWithFlags");
             gpu_worker_ = std::thread(&RqGpuDistanceBatched::run, this);
@@ -364,50 +373,75 @@ class RqGpuDistanceBatched final : public RqGpuDistance
         return 128;
     }
 
-    void compute(uint32_t worker, const uint8_t *all_codes, const uint8_t *all_norms,
+    bool compute(uint32_t worker, const uint8_t *all_codes, const uint8_t *all_norms,
                  const uint32_t *ids, size_t count, const float *device_lut,
                  float query_norm, float *out) override
     {
         if (worker >= worker_count_)
             throw std::out_of_range("RQ GPU distance worker index is out of range");
 
-        size_t consumed = 0;
-        while (consumed < count)
+        // Zero-copy scans are bounded by PCIe bandwidth. Keep most search
+        // workers available for the CPU implementation once that link has
+        // enough concurrent GPU requests to stay busy.
+        uint32_t active = active_requests_.load(std::memory_order_relaxed);
+        do
         {
-            const size_t chunk = std::min(slot_capacity_, count - consumed);
-            const size_t row_offset = static_cast<size_t>(worker) * slot_capacity_;
-            uint8_t *slot_codes = host_codes_ + row_offset * stages_;
-            uint8_t *slot_norms = host_norms_ + row_offset;
-            for (size_t i = 0; i < chunk; ++i)
-            {
-                const uint32_t id = ids[consumed + i];
-                std::memcpy(slot_codes + i * stages_,
-                            all_codes + static_cast<size_t>(id) * stages_, stages_);
-                slot_norms[i] = all_norms[id];
-            }
-            host_metadata_[worker].count = static_cast<uint32_t>(chunk);
-            host_metadata_[worker].lut = device_lut;
-            host_metadata_[worker].query_norm = query_norm;
+            if (active >= max_active_requests_)
+                return false;
+        } while (!active_requests_.compare_exchange_weak(
+            active, active + 1, std::memory_order_acquire, std::memory_order_relaxed));
 
+        size_t consumed = 0;
+        try
+        {
+            while (consumed < count)
             {
-                std::unique_lock lock(mutex_);
+                const size_t chunk = std::min(slot_capacity_, count - consumed);
+                const size_t row_offset = static_cast<size_t>(worker) * slot_capacity_;
+                uint8_t *slot_codes = host_codes_ + row_offset * stages_;
+                uint8_t *slot_norms = host_norms_ + row_offset;
+                for (size_t i = 0; i < chunk; ++i)
+                {
+                    const uint32_t id = ids[consumed + i];
+                    std::memcpy(slot_codes + i * stages_,
+                                all_codes + static_cast<size_t>(id) * stages_, stages_);
+                    slot_norms[i] = all_norms[id];
+                }
+                host_metadata_[worker].count = static_cast<uint32_t>(chunk);
+                host_metadata_[worker].lut = device_lut;
+                host_metadata_[worker].query_norm = query_norm;
+
+                {
+                    std::lock_guard lock(mutex_);
+                    SlotState &state = states_[worker];
+                    if (state.queued)
+                        throw std::logic_error("RQ GPU slot submitted twice by one search worker");
+                    state.queued = true;
+                    state.done = false;
+                    state.error = nullptr;
+                    ready_slots_.push_back(worker);
+                    queue_changed_.notify_one();
+                }
                 SlotState &state = states_[worker];
-                if (state.queued)
-                    throw std::logic_error("RQ GPU slot submitted twice by one search worker");
-                state.queued = true;
-                state.done = false;
-                state.error = nullptr;
-                ready_slots_.push_back(worker);
-                queue_changed_.notify_one();
-                slot_finished_.wait(lock, [&] { return state.done; });
+                {
+                    std::unique_lock lock(state.mutex);
+                    state.finished.wait(lock, [&] { return state.done; });
+                }
                 state.queued = false;
                 if (state.error)
                     std::rethrow_exception(state.error);
-            }
 
-            std::memcpy(out + consumed, host_distances_ + row_offset, chunk * sizeof(float));
-            consumed += chunk;
+                std::memcpy(out + consumed, host_distances_ + row_offset, chunk * sizeof(float));
+                consumed += chunk;
+            }
         }
+        catch (...)
+        {
+            active_requests_.fetch_sub(1, std::memory_order_release);
+            throw;
+        }
+        active_requests_.fetch_sub(1, std::memory_order_release);
+        return true;
     }
 
   private:
@@ -437,15 +471,16 @@ class RqGpuDistanceBatched final : public RqGpuDistance
                 error = std::current_exception();
             }
 
+            for (uint32_t slot : batch)
             {
-                std::lock_guard lock(mutex_);
-                for (uint32_t slot : batch)
+                SlotState &state = states_[slot];
                 {
-                    states_[slot].error = error;
-                    states_[slot].done = true;
+                    std::lock_guard lock(state.mutex);
+                    state.error = error;
+                    state.done = true;
                 }
+                state.finished.notify_one();
             }
-            slot_finished_.notify_all();
         }
     }
 
@@ -457,24 +492,7 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             const uint32_t slot = batch[i];
             host_batch_slots_[i] = slot;
             max_count = std::max(max_count, host_metadata_[slot].count);
-            const size_t row_offset = static_cast<size_t>(slot) * slot_capacity_;
-            const size_t count = host_metadata_[slot].count;
-            check_cuda(cudaMemcpyAsync(device_codes_ + row_offset * stages_,
-                                       host_codes_ + row_offset * stages_, count * stages_,
-                                       cudaMemcpyHostToDevice, stream_),
-                       "copy RQ code slot to GPU");
-            check_cuda(cudaMemcpyAsync(device_norms_ + row_offset,
-                                       host_norms_ + row_offset, count,
-                                       cudaMemcpyHostToDevice, stream_),
-                       "copy RQ norm slot to GPU");
-            check_cuda(cudaMemcpyAsync(device_metadata_ + slot, host_metadata_ + slot,
-                                       sizeof(SlotMetadata), cudaMemcpyHostToDevice, stream_),
-                       "copy RQ slot metadata to GPU");
         }
-        check_cuda(cudaMemcpyAsync(device_batch_slots_, host_batch_slots_,
-                                   batch.size() * sizeof(uint32_t),
-                                   cudaMemcpyHostToDevice, stream_),
-                   "copy RQ batch descriptors to GPU");
 
         constexpr uint32_t threads = 256;
         constexpr uint32_t warps_per_block = threads / 32;
@@ -485,16 +503,6 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             device_codes_, device_norms_, slot_capacity_, stages_, lut_stride_,
             norm_scale_, norm_min_, device_distances_);
         check_cuda(cudaGetLastError(), "launch batched RQ LUT distance kernel");
-
-        for (uint32_t slot : batch)
-        {
-            const size_t row_offset = static_cast<size_t>(slot) * slot_capacity_;
-            const size_t count = host_metadata_[slot].count;
-            check_cuda(cudaMemcpyAsync(host_distances_ + row_offset,
-                                       device_distances_ + row_offset, count * sizeof(float),
-                                       cudaMemcpyDeviceToHost, stream_),
-                       "copy RQ result slot from GPU");
-        }
         check_cuda(cudaStreamSynchronize(stream_), "wait for batched RQ GPU distances");
     }
 
@@ -506,11 +514,7 @@ class RqGpuDistanceBatched final : public RqGpuDistance
         if (host_distances_) cudaFreeHost(host_distances_);
         if (host_metadata_) cudaFreeHost(host_metadata_);
         if (host_batch_slots_) cudaFreeHost(host_batch_slots_);
-        if (device_codes_) cudaFree(device_codes_);
-        if (device_norms_) cudaFree(device_norms_);
-        if (device_distances_) cudaFree(device_distances_);
-        if (device_metadata_) cudaFree(device_metadata_);
-        if (device_batch_slots_) cudaFree(device_batch_slots_);
+        // device_* alias the mapped host allocations above.
         stream_ = nullptr;
         host_codes_ = nullptr;
         host_norms_ = nullptr;
@@ -531,7 +535,8 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     float norm_scale_;
     uint32_t worker_count_;
     size_t slot_capacity_;
-    std::vector<SlotState> states_;
+    std::unique_ptr<SlotState[]> states_;
+    uint32_t max_active_requests_;
 
     cudaStream_t stream_ = nullptr;
     uint8_t *host_codes_ = nullptr;
@@ -548,9 +553,9 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     std::thread gpu_worker_;
     std::mutex mutex_;
     std::condition_variable queue_changed_;
-    std::condition_variable slot_finished_;
     std::vector<uint32_t> ready_slots_;
     bool stopping_ = false;
+    std::atomic<uint32_t> active_requests_{0};
 };
 
 } // namespace

@@ -30,7 +30,9 @@ class RqGpuDistance
     // device_lut points to stages * lut_stride floats on device. codes and
     // norms are the unpacked host arrays for the full index; only rows named by
     // ids are gathered into the small pinned staging buffer.
-    virtual void compute(uint32_t worker, const uint8_t *codes, const uint8_t *norms,
+    // Returns false when the high-concurrency backend is saturated; callers
+    // should compute that request on the CPU instead of waiting for the GPU.
+    virtual bool compute(uint32_t worker, const uint8_t *codes, const uint8_t *norms,
                          const uint32_t *ids, size_t count, const float *device_lut,
                          float query_norm, float *distances) = 0;
 

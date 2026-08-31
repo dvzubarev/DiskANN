@@ -2718,14 +2718,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     {
         // Kernel launch and PCIe latency dominate tiny neighborhoods. Whole
         // disk blocks are large enough to amortize both; retain the CPU path
-        // below this crossover.
-        if (extra_args.rq_gpu_distance && _faiss_codes8 && _faiss_norms &&
-            count >= extra_args.rq_gpu_distance->minimum_count())
-            extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
-                                                _faiss_codes8.get(), _faiss_norms.get(), ids,
-                                                count, extra_args.rq_device_lut,
-                                                extra_args.rq_query_norm, out);
-        else
+        // below this crossover. A saturated shared GPU also falls back to the
+        // CPU so search workers use both processors instead of queueing.
+        if (!extra_args.rq_gpu_distance || !_faiss_codes8 || !_faiss_norms ||
+            count < extra_args.rq_gpu_distance->minimum_count() ||
+            !extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
+                                                 _faiss_codes8.get(), _faiss_norms.get(), ids,
+                                                 count, extra_args.rq_device_lut,
+                                                 extra_args.rq_query_norm, out))
             compute_dists(ids, count, out);
     };
     auto exact_distance = [&](const T *coords)
@@ -3263,13 +3263,12 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         (const uint32_t *ids, const uint64_t count, float *out)
     {
         Timer timer;
-        if (extra_args.rq_gpu_distance && _faiss_codes8 && _faiss_norms &&
-            count >= extra_args.rq_gpu_distance->minimum_count())
-            extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
-                                                _faiss_codes8.get(), _faiss_norms.get(), ids,
-                                                count, extra_args.rq_device_lut,
-                                                extra_args.rq_query_norm, out);
-        else
+        if (!extra_args.rq_gpu_distance || !_faiss_codes8 || !_faiss_norms ||
+            count < extra_args.rq_gpu_distance->minimum_count() ||
+            !extra_args.rq_gpu_distance->compute(static_cast<uint32_t>(omp_get_thread_num()),
+                                                 _faiss_codes8.get(), _faiss_norms.get(), ids,
+                                                 count, extra_args.rq_device_lut,
+                                                 extra_args.rq_query_norm, out))
             compute_dists(ids, count, out);
         if (stats)
             stats->distance_compute_us += (float)timer.elapsed();
