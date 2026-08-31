@@ -3248,6 +3248,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     auto &visited = query_scratch->visited;
     if (extra_args.calc_dist_from_block_points)
         visited.reserve(5 * l_search * _max_degree);
+    // Discovery (`visited`) and neighborhood expansion are separate states:
+    // block traversal can expand a node that is still waiting in retset.
+    boost::unordered_flat_set<uint32_t> expanded_neighborhoods;
+    if (extra_args.calc_dist_from_block_points)
+        expanded_neighborhoods.reserve(3 * l_search);
     NeighborPriorityQueue &retset = query_scratch->retset;
     retset.reserve(l_search);
     NeighborPriorityQueue& full_starters_queue = query_scratch->full_starters_queue;
@@ -3337,6 +3342,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 nbr = full_starters_queue.closest_unexpanded();
             else
                 nbr = retset.closest_unexpanded();
+            // A block-point expansion may have consumed this neighborhood
+            // while its retset entry was still pending.
+            if (extra_args.calc_dist_from_block_points &&
+                expanded_neighborhoods.find(nbr.id) != expanded_neighborhoods.end())
+                continue;
             num_seen++;
 
             auto iter = cache.nhood_cache_.find(nbr.id);
@@ -3403,6 +3413,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         // process cached nhoods
         for (auto &cached_nhood : cached_nhoods)
         {
+            if (extra_args.calc_dist_from_block_points &&
+                expanded_neighborhoods.find(cached_nhood.first) != expanded_neighborhoods.end())
+                continue;
             auto global_cache_iter = cache.coord_cache_.find(cached_nhood.first);
             T *node_fp_coords_copy = global_cache_iter->second;
             float cur_expanded_dist;
@@ -3450,6 +3463,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 }
             }
             retset.insert_batch(neighbor_batch);
+            if (extra_args.calc_dist_from_block_points)
+                expanded_neighborhoods.insert(cached_nhood.first);
         }
 #ifdef USE_BING_INFRA
         // process each frontier nhood - compute distances to unvisited nodes
@@ -3517,31 +3532,39 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                         cache.insert(bidx, (const T*)block, get_data_dim(),
                                      (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
                                      nns);
-                    }else if (extra_args.calc_dist_from_block_points &&
-                               extra_args.block_point_matches_query_center(bidx)) {
-                        const bool was_visited = visited.find(bidx) != visited.end();
-                        float distance = 0.0f;
-                        if (!was_visited || extra_args.block_points_distance_threshold_multiplier > 0.0f)
-                            distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
-                        if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
+                    }else if (extra_args.calc_dist_from_block_points) {
+                        // `visited` only records that a point has been added to
+                        // retset. It must not prevent an as-yet-unexpanded block
+                        // point from contributing its neighborhood.
+                        if (expanded_neighborhoods.find(bidx) == expanded_neighborhoods.end())
                         {
-                            if (stats) stats->block_neighbor_entries_pruned += nns;
-                        }
-                        else
-                        {
-                            if (!was_visited)
+                            if (!extra_args.block_point_matches_query_center(bidx))
                             {
-                                visited.insert(bidx);
-                                full_retset.emplace_back(bidx, distance);
+                                if (stats) stats->block_neighbor_entries_pruned += nns;
                             }
-                            const uint32_t* nntemp =
-                                (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
-                            // Update discovery in the original point order so exact
-                            // candidate selection is unchanged, and scan only rows
-                            // whose distances can actually enter the queue.
-                            for (uint32_t m = 0; m < nns; ++m)
-                                if (visited.insert(nntemp[m]).second)
-                                    block_neighbor_ids.push_back(nntemp[m]);
+                            else
+                            {
+                                const float distance = timed_full_vector_distance(
+                                    (const T *)block, (uint32_t)this->_data_dim);
+                                full_retset.emplace_back(bidx, distance);
+                                if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
+                                {
+                                    if (stats) stats->block_neighbor_entries_pruned += nns;
+                                }
+                                else
+                                {
+                                    expanded_neighborhoods.insert(bidx);
+                                    visited.insert(bidx);
+                                    const uint32_t *nntemp =
+                                        (const uint32_t *)(block + _disk_bytes_per_point + sizeof(uint32_t));
+                                    // Update discovery in the original point order so exact
+                                    // candidate selection is unchanged, and scan only rows
+                                    // whose distances can actually enter the queue.
+                                    for (uint32_t m = 0; m < nns; ++m)
+                                        if (visited.insert(nntemp[m]).second)
+                                            block_neighbor_ids.push_back(nntemp[m]);
+                                }
+                            }
                         }
                     }
 
@@ -3573,6 +3596,12 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             }
 
             assert(node_disk_buf);
+
+            // This frontier entry may have been expanded as a non-requested
+            // point of an earlier block in the same I/O batch.
+            if (extra_args.calc_dist_from_block_points &&
+                expanded_neighborhoods.find(cur_idx) != expanded_neighborhoods.end())
+                continue;
 
             memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
             float cur_expanded_dist;
@@ -3621,6 +3650,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 }
             }
             retset.insert_batch(neighbor_batch);
+            if (extra_args.calc_dist_from_block_points)
+                expanded_neighborhoods.insert(cur_idx);
 
             if (stats != nullptr)
             {
