@@ -7,9 +7,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -35,11 +38,19 @@ struct alignas(64) SlotMetadata
     float query_norm = 0.0f;
 };
 
-// One warp evaluates one code. blockIdx.y selects one of the requests captured
-// by the worker while the preceding GPU batch was running.
+struct BatchTile
+{
+    uint32_t slot = 0;
+    uint32_t row_begin = 0;
+};
+
+constexpr uint32_t rq_warps_per_block = 8;
+
+// One warp evaluates one code. Each block descriptor names an exact eight-row
+// tile, so differently sized requests do not launch blocks up to the largest
+// request in the batch.
 __global__ void rq_lut_distance_batch_kernel(const SlotMetadata *slots,
-                                             const uint32_t *batch_slots,
-                                             uint32_t batch_count,
+                                             const BatchTile *batch_tiles,
                                              const uint8_t *codes,
                                              const uint8_t *norms,
                                              size_t slot_capacity,
@@ -49,14 +60,11 @@ __global__ void rq_lut_distance_batch_kernel(const SlotMetadata *slots,
                                              float norm_min,
                                              float *distances)
 {
-    if (blockIdx.y >= batch_count)
-        return;
-
-    constexpr uint32_t warps_per_block = 8;
     const uint32_t lane = threadIdx.x & 31;
     const uint32_t warp = threadIdx.x >> 5;
-    const size_t row = static_cast<size_t>(blockIdx.x) * warps_per_block + warp;
-    const uint32_t slot = batch_slots[blockIdx.y];
+    const BatchTile tile = batch_tiles[blockIdx.x];
+    const size_t row = static_cast<size_t>(tile.row_begin) + warp;
+    const uint32_t slot = tile.slot;
     const SlotMetadata metadata = slots[slot];
     if (row >= metadata.count)
         return;
@@ -304,9 +312,22 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     {
         if (stages == 0 || lut_stride == 0)
             throw std::invalid_argument("RQ GPU distance requires non-empty codes and LUTs");
-        if (slot_capacity_ > std::numeric_limits<size_t>::max() / worker_count_ ||
+        if (slot_capacity_ > std::numeric_limits<uint32_t>::max() ||
+            slot_capacity_ > std::numeric_limits<size_t>::max() / worker_count_ ||
             slot_capacity_ * worker_count_ > std::numeric_limits<size_t>::max() / stages_)
             throw std::overflow_error("RQ GPU staging arena is too large");
+        const size_t tiles_per_slot =
+            (slot_capacity_ + rq_warps_per_block - 1) / rq_warps_per_block;
+        if (tiles_per_slot > std::numeric_limits<size_t>::max() / worker_count_ ||
+            tiles_per_slot * worker_count_ > std::numeric_limits<size_t>::max() / sizeof(BatchTile))
+            throw std::overflow_error("RQ GPU tile arena is too large");
+        tile_capacity_ = tiles_per_slot * worker_count_;
+        if (tile_capacity_ > std::numeric_limits<uint32_t>::max())
+            throw std::overflow_error("RQ GPU batch has too many tiles");
+        // CUDA events perturb this very short path, so collect launch metrics
+        // only in explicitly instrumented runs.
+        const char *metrics = std::getenv("DISKANN_RQ_GPU_METRICS");
+        metrics_enabled_ = metrics != nullptr && std::strcmp(metrics, "0") != 0;
 
         check_cuda(cudaSetDevice(device_), "cudaSetDevice");
         const size_t rows = slot_capacity_ * worker_count_;
@@ -325,9 +346,9 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_metadata_),
                                      worker_count_ * sizeof(SlotMetadata), mapped_flags),
                        "allocate mapped RQ slot metadata");
-            check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_batch_slots_),
-                                     worker_count_ * sizeof(uint32_t), mapped_flags),
-                       "allocate mapped RQ batch descriptors");
+            check_cuda(cudaHostAlloc(reinterpret_cast<void **>(&host_batch_tiles_),
+                                     tile_capacity_ * sizeof(BatchTile), mapped_flags),
+                       "allocate mapped RQ batch tiles");
             std::memset(host_metadata_, 0, worker_count_ * sizeof(SlotMetadata));
 
             // The batches are transfer-bound: each code is consumed exactly
@@ -342,10 +363,15 @@ class RqGpuDistanceBatched final : public RqGpuDistance
                                                 host_distances_, 0), "map RQ result slots to GPU");
             check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_metadata_),
                                                 host_metadata_, 0), "map RQ metadata to GPU");
-            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_batch_slots_),
-                                                host_batch_slots_, 0), "map RQ descriptors to GPU");
+            check_cuda(cudaHostGetDevicePointer(reinterpret_cast<void **>(&device_batch_tiles_),
+                                                host_batch_tiles_, 0), "map RQ tiles to GPU");
             check_cuda(cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking),
                        "cudaStreamCreateWithFlags");
+            if (metrics_enabled_)
+            {
+                check_cuda(cudaEventCreate(&kernel_started_), "create RQ kernel start event");
+                check_cuda(cudaEventCreate(&kernel_finished_), "create RQ kernel finish event");
+            }
             gpu_worker_ = std::thread(&RqGpuDistanceBatched::run, this);
         }
         catch (...)
@@ -364,6 +390,8 @@ class RqGpuDistanceBatched final : public RqGpuDistance
         queue_changed_.notify_one();
         if (gpu_worker_.joinable())
             gpu_worker_.join();
+        if (metrics_enabled_)
+            report_metrics();
         cudaSetDevice(device_);
         release();
     }
@@ -486,46 +514,114 @@ class RqGpuDistanceBatched final : public RqGpuDistance
 
     void process(const std::vector<uint32_t> &batch)
     {
+        using clock = std::chrono::steady_clock;
+        const auto prepare_started = metrics_enabled_ ? clock::now() : clock::time_point{};
         uint32_t max_count = 0;
-        for (size_t i = 0; i < batch.size(); ++i)
+        size_t tile_count = 0;
+        uint64_t vector_count = 0;
+        for (uint32_t slot : batch)
         {
-            const uint32_t slot = batch[i];
-            host_batch_slots_[i] = slot;
-            max_count = std::max(max_count, host_metadata_[slot].count);
+            const uint32_t count = host_metadata_[slot].count;
+            max_count = std::max(max_count, count);
+            vector_count += count;
+            for (size_t row = 0; row < count; row += rq_warps_per_block)
+            {
+                if (tile_count == tile_capacity_)
+                    throw std::logic_error("RQ GPU batch tile arena is exhausted");
+                host_batch_tiles_[tile_count++] =
+                    BatchTile{slot, static_cast<uint32_t>(row)};
+            }
         }
 
-        constexpr uint32_t threads = 256;
-        constexpr uint32_t warps_per_block = threads / 32;
-        const uint32_t row_blocks = (max_count + warps_per_block - 1) / warps_per_block;
-        rq_lut_distance_batch_kernel<<<dim3(row_blocks, static_cast<uint32_t>(batch.size())),
-                                       threads, 0, stream_>>>(
-            device_metadata_, device_batch_slots_, static_cast<uint32_t>(batch.size()),
-            device_codes_, device_norms_, slot_capacity_, stages_, lut_stride_,
-            norm_scale_, norm_min_, device_distances_);
+        if (metrics_enabled_)
+        {
+            prepare_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock::now() - prepare_started).count());
+            ++batch_count_;
+            request_count_ += batch.size();
+            vector_count_ += vector_count;
+            compact_blocks_ += tile_count;
+            legacy_blocks_ +=
+                ((max_count + rq_warps_per_block - 1) / rq_warps_per_block) * batch.size();
+        }
+
+        constexpr uint32_t threads = rq_warps_per_block * 32;
+        const auto submit_started = metrics_enabled_ ? clock::now() : clock::time_point{};
+        if (metrics_enabled_)
+            check_cuda(cudaEventRecord(kernel_started_, stream_), "record RQ kernel start");
+        rq_lut_distance_batch_kernel<<<static_cast<uint32_t>(tile_count), threads, 0, stream_>>>(
+            device_metadata_, device_batch_tiles_, device_codes_, device_norms_,
+            slot_capacity_, stages_, lut_stride_, norm_scale_, norm_min_, device_distances_);
         check_cuda(cudaGetLastError(), "launch batched RQ LUT distance kernel");
-        check_cuda(cudaStreamSynchronize(stream_), "wait for batched RQ GPU distances");
+        if (metrics_enabled_)
+        {
+            check_cuda(cudaEventRecord(kernel_finished_, stream_), "record RQ kernel finish");
+            check_cuda(cudaEventSynchronize(kernel_finished_), "wait for timed RQ GPU distances");
+            float elapsed_ms = 0.0f;
+            check_cuda(cudaEventElapsedTime(&elapsed_ms, kernel_started_, kernel_finished_),
+                       "measure RQ GPU kernel");
+            kernel_ms_ += elapsed_ms;
+            submit_wait_ns_ += static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                clock::now() - submit_started).count());
+        }
+        else
+        {
+            check_cuda(cudaStreamSynchronize(stream_), "wait for batched RQ GPU distances");
+        }
+    }
+
+    void report_metrics() const
+    {
+        const double prepare_ms = static_cast<double>(prepare_ns_) / 1e6;
+        const double submit_wait_ms = static_cast<double>(submit_wait_ns_) / 1e6;
+        const double non_kernel_ms = std::max(0.0, submit_wait_ms - kernel_ms_);
+        const uint64_t avoided_blocks = legacy_blocks_ - compact_blocks_;
+        const double block_reduction = legacy_blocks_ == 0 ? 0.0 :
+            100.0 * static_cast<double>(avoided_blocks) / static_cast<double>(legacy_blocks_);
+        const double kernel_us_per_batch = batch_count_ == 0 ? 0.0 :
+            kernel_ms_ * 1000.0 / static_cast<double>(batch_count_);
+        const double non_kernel_us_per_batch = batch_count_ == 0 ? 0.0 :
+            non_kernel_ms * 1000.0 / static_cast<double>(batch_count_);
+        std::cerr << "RQ GPU metrics: batches=" << batch_count_
+                  << " requests=" << request_count_
+                  << " vectors=" << vector_count_
+                  << " compact_blocks=" << compact_blocks_
+                  << " legacy_blocks=" << legacy_blocks_
+                  << " avoided_blocks=" << avoided_blocks
+                  << " block_reduction_pct=" << block_reduction
+                  << " prepare_ms=" << prepare_ms
+                  << " kernel_ms=" << kernel_ms_
+                  << " kernel_us_per_batch=" << kernel_us_per_batch
+                  << " submit_wait_ms=" << submit_wait_ms
+                  << " non_kernel_submit_ms=" << non_kernel_ms
+                  << " non_kernel_submit_us_per_batch=" << non_kernel_us_per_batch
+                  << std::endl;
     }
 
     void release() noexcept
     {
+        if (kernel_started_) cudaEventDestroy(kernel_started_);
+        if (kernel_finished_) cudaEventDestroy(kernel_finished_);
         if (stream_) cudaStreamDestroy(stream_);
         if (host_codes_) cudaFreeHost(host_codes_);
         if (host_norms_) cudaFreeHost(host_norms_);
         if (host_distances_) cudaFreeHost(host_distances_);
         if (host_metadata_) cudaFreeHost(host_metadata_);
-        if (host_batch_slots_) cudaFreeHost(host_batch_slots_);
+        if (host_batch_tiles_) cudaFreeHost(host_batch_tiles_);
         // device_* alias the mapped host allocations above.
+        kernel_started_ = nullptr;
+        kernel_finished_ = nullptr;
         stream_ = nullptr;
         host_codes_ = nullptr;
         host_norms_ = nullptr;
         host_distances_ = nullptr;
         host_metadata_ = nullptr;
-        host_batch_slots_ = nullptr;
+        host_batch_tiles_ = nullptr;
         device_codes_ = nullptr;
         device_norms_ = nullptr;
         device_distances_ = nullptr;
         device_metadata_ = nullptr;
-        device_batch_slots_ = nullptr;
+        device_batch_tiles_ = nullptr;
     }
 
     int device_;
@@ -535,20 +631,24 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     float norm_scale_;
     uint32_t worker_count_;
     size_t slot_capacity_;
+    size_t tile_capacity_ = 0;
     std::unique_ptr<SlotState[]> states_;
     uint32_t max_active_requests_;
+    bool metrics_enabled_ = false;
 
     cudaStream_t stream_ = nullptr;
+    cudaEvent_t kernel_started_ = nullptr;
+    cudaEvent_t kernel_finished_ = nullptr;
     uint8_t *host_codes_ = nullptr;
     uint8_t *host_norms_ = nullptr;
     float *host_distances_ = nullptr;
     SlotMetadata *host_metadata_ = nullptr;
-    uint32_t *host_batch_slots_ = nullptr;
+    BatchTile *host_batch_tiles_ = nullptr;
     uint8_t *device_codes_ = nullptr;
     uint8_t *device_norms_ = nullptr;
     float *device_distances_ = nullptr;
     SlotMetadata *device_metadata_ = nullptr;
-    uint32_t *device_batch_slots_ = nullptr;
+    BatchTile *device_batch_tiles_ = nullptr;
 
     std::thread gpu_worker_;
     std::mutex mutex_;
@@ -556,6 +656,15 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     std::vector<uint32_t> ready_slots_;
     bool stopping_ = false;
     std::atomic<uint32_t> active_requests_{0};
+
+    uint64_t batch_count_ = 0;
+    uint64_t request_count_ = 0;
+    uint64_t vector_count_ = 0;
+    uint64_t compact_blocks_ = 0;
+    uint64_t legacy_blocks_ = 0;
+    uint64_t prepare_ns_ = 0;
+    uint64_t submit_wait_ns_ = 0;
+    double kernel_ms_ = 0.0;
 };
 
 } // namespace
