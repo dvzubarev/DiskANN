@@ -184,6 +184,12 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
     NeighborPriorityQueue full_starters_queue;
     std::vector<Neighbor> full_retset;
 
+    // Reused by combined-layout block expansion. These can grow to a whole
+    // completion batch (and all of its neighbors), so keeping them with the
+    // per-thread query scratch avoids repeated hot-path allocations.
+    std::vector<uint32_t> block_neighbor_ids;
+    std::vector<float> block_neighbor_distances;
+
     SSDQueryScratch(size_t aligned_dim, size_t visited_reserve);
     ~SSDQueryScratch();
 

@@ -159,6 +159,8 @@ template <typename T> void SSDQueryScratch<T>::reset()
     retset.clear();
     full_starters_queue.clear();
     full_retset.clear();
+    block_neighbor_ids.clear();
+    block_neighbor_distances.clear();
     for (auto &slot : _vector_io_slots)
         slot.in_use = false;
     for (auto &slot : _graph_io_slots)

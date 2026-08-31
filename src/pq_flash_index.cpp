@@ -2702,6 +2702,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     retset.reserve(l_search);
     NeighborPriorityQueue &full_starters = scratch->full_starters_queue;
     std::vector<Neighbor> &full_retset = scratch->full_retset;
+    std::vector<uint32_t> &block_neighbors = scratch->block_neighbor_ids;
+    std::vector<float> &block_distances = scratch->block_neighbor_distances;
     auto &visited = scratch->visited;
     if (extra_args.calc_dist_from_block_points)
         visited.reserve(5 * l_search * _max_degree);
@@ -3021,21 +3023,17 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         // Cached neighborhoods may be expensive, but replacement reads are now
         // running. Expand them before releasing any retained block they reference.
         drain_deferred_cached();
-        struct BlockExpansion
-        {
-            uint32_t id;
-            char *record;
-            float distance;
-        };
-        std::vector<BlockExpansion> expansions;
-        std::vector<uint32_t> block_neighbors;
+        bool expanded_block_point = false;
+        block_neighbors.clear();
+        block_distances.clear();
         if (extra_args.calc_dist_from_block_points)
         {
             size_t ready_points = 0;
             for (size_t i = 0; i < completed_count; ++i)
                 ready_points += completed_slots[i].block_ids.size();
-            expansions.reserve(ready_points);
-            block_neighbors.reserve(ready_points * _max_degree);
+            const size_t max_block_neighbors = ready_points * _max_degree;
+            block_neighbors.reserve(max_block_neighbors);
+            block_distances.reserve(max_block_neighbors);
         }
 
         // Parse every completion returned by wait_any before submitting RQ
@@ -3112,14 +3110,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     for (uint32_t i = 0; i < count; ++i)
                         if (visited.insert(nhood[i + 1]).second)
                             block_neighbors.push_back(nhood[i + 1]);
-                    expansions.push_back(BlockExpansion{id, record, distance});
+                    expanded_block_point = true;
                 }
             }
         }
 
         if (!block_neighbors.empty())
         {
-            std::vector<float> block_distances(block_neighbors.size());
+            block_distances.resize(block_neighbors.size());
             Timer timer;
             compute_block_dists(block_neighbors.data(), block_neighbors.size(), block_distances.data());
             if (stats)
@@ -3146,7 +3144,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
 
         // Block-point expansion can discover work that was unavailable to the
         // first refill. All completed slots are free before those reads start.
-        if (!expansions.empty())
+        if (expanded_block_point)
         {
             fill_pipeline();
             drain_deferred_cached();
