@@ -183,7 +183,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("unpack_faiss_codes", extra_opts.unpack_faiss_codes);
                 add("local_cache_max_size", extra_opts.local_cache_max_size);
                 add("calc_dist_from_block_points", extra_opts.calc_dist_from_block_points);
-                add("calc_dist_from_block_points_on_gpu", extra_opts.calc_dist_from_block_points_on_gpu);
+                add_text("calc_dist_from_block_points_impl", extra_opts.calc_dist_from_block_points_impl);
                 add("block_points_query_centers_topk", extra_opts.block_points_query_centers_topk);
                 add("block_points_base_centers_topk", extra_opts.block_points_base_centers_topk);
                 add("block_points_distance_threshold_multiplier",
@@ -863,8 +863,11 @@ int main(int argc, char **argv)
 
         optional_configs.add_options()("calc_dist_from_block_points", po::bool_switch()->default_value(false),
                                        "Add all points and their neighbour from the block to the search queue.");
-        optional_configs.add_options()("calc_dist_from_block_points_on_gpu", po::bool_switch()->default_value(false),
-                                       "Calculate approx distances on GPU");
+        optional_configs.add_options()("calc_dist_from_block_points_impl",
+                                       po::value<std::string>(&extra_opts.calc_dist_from_block_points_impl)
+                                           ->default_value(extra_opts.calc_dist_from_block_points_impl),
+                                       "Hardware used for block-point approximate distances: cpu, gpu_direct, "
+                                       "gpu_batched, or gpu_auto.");
         optional_configs.add_options()("block_points_query_centers_topk",
                                        po::value<uint32_t>(&extra_opts.block_points_query_centers_topk)->default_value(0),
                                        "Number of nearest query centers used to filter block points. Must be used "
@@ -962,8 +965,6 @@ int main(int argc, char **argv)
             extra_opts.enable_starters = false;
         if (vm["calc_dist_from_block_points"].as<bool>())
             extra_opts.calc_dist_from_block_points = true;
-        if (vm["calc_dist_from_block_points_on_gpu"].as<bool>())
-            extra_opts.calc_dist_from_block_points_on_gpu = true;
         if (vm["use_all_cached_orig_vecs"].as<bool>())
             extra_opts.use_all_cached_orig_vecs = true;
         if (vm["cache_block_points"].as<bool>())
@@ -987,6 +988,15 @@ int main(int argc, char **argv)
             !extra_opts.calc_dist_from_block_points)
             throw std::invalid_argument(
                 "block-point distance filtering requires calc_dist_from_block_points");
+        if (extra_opts.calc_dist_from_block_points_impl != "cpu" &&
+            extra_opts.calc_dist_from_block_points_impl != "gpu_direct" &&
+            extra_opts.calc_dist_from_block_points_impl != "gpu_batched" &&
+            extra_opts.calc_dist_from_block_points_impl != "gpu_auto")
+            throw std::invalid_argument(
+                "calc_dist_from_block_points_impl must be cpu, gpu_direct, gpu_batched, or gpu_auto");
+        if (extra_opts.calc_dist_from_block_points_impl != "cpu" && !extra_opts.unpack_faiss_codes)
+            throw std::invalid_argument(
+                "GPU block-point distance calculation requires unpack_faiss_codes");
 
     }
     catch (const std::exception &ex)

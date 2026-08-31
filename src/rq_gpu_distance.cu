@@ -563,12 +563,15 @@ class RqGpuDistanceBatched final : public RqGpuDistance
 std::unique_ptr<RqGpuDistance> RqGpuDistance::create(int device, uint32_t stages,
                                                       uint32_t lut_stride, float norm_min,
                                                       float norm_max, uint32_t worker_count,
-                                                      size_t initial_vectors)
+                                                      size_t initial_vectors,
+                                                      Implementation implementation)
 {
     // At low concurrency a queue hop costs more than it saves. Once enough
     // search workers can overlap, use the slot worker so one launch serves all
     // requests that accumulated during the preceding batch.
-    if (worker_count <= 8)
+    const bool use_direct = implementation == Implementation::direct ||
+                            (implementation == Implementation::auto_select && worker_count <= 8);
+    if (use_direct)
         return std::make_unique<RqGpuDistanceDirect>(device, stages, lut_stride, norm_min, norm_max,
                                                      worker_count, initial_vectors);
     return std::make_unique<RqGpuDistanceBatched>(device, stages, lut_stride, norm_min, norm_max,

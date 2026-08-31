@@ -751,24 +751,42 @@ class BatchedSearch
                     faiss::gpu::bfKnn(&gpu_res_, args);
                 };
 
-                // GPU accumulation is worthwhile for the hundreds or thousands
-                // of neighbors collected from a whole disk block. Keep a
-                // device copy of every in-flight query LUT; the CPU copy above
-                // is still used for latency-sensitive single-neighborhood work.
-                if (opts.calc_dist_from_block_points && opts.calc_dist_from_block_points_on_gpu && opts.unpack_faiss_codes)
-                {
-                    const uint32_t lut_stride = uint32_t{1} << iaq->aq->nbits[0];
-                    rq_gpu_distance_ = diskann::RqGpuDistance::create(
-                        device_, static_cast<uint32_t>(iaq->aq->M), lut_stride,
-                        iaq->aq->norm_min, iaq->aq->norm_max,
-                        static_cast<uint32_t>(std::max(1, omp_get_max_threads())));
-                    const size_t lut_count = static_cast<size_t>(max_lut_slots_) * batch_size_ * NCb_;
-                    cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&rq_device_luts_),
-                                                   lut_count * sizeof(float));
-                    if (error != cudaSuccess)
-                        throw diskann::ANNException("Failed to allocate GPU RQ LUTs: code " +
-                                                       std::to_string(error), -1);
-                }
+            }
+
+            // GPU accumulation is worthwhile for the hundreds or thousands
+            // of neighbors collected from a whole disk block. CPU mode leaves
+            // rq_gpu_distance_ null, which makes PQFlashIndex always use its
+            // CPU LUT path. Retain a device copy of every in-flight query LUT
+            // for either GPU LUT precomputation or CPU LUT precomputation.
+            if (opts.calc_dist_from_block_points && opts.calc_dist_from_block_points_impl != "cpu" &&
+                opts.unpack_faiss_codes)
+            {
+                if (device_ == -1)
+                    device_ = init_gpu(opts.faiss_gpu_pinned_mem_gb, opts.faiss_gpu_temp_mem_gb);
+
+                diskann::RqGpuDistance::Implementation implementation;
+                if (opts.calc_dist_from_block_points_impl == "gpu_direct")
+                    implementation = diskann::RqGpuDistance::Implementation::direct;
+                else if (opts.calc_dist_from_block_points_impl == "gpu_batched")
+                    implementation = diskann::RqGpuDistance::Implementation::batched;
+                else if (opts.calc_dist_from_block_points_impl == "gpu_auto")
+                    implementation = diskann::RqGpuDistance::Implementation::auto_select;
+                else
+                    throw diskann::ANNException("Unsupported calc_dist_from_block_points_impl value: " +
+                                                   opts.calc_dist_from_block_points_impl, -1);
+
+                const uint32_t lut_stride = uint32_t{1} << iaq->aq->nbits[0];
+                rq_gpu_distance_ = diskann::RqGpuDistance::create(
+                    device_, static_cast<uint32_t>(iaq->aq->M), lut_stride,
+                    iaq->aq->norm_min, iaq->aq->norm_max,
+                    static_cast<uint32_t>(std::max(1, omp_get_max_threads())),
+                    /*initial_vectors=*/4096, implementation);
+                const size_t lut_count = static_cast<size_t>(max_lut_slots_) * batch_size_ * NCb_;
+                cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&rq_device_luts_),
+                                               lut_count * sizeof(float));
+                if (error != cudaSuccess)
+                    throw diskann::ANNException("Failed to allocate GPU RQ LUTs: code " +
+                                                   std::to_string(error), -1);
             }
         }
 

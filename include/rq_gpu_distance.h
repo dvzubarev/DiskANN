@@ -17,10 +17,18 @@ namespace diskann
 class RqGpuDistance
 {
   public:
+    enum class Implementation
+    {
+        auto_select,
+        direct,
+        batched,
+    };
+
     static std::unique_ptr<RqGpuDistance> create(int device, uint32_t stages, uint32_t lut_stride,
                                                   float norm_min, float norm_max,
                                                   uint32_t worker_count,
-                                                  size_t initial_vectors = 4096);
+                                                  size_t initial_vectors = 4096,
+                                                  Implementation implementation = Implementation::auto_select);
 
     virtual ~RqGpuDistance() = default;
 
