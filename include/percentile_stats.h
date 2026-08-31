@@ -63,7 +63,7 @@ struct QueryStats
     unsigned n_12k = 0;        // # of 12kB reads
     unsigned n_ios = 0;        // total # of IOs issued
     uint64_t read_size = 0;    // total # of bytes requested from the index reader
-    unsigned n_cmps_saved = 0; // # cmps saved
+    unsigned block_neighbor_entries_pruned = 0; // raw entries pruned before visited-set deduplication
     unsigned n_cmps = 0;       // # cmps
     unsigned n_cache_hits = 0; // # cache_hits
     unsigned n_hops = 0;       // # search hops / reader->read() calls

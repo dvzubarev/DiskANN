@@ -491,6 +491,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.vector_ios += res.vector_ios;
         result.graph_hops += res.graph_hops;
         result.distance_comparisons += res.distance_comparisons;
+        result.block_point_neighbor_entries_pruned += res.block_point_neighbor_entries_pruned;
         result.async_scheduler.graph_requests += res.async_scheduler.graph_requests;
         result.async_scheduler.vector_requests += res.async_scheduler.vector_requests;
         result.async_scheduler.vector_candidates += res.async_scheduler.vector_candidates;
@@ -1046,6 +1047,10 @@ class BatchedSearch
                 }
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+                args.block_points_distance_threshold_multiplier =
+                    opts_.block_points_distance_threshold_multiplier;
+                args.block_points_distance_threshold_quantile =
+                    opts_.block_points_distance_threshold_quantile;
                 if (block_point_centers_)
                 {
                     args.block_point_centers = block_point_centers_->data();
@@ -1256,6 +1261,10 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
                       << " of " << block_point_centers_->stored_topk()
                       << " persisted base-point assignments" << std::endl;
     }
+    if (opts_.block_points_distance_threshold_multiplier > 0)
+        diskann::cout << "Filtering block points at "
+                      << opts_.block_points_distance_threshold_multiplier << " times retset quantile "
+                      << opts_.block_points_distance_threshold_quantile << std::endl;
 }
 
 template <typename T, typename CT, typename LabelT>
@@ -1362,6 +1371,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
             diskann::search_extra_args args;
             args.local_cache_max_size = opts_.local_cache_max_size;
             args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+            args.block_points_distance_threshold_multiplier =
+                opts_.block_points_distance_threshold_multiplier;
+            args.block_points_distance_threshold_quantile =
+                opts_.block_points_distance_threshold_quantile;
             args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
             args.cache_block_points = opts_.cache_block_points;
             args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
@@ -1465,6 +1478,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.vector_ios += stats[i].vector_ios;
         result.graph_hops += stats[i].n_hops;
         result.distance_comparisons += stats[i].n_cmps;
+        result.block_point_neighbor_entries_pruned += stats[i].block_neighbor_entries_pruned;
         result.async_scheduler.graph_requests += stats[i].graph_ios;
         result.async_scheduler.vector_requests += stats[i].vector_ios;
         result.async_scheduler.vector_candidates += stats[i].vector_candidates;
@@ -1729,6 +1743,10 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup(uint32_t recall_at, uint32_t L, ui
                 diskann::search_extra_args args;
                 args.local_cache_max_size = opts_.local_cache_max_size;
                 args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+                args.block_points_distance_threshold_multiplier =
+                    opts_.block_points_distance_threshold_multiplier;
+                args.block_points_distance_threshold_quantile =
+                    opts_.block_points_distance_threshold_quantile;
                 args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
                 args.cache_block_points = opts_.cache_block_points;
                 args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;

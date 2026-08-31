@@ -14,6 +14,7 @@
 #endif
 
 #include "fp16_type.h"
+#include "pq_flash_index.h"
 #include "scratch.h"
 
 BOOST_AUTO_TEST_SUITE(ScratchCacheTests)
@@ -50,6 +51,30 @@ BOOST_AUTO_TEST_CASE(neighbor_queue_batch_insert_matches_individual_inserts)
         BOOST_TEST(individual.closest_unexpanded().id == batched.closest_unexpanded().id);
     }
     BOOST_TEST(!batched.has_unexpanded_node());
+}
+
+BOOST_AUTO_TEST_CASE(block_point_distance_filter_uses_full_retset_quantile)
+{
+    diskann::NeighborPriorityQueue retset(4);
+    retset.insert(diskann::Neighbor(1, 1.0f));
+    retset.insert(diskann::Neighbor(2, 2.0f));
+    retset.insert(diskann::Neighbor(3, 3.0f));
+
+    diskann::search_extra_args args;
+    args.block_points_distance_threshold_multiplier = 1.25f;
+    args.block_points_distance_threshold_quantile = 0.5f;
+    // Do not filter while the list is still gathering its first L candidates.
+    BOOST_TEST(args.block_point_passes_distance_filter(100.0f, retset, diskann::Metric::L2));
+
+    retset.insert(diskann::Neighbor(4, 4.0f));
+    BOOST_TEST(args.block_point_passes_distance_filter(2.5f, retset, diskann::Metric::L2));
+    BOOST_TEST(!args.block_point_passes_distance_filter(2.51f, retset, diskann::Metric::L2));
+
+    args.block_points_distance_threshold_quantile = 1.0f;
+    BOOST_TEST(args.block_point_passes_distance_filter(5.0f, retset, diskann::Metric::L2));
+    BOOST_TEST(!args.block_point_passes_distance_filter(5.01f, retset, diskann::Metric::L2));
+    // The distance ordering is only valid for L2.
+    BOOST_TEST(args.block_point_passes_distance_filter(100.0f, retset, diskann::Metric::INNER_PRODUCT));
 }
 
 BOOST_AUTO_TEST_CASE(vector_io_arena_grows_without_moving_live_buffers_and_reuses_slots)

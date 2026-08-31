@@ -54,6 +54,11 @@ struct search_extra_args{
     size_t block_point_centers_stride = 0;
     size_t block_point_centers_topk = 0;
 
+    // Optional online filter based on the distance distribution of the current
+    // search list. Zero multiplier disables it.
+    float block_points_distance_threshold_multiplier = 0.0f;
+    float block_points_distance_threshold_quantile = 1.0f;
+
     bool block_point_matches_query_center(uint32_t id) const
     {
         if (block_point_centers == nullptr || block_point_centers_topk == 0 ||
@@ -66,6 +71,18 @@ struct search_extra_args{
                 if (query_center >= 0 && point_centers[i] == static_cast<uint64_t>(query_center))
                     return true;
         return false;
+    }
+
+    bool block_point_passes_distance_filter(float distance, const NeighborPriorityQueue &retset,
+                                            Metric metric) const
+    {
+        if (block_points_distance_threshold_multiplier == 0.0f || metric != Metric::L2 ||
+            retset.size() < retset.capacity() || retset.size() == 0)
+            return true;
+        const size_t quantile_index = std::min(
+            retset.size() - 1,
+            std::max<size_t>(1, static_cast<size_t>(block_points_distance_threshold_quantile * retset.size())) - 1);
+        return distance <= block_points_distance_threshold_multiplier * retset[quantile_index].distance;
     }
 
     // Optional GPU path for the large distance batches produced by block-point

@@ -186,6 +186,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("calc_dist_from_block_points_on_gpu", extra_opts.calc_dist_from_block_points_on_gpu);
                 add("block_points_query_centers_topk", extra_opts.block_points_query_centers_topk);
                 add("block_points_base_centers_topk", extra_opts.block_points_base_centers_topk);
+                add("block_points_distance_threshold_multiplier",
+                    extra_opts.block_points_distance_threshold_multiplier);
+                add("block_points_distance_threshold_quantile",
+                    extra_opts.block_points_distance_threshold_quantile);
                 add("use_all_cached_orig_vecs", extra_opts.use_all_cached_orig_vecs);
                 add("cache_block_points", extra_opts.cache_block_points);
                 add("starters_enabled", extra_opts.enable_starters);
@@ -215,6 +219,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("pq_distance_comparisons_total", r.distance_comparisons);
                 add("pq_distance_comparisons_per_query",
                     r.query_count > 0 ? static_cast<double>(r.distance_comparisons) / r.query_count : 0.0);
+                add("block_point_neighbor_entries_pruned_total", r.block_point_neighbor_entries_pruned);
+                add("block_point_neighbor_entries_pruned_per_query",
+                    r.query_count > 0 ? static_cast<double>(r.block_point_neighbor_entries_pruned) / r.query_count : 0.0);
 
                 add_distribution("query_latency_us", r.per_query.total_latency_us);
                 add_distribution("query_graph_io_wait_us", r.per_query.graph_io_wait_us);
@@ -435,7 +442,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     diskann::cout << std::setw(6) << "L" << std::setw(16) << "Query work s"
                   << std::setw(14) << "Prepare s" << std::setw(11) << "Prepare %"
                   << std::setw(15) << "PQ distance s" << std::setw(10) << "PQ dist %"
-                  << std::setw(16) << "PQ cmps/q"
+                  << std::setw(16) << "PQ cmps/q" << std::setw(18) << "Block nbrs cut/q"
                   << std::setw(15) << "Graph IO s" << std::setw(11) << "Graph IO %"
                   << std::setw(16) << "Full-vector s" << std::setw(11) << "Fullvec %"
                   << std::setw(12) << "Other s" << std::setw(10) << "Other %"
@@ -458,6 +465,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                       << std::setw(15) << s.distance_compute_work_us / 1e6
                       << std::setw(10) << percent(s.distance_compute_work_us)
                       << std::setw(16) << static_cast<double>(ar.distance_comparisons) / ar.query_count
+                      << std::setw(18) << static_cast<double>(ar.block_point_neighbor_entries_pruned) / ar.query_count
                       << std::setw(15) << s.graph_io_wait_work_us / 1e6
                       << std::setw(11) << percent(s.graph_io_wait_work_us)
                       << std::setw(16) << s.full_vector_distance_work_us / 1e6
@@ -653,6 +661,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             emit(Lvec[level], ar, "distance_comparisons_mean", "comparisons_per_query",
                  static_cast<double>(ar.distance_comparisons) / ar.query_count,
                  &v.distance_comparisons_per_query);
+            emit(Lvec[level], ar, "block_point_neighbor_entries_pruned_total", "neighbor_entries",
+                 ar.block_point_neighbor_entries_pruned);
+            emit(Lvec[level], ar, "block_point_neighbor_entries_pruned_mean", "neighbor_entries_per_query",
+                 static_cast<double>(ar.block_point_neighbor_entries_pruned) / ar.query_count);
             const auto &scheduler = ar.async_scheduler;
             emit(Lvec[level], ar, "async_graph_service_time_total", "microseconds",
                  scheduler.graph_service_us_total);
@@ -861,6 +873,15 @@ int main(int argc, char **argv)
                                        po::value<uint32_t>(&extra_opts.block_points_base_centers_topk)->default_value(0),
                                        "Number of persisted center assignments per base point used by the block "
                                        "filter. Must be used with block_points_query_centers_topk.");
+        optional_configs.add_options()("block_points_distance_threshold_multiplier",
+                                       po::value<float>(&extra_opts.block_points_distance_threshold_multiplier)
+                                           ->default_value(extra_opts.block_points_distance_threshold_multiplier),
+                                       "Expand a co-located block point only when its exact distance is at most "
+                                       "this multiplier times a current retset distance. Zero disables filtering.");
+        optional_configs.add_options()("block_points_distance_threshold_quantile",
+                                       po::value<float>(&extra_opts.block_points_distance_threshold_quantile)
+                                           ->default_value(extra_opts.block_points_distance_threshold_quantile),
+                                       "Retset distance quantile used by block-point distance filtering (0, 1].");
         optional_configs.add_options()("use_all_cached_orig_vecs", po::bool_switch()->default_value(false),
                                        "Add all original vectors from the loaded blocks to the final neighbors list(full_retset).");
         optional_configs.add_options()("cache_block_points", po::bool_switch()->default_value(false),
@@ -957,6 +978,15 @@ int main(int argc, char **argv)
             throw std::invalid_argument("async_vector_candidate_policy must be expanded_only or graph_block_all");
         if (extra_opts.async_io_queue_depth < 2)
             throw std::invalid_argument("async_io_queue_depth must be at least 2");
+        if (extra_opts.block_points_distance_threshold_multiplier < 0)
+            throw std::invalid_argument("block_points_distance_threshold_multiplier must be non-negative");
+        if (extra_opts.block_points_distance_threshold_quantile <= 0 ||
+            extra_opts.block_points_distance_threshold_quantile > 1)
+            throw std::invalid_argument("block_points_distance_threshold_quantile must be in (0, 1]");
+        if (extra_opts.block_points_distance_threshold_multiplier > 0 &&
+            !extra_opts.calc_dist_from_block_points)
+            throw std::invalid_argument(
+                "block-point distance filtering requires calc_dist_from_block_points");
 
     }
     catch (const std::exception &ex)

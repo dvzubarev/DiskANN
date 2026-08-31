@@ -82,6 +82,12 @@ struct search_disk_extra_opts
     // to enable the filter.
     uint32_t block_points_query_centers_topk = 0;
     uint32_t block_points_base_centers_topk = 0;
+    // Skip a co-located block point when its exact distance exceeds
+    // multiplier * the selected retset distance. Zero disables this filter.
+    float block_points_distance_threshold_multiplier = 0.0f;
+    // Quantile in the current L-sized retset used as the distance threshold;
+    // 1.0 is the tail, 0.5 is the median.
+    float block_points_distance_threshold_quantile = 1.0f;
     bool use_all_cached_orig_vecs = false;
     bool cache_block_points = false;
 
@@ -341,6 +347,8 @@ struct search_result_t
     uint64_t vector_ios = 0;
     uint64_t graph_hops = 0;
     uint64_t distance_comparisons = 0;
+    // Raw neighbor entries in block-point rows rejected before deduplication.
+    uint64_t block_point_neighbor_entries_pruned = 0;
     stage_stats_t stages;
     cpu_stats_t cpu;
     block_io_stats_t block_io;

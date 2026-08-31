@@ -3025,6 +3025,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         {
             uint32_t id;
             char *record;
+            float distance;
         };
         std::vector<BlockExpansion> expansions;
         std::vector<uint32_t> block_neighbors;
@@ -3086,7 +3087,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     if (std::find(completed.requested_ids.begin(), completed.requested_ids.end(), id) !=
                         completed.requested_ids.end())
                         continue;
-                    if (!extra_args.block_point_matches_query_center(id))
+                    if (expanded_neighborhoods.find(id) != expanded_neighborhoods.end())
                         continue;
                     char *record = record_at(completed, slot, id);
                     uint32_t *nhood = offset_to_node_nhood(record);
@@ -3094,14 +3095,24 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     if (count > _max_degree)
                         throw ANNException("Corrupt combined graph record degree", -1,
                                            __FUNCSIG__, __FILE__, __LINE__);
-                    if (expanded_neighborhoods.insert(id).second)
-                    {
-                        visited.insert(id);
-                        for (uint32_t i = 0; i < count; ++i)
-                            if (visited.insert(nhood[i + 1]).second)
-                                block_neighbors.push_back(nhood[i + 1]);
-                        expansions.push_back(BlockExpansion{id, record});
+                    
+                    if (!extra_args.block_point_matches_query_center(id)) {
+                        if (stats) stats->block_neighbor_entries_pruned += count;
+                        continue;
                     }
+                    const float distance = exact_distance(offset_to_node_coords(record));
+                    full_retset.emplace_back(id, distance);
+                    if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
+                    {
+                        if (stats) stats->block_neighbor_entries_pruned += count;
+                        continue;
+                    }
+                    expanded_neighborhoods.insert(id);
+                    visited.insert(id);
+                    for (uint32_t i = 0; i < count; ++i)
+                        if (visited.insert(nhood[i + 1]).second)
+                            block_neighbors.push_back(nhood[i + 1]);
+                    expansions.push_back(BlockExpansion{id, record, distance});
                 }
             }
         }
@@ -3123,9 +3134,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             retset.insert_batch(neighbor_batch);
             if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
         }
-        for (const BlockExpansion &expansion : expansions)
-            full_retset.emplace_back(expansion.id,
-                exact_distance(offset_to_node_coords(expansion.record)));
 
         // Keep every completed buffer alive until the shared GPU batch and all
         // exact reads above have consumed their records.
@@ -3511,17 +3519,30 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                      nns);
                     }else if (extra_args.calc_dist_from_block_points &&
                                extra_args.block_point_matches_query_center(bidx)) {
-                        if (visited.insert(bidx).second) {
-                            auto distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
-                            full_retset.push_back(Neighbor(bidx, distance));
+                        const bool was_visited = visited.find(bidx) != visited.end();
+                        float distance = 0.0f;
+                        if (!was_visited || extra_args.block_points_distance_threshold_multiplier > 0.0f)
+                            distance = timed_full_vector_distance((const T *)block, (uint32_t)this->_data_dim);
+                        if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
+                        {
+                            if (stats) stats->block_neighbor_entries_pruned += nns;
                         }
-                        const uint32_t* nntemp = (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
-                        // Update discovery in the original point order so exact
-                        // candidate selection is unchanged, and scan only rows
-                        // whose distances can actually enter the queue.
-                        for (uint32_t m = 0; m < nns; ++m)
-                            if (visited.insert(nntemp[m]).second)
-                                block_neighbor_ids.push_back(nntemp[m]);
+                        else
+                        {
+                            if (!was_visited)
+                            {
+                                visited.insert(bidx);
+                                full_retset.emplace_back(bidx, distance);
+                            }
+                            const uint32_t* nntemp =
+                                (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t));
+                            // Update discovery in the original point order so exact
+                            // candidate selection is unchanged, and scan only rows
+                            // whose distances can actually enter the queue.
+                            for (uint32_t m = 0; m < nns; ++m)
+                                if (visited.insert(nntemp[m]).second)
+                                    block_neighbor_ids.push_back(nntemp[m]);
+                        }
                     }
 
                 }
