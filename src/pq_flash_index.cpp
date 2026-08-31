@@ -2119,7 +2119,7 @@ void PQFlashIndex<T, CT, LabelT>::init_search_starters(SSDQueryScratch<T>* query
     const T *aligned_query = query_scratch->aligned_query_T();
     float *dist_scratch = pq_query_scratch->aligned_dist_scratch;
     NeighborPriorityQueue &retset = query_scratch->retset;
-    tsl::robin_set<uint64_t> &visited = query_scratch->visited;
+    auto &visited = query_scratch->visited;
 
 
 
@@ -2703,11 +2703,13 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     NeighborPriorityQueue &full_starters = scratch->full_starters_queue;
     std::vector<Neighbor> &full_retset = scratch->full_retset;
     auto &visited = scratch->visited;
+    if (extra_args.calc_dist_from_block_points)
+        visited.reserve(5 * l_search * _max_degree);
     // `visited` tracks discovery/queue insertion, not neighborhood expansion.
     // Keep those states separate so block traversal also expands points that
     // were discovered before their containing block completed.
-    tsl::robin_set<uint64_t> expanded_neighborhoods;
-    if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.reserve(3*l_search);
+    boost::unordered_flat_set<uint32_t> expanded_neighborhoods;
+    if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.reserve(3 * l_search);
     float *dist_scratch = scratch->pq_scratch()->aligned_dist_scratch;
     T *aligned_query = scratch->aligned_query_T();
     T *data_buf = scratch->coord_scratch;
@@ -2735,6 +2737,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         if (stats) stats->full_vector_distance_us += static_cast<float>(timer.elapsed());
         return distance;
     };
+    std::vector<Neighbor> neighbor_batch;
+    neighbor_batch.reserve(_max_degree);
     auto process_approximate_neighborhood = [&](const uint32_t *neighbors, uint32_t count)
     {
         Timer timer;
@@ -2744,12 +2748,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             stats->distance_compute_us += static_cast<float>(timer.elapsed());
             stats->n_cmps += count;
         }
+        neighbor_batch.clear();
         for (uint32_t i = 0; i < count; ++i)
         {
             const uint32_t neighbor = neighbors[i];
             if (visited.insert(neighbor).second && _dummy_pts.find(neighbor) == _dummy_pts.end())
-                retset.insert(Neighbor(neighbor, dist_scratch[i]));
+                neighbor_batch.emplace_back(neighbor, dist_scratch[i]);
         }
+        retset.insert_batch(neighbor_batch);
         if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
     };
 
@@ -3110,8 +3116,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                 stats->n_cmps += static_cast<uint32_t>(block_neighbors.size());
                 stats->distance_compute_us += static_cast<float>(timer.elapsed());
             }
+            neighbor_batch.clear();
+            neighbor_batch.reserve(block_neighbors.size());
             for (size_t i = 0; i < block_neighbors.size(); ++i)
-                retset.insert(Neighbor(block_neighbors[i], block_distances[i]));
+                neighbor_batch.emplace_back(block_neighbors[i], block_distances[i]);
+            retset.insert_batch(neighbor_batch);
             if (stats) stats->cpu_us += static_cast<float>(timer.elapsed());
         }
         for (const BlockExpansion &expansion : expansions)
@@ -3228,7 +3237,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
 
     auto ctx = req_data->ctx;
-    tsl::robin_set<uint64_t> &visited = query_scratch->visited;
+    auto &visited = query_scratch->visited;
+    if (extra_args.calc_dist_from_block_points)
+        visited.reserve(5 * l_search * _max_degree);
     NeighborPriorityQueue &retset = query_scratch->retset;
     retset.reserve(l_search);
     NeighborPriorityQueue& full_starters_queue = query_scratch->full_starters_queue;
@@ -3297,6 +3308,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     frontier_read_reqs.reserve(2 * beam_width);
     std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
     cached_nhoods.reserve(2 * beam_width);
+    std::vector<Neighbor> neighbor_batch;
+    neighbor_batch.reserve(_max_degree);
 
     while ((full_starters_queue.has_unexpanded_node() or retset.has_unexpanded_node()) && num_ios < io_limit)
     {
@@ -3413,6 +3426,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             }
 
             // process prefetched nhood
+            neighbor_batch.clear();
             for (uint64_t m = 0; m < nnbrs; ++m)
             {
                 uint32_t id = node_nbrs[m];
@@ -3425,11 +3439,10 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                         (!_use_universal_label || !point_has_label(id, _universal_filter_label)))
                         continue;
                     cmps++;
-                    float dist = dist_scratch[m];
-                    Neighbor nn(id, dist);
-                    retset.insert(nn);
+                    neighbor_batch.emplace_back(id, dist_scratch[m]);
                 }
             }
+            retset.insert_batch(neighbor_batch);
         }
 #ifdef USE_BING_INFRA
         // process each frontier nhood - compute distances to unvisited nodes
@@ -3520,8 +3533,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 std::vector<float> block_distances(block_neighbor_ids.size());
                 timed_compute_block_dists(block_neighbor_ids.data(), block_neighbor_ids.size(),
                                           block_distances.data());
+                neighbor_batch.clear();
+                neighbor_batch.reserve(block_neighbor_ids.size());
                 for (size_t i = 0; i < block_neighbor_ids.size(); ++i)
-                    retset.insert(Neighbor(block_neighbor_ids[i], block_distances[i]));
+                    neighbor_batch.emplace_back(block_neighbor_ids[i], block_distances[i]);
+                retset.insert_batch(neighbor_batch);
                 if (stats != nullptr) {
                     stats->n_cmps += static_cast<uint32_t>(block_neighbor_ids.size());
                     stats->cpu_us += (float)cpu_timer.elapsed();
@@ -3564,6 +3580,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
             cpu_timer.reset();
             // process prefetch-ed nhood
+            neighbor_batch.clear();
             for (uint64_t m = 0; m < nnbrs; ++m)
             {
                 uint32_t id = node_nbrs[m];
@@ -3576,16 +3593,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                         (!_use_universal_label || !point_has_label(id, _universal_filter_label)))
                         continue;
                     cmps++;
-                    float dist = dist_scratch[m];
                     if (stats != nullptr)
                     {
                         stats->n_cmps++;
                     }
-
-                    Neighbor nn(id, dist);
-                    retset.insert(nn);
+                    neighbor_batch.emplace_back(id, dist_scratch[m]);
                 }
             }
+            retset.insert_batch(neighbor_batch);
 
             if (stats != nullptr)
             {

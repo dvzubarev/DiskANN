@@ -3,7 +3,9 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstring>
 #include <mutex>
 #include <vector>
 #include "utils.h"
@@ -54,7 +56,7 @@ class NeighborPriorityQueue
     // next item will be set to the lowest index of an uncheck item
     void insert(const Neighbor &nbr)
     {
-        if (_size == _capacity && _data[_size - 1] < nbr)
+        if (_capacity == 0 || (_size == _capacity && _data[_size - 1] < nbr))
         {
             return;
         }
@@ -93,6 +95,37 @@ class NeighborPriorityQueue
         }
     }
 
+    // Inserts a set of distinct, previously unseen neighbors with one sort and
+    // one linear merge. Search discovery sets satisfy those preconditions.
+    // This avoids one memmove of the ordered queue per discovered neighbor.
+    void insert_batch(std::vector<Neighbor> &neighbors)
+    {
+        if (neighbors.empty() || _capacity == 0)
+            return;
+
+        std::sort(neighbors.begin(), neighbors.end());
+        if (_merge_data.size() < _capacity + 1)
+            _merge_data.resize(_capacity + 1);
+
+        size_t old_index = 0;
+        size_t new_index = 0;
+        size_t merged_size = 0;
+        while (merged_size < _capacity && (old_index < _size || new_index < neighbors.size()))
+        {
+            if (new_index < neighbors.size() &&
+                (old_index == _size || neighbors[new_index] < _data[old_index]))
+                _merge_data[merged_size++] = neighbors[new_index++];
+            else
+                _merge_data[merged_size++] = _data[old_index++];
+        }
+
+        _data.swap(_merge_data);
+        _size = merged_size;
+        _cur = 0;
+        while (_cur < _size && _data[_cur].expanded)
+            ++_cur;
+    }
+
     Neighbor closest_unexpanded()
     {
         _data[_cur].expanded = true;
@@ -125,6 +158,10 @@ class NeighborPriorityQueue
         {
             _data.resize(capacity + 1);
         }
+        if (capacity + 1 > _merge_data.size())
+        {
+            _merge_data.resize(capacity + 1);
+        }
         _capacity = capacity;
     }
 
@@ -147,6 +184,7 @@ class NeighborPriorityQueue
   private:
     size_t _size, _capacity, _cur;
     std::vector<Neighbor> _data;
+    std::vector<Neighbor> _merge_data;
 };
 
 } // namespace diskann

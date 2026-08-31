@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <faiss/IndexFlatCodes.h>
+#include <boost/unordered/unordered_flat_set.hpp>
 #include "boost_dynamic_bitset_fwd.h"
 // #include "boost/dynamic_bitset.hpp"
 #include "tsl/robin_set.h"
@@ -178,7 +179,7 @@ template <typename T> class SSDQueryScratch : public AbstractScratch<T>
     char *sector_scratch = nullptr; // MUST BE AT LEAST [MAX_N_SECTOR_READS * SECTOR_LEN]
     size_t sector_idx = 0;          // index of next [SECTOR_LEN] scratch to use
 
-    tsl::robin_set<size_t> visited;
+    boost::unordered_flat_set<uint32_t> visited;
     NeighborPriorityQueue retset;
     NeighborPriorityQueue full_starters_queue;
     std::vector<Neighbor> full_retset;

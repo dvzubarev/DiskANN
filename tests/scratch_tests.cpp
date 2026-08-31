@@ -18,6 +18,40 @@
 
 BOOST_AUTO_TEST_SUITE(ScratchCacheTests)
 
+BOOST_AUTO_TEST_CASE(neighbor_queue_batch_insert_matches_individual_inserts)
+{
+    diskann::NeighborPriorityQueue individual(6);
+    diskann::NeighborPriorityQueue batched(6);
+    for (const diskann::Neighbor neighbor : {diskann::Neighbor(1, 1.0f), diskann::Neighbor(3, 3.0f),
+                                             diskann::Neighbor(5, 5.0f)})
+    {
+        individual.insert(neighbor);
+        batched.insert(neighbor);
+    }
+    BOOST_TEST(individual.closest_unexpanded().id == batched.closest_unexpanded().id);
+
+    std::vector<diskann::Neighbor> neighbors = {
+        diskann::Neighbor(2, 2.0f), diskann::Neighbor(4, 4.0f),
+        diskann::Neighbor(6, 6.0f), diskann::Neighbor(7, 7.0f)};
+    for (const auto &neighbor : neighbors)
+        individual.insert(neighbor);
+    batched.insert_batch(neighbors);
+
+    BOOST_REQUIRE_EQUAL(individual.size(), batched.size());
+    for (size_t i = 0; i < individual.size(); ++i)
+    {
+        BOOST_TEST(individual[i].id == batched[i].id);
+        BOOST_TEST(individual[i].distance == batched[i].distance);
+        BOOST_TEST(individual[i].expanded == batched[i].expanded);
+    }
+    while (individual.has_unexpanded_node())
+    {
+        BOOST_REQUIRE(batched.has_unexpanded_node());
+        BOOST_TEST(individual.closest_unexpanded().id == batched.closest_unexpanded().id);
+    }
+    BOOST_TEST(!batched.has_unexpanded_node());
+}
+
 BOOST_AUTO_TEST_CASE(vector_io_arena_grows_without_moving_live_buffers_and_reuses_slots)
 {
     diskann::SSDQueryScratch<float> scratch(32, 64);
