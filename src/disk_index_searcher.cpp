@@ -1228,6 +1228,16 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
         calc_recall_ = true;
     }
 
+    // Apply the limit after validating the complete query, compressed-query,
+    // and ground-truth files above. All search paths use query_num_, so this
+    // restricts the benchmark to the first requested queries.
+    if (opts_.query_num != 0 && opts_.query_num < query_num_)
+    {
+        diskann::cout << "Limiting benchmark to " << opts_.query_num << " of " << query_num_ << " queries"
+                      << std::endl;
+        query_num_ = opts_.query_num;
+    }
+
     // --- create reader + load flash index -------------------------------
     reader_ = create_reader(opts_.use_os_page_cache);
     flash_index_ = std::make_unique<diskann::PQFlashIndex<T, CT, LabelT>>(reader_, metric);

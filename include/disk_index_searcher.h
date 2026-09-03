@@ -55,6 +55,8 @@ struct search_disk_extra_opts
 {
     uint32_t runs_cnt = 1;
     std::string runs_aggregate_strategy = "avg";
+    // Maximum number of queries to benchmark; zero uses the entire query file.
+    uint32_t query_num = 0;
 
     // Optional steady-state warm-up. A deterministic strided subset is
     // repeated until both the duration and query-count requirements are met.

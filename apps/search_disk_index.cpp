@@ -835,6 +835,8 @@ int main(int argc, char **argv)
                                        "QPS is always pooled as total queries / total elapsed time over selected runs. "
                                        "Possible values: avg - use all runs; drop_minmax_avg_rest - drop runs with min/max QPS; "
                                        "min - select the run with minimal QPS.");
+        optional_configs.add_options()("query_num", po::value<uint32_t>(&extra_opts.query_num)->default_value(extra_opts.query_num),
+                                       "Maximum number of queries to issue during the benchmark (0 uses all queries).");
         optional_configs.add_options()("warmup", po::bool_switch(&extra_opts.warmup)->default_value(false),
                                        "Warm up a deterministic strided query subset before measured runs.");
         optional_configs.add_options()("zfs_metadata_warmup", po::bool_switch(&extra_opts.zfs_metadata_warmup)->default_value(false),
