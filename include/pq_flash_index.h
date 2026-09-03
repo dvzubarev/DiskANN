@@ -19,6 +19,7 @@
 #include "in_mem_graph_store.h"
 #include "index_artifacts.h"
 #include "separate_disk_layout.h"
+#include "disk_vector_codec.h"
 #include "faiss/IndexFlatCodes.h"
 
 #include <span>
@@ -272,8 +273,14 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     // returns region of `node_buf` containing [NNBRS][NBR_ID(uint32_t)]
     DISKANN_DLLEXPORT uint32_t *offset_to_node_nhood(char *node_buf);
 
-    // returns region of `node_buf` containing [COORD(T)]
+    // returns the opaque vector payload at the start of `node_buf`
     DISKANN_DLLEXPORT T *offset_to_node_coords(char *node_buf);
+
+    // Compute the reranking distance for one disk payload. Faiss disk codecs
+    // use their native external-code distance computer; old layouts contain
+    // raw vectors and retain the ordinary distance path.
+    float distance_to_disk_payload(const uint8_t *payload, const T *query,
+                                   disk_vector_distance_t *codec_distance);
 
     // index info for multi-node sectors
     // nhood of node `i` is in sector: [i / nnodes_per_sector]
@@ -325,7 +332,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     uint64_t _frozen_location = 0;
     uint64_t _data_dim = 0;
     uint64_t _aligned_dim = 0;
-    uint64_t _disk_bytes_per_point = 0; // Number of bytes
+    uint64_t _disk_bytes_per_point = 0; // Number of opaque payload bytes
+    disk_vector_storage_kind _disk_vector_storage = disk_vector_storage_kind::raw;
+    std::unique_ptr<disk_vector_codec_t> _disk_vector_codec;
 
     std::string _disk_index_file;
     // Artifact routing captured at load() time so that medoids / centroids /
@@ -373,10 +382,6 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     std::unique_ptr<Distance<CT>> _compressed_dist_cmp;
 
     // for very large datasets: we use PQ even for the disk resident index
-    bool _use_disk_index_pq = false;
-    uint64_t _disk_pq_n_chunks = 0;
-    FixedChunkPQTable _disk_pq_table;
-
     // medoid/start info
 
     // graph has one entry point by default,
@@ -393,9 +398,10 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     unsigned *_nhood_cache_buf = nullptr;
     tsl::robin_map<uint32_t, std::pair<uint32_t, uint32_t *>> _nhood_cache;
 
-    // coord_cache; The T* in coord_cache are offsets into coord_cache_buf
-    T *_coord_cache_buf = nullptr;
-    tsl::robin_map<uint32_t, T *> _coord_cache;
+    // Disk payload cache. Payloads are bytes because compressed Faiss codes
+    // must never be interpreted as T coordinates.
+    uint8_t *_disk_payload_cache_buf = nullptr;
+    tsl::robin_map<uint32_t, uint8_t *> _disk_payload_cache;
 
     // thread-specific scratch
     ConcurrentQueue<SSDThreadData<T, CT> *> _thread_data;

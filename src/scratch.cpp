@@ -17,17 +17,20 @@ cache_t<T>::cache_t(size_t dim, uint32_t degree)
     : max_sz_(0), cached_(0), dim_(dim), degree_(degree)
 {}
 
-template <typename T> void cache_t<T>::resize(size_t max_sz, bool cache_coordinates)
+template <typename T> void cache_t<T>::resize(size_t max_sz, bool cache_coordinates, size_t payload_bytes)
 {
     clear();
     max_sz_ = max_sz;
+    payload_bytes_ = payload_bytes;
     nhood_cache_buf_.resize(max_sz_ * degree_);
-    coord_cache_buf_.resize(cache_coordinates ? max_sz_ * dim_ : 0);
+    coord_cache_buf_.resize(cache_coordinates && payload_bytes == 0 ? max_sz_ * dim_ : 0);
+    payload_cache_buf_.resize(cache_coordinates && payload_bytes != 0 ? max_sz_ * payload_bytes : 0);
 }
 
 template <typename T>
 void cache_t<T>::clear(){
     coord_cache_.clear();
+    payload_cache_.clear();
     nhood_cache_.clear();
     cached_ = 0;
 }
@@ -50,6 +53,23 @@ bool cache_t<T>::insert(uint32_t idx, const T* coord, uint32_t coord_dim, const 
     ++cached_;
     return true;
 }
+template <typename T>
+bool cache_t<T>::insert_payload(uint32_t idx, const uint8_t *payload, size_t payload_bytes,
+                                const uint32_t *nns, uint32_t nns_num)
+{
+    if (cached_ >= max_sz_ || payload_bytes != payload_bytes_ || nns_num > degree_ ||
+        payload_cache_buf_.empty() || payload_cache_.find(idx) != payload_cache_.end())
+        return false;
+    uint8_t *pb = payload_cache_buf_.data() + cached_ * payload_bytes_;
+    std::memcpy(pb, payload, payload_bytes_);
+    uint32_t *nb = nhood_cache_buf_.data() + cached_ * degree_;
+    std::memcpy(nb, nns, nns_num * sizeof(uint32_t));
+    payload_cache_.insert(std::pair(idx, pb));
+    nhood_cache_.insert(std::pair(idx, std::pair(nns_num, nb)));
+    ++cached_;
+    return true;
+}
+
 template <typename T>
 bool cache_t<T>::insert_nhood(uint32_t idx, const uint32_t *nns, uint32_t nns_num)
 {

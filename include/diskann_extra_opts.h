@@ -23,9 +23,12 @@ enum DiskannBuildWorkMode : uint32_t
     WM_PARTITION_MERGE = 256,
     WM_ASSIGN_POINTS_TO_BLOCKS = 512,
     WM_ASSIGN_BASE_POINTS_TO_CENTERS = 1024,
+    WM_TRAIN_DISK_CODEC = 2048,
+    WM_ENCODE_DISK_BASE = 4096,
 };
 inline bool work_mode_contain_training(DiskannBuildWorkMode wm){
-    return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS;
+    return wm & DiskannBuildWorkMode::WM_TRAIN_CODEC || wm & DiskannBuildWorkMode::WM_TRAIN_STARTERS ||
+           wm & DiskannBuildWorkMode::WM_TRAIN_DISK_CODEC;
 }
 inline bool work_mode_is_partitioned(DiskannBuildWorkMode wm){
     return wm & DiskannBuildWorkMode::WM_PARTITION_INIT ||
@@ -42,8 +45,17 @@ enum class partition_shard_data_reader_t : uint8_t
 struct disk_builder_extra_opts_t{
 
     std::string faiss_index;
+    // Independent standalone Faiss codec for disk-resident reranking vectors.
+    // Empty keeps the raw-vector layout.
+    std::string disk_vector_faiss_index;
     //If 0 use up to MAX_PQ_TRAINING_SET_SIZE points
     size_t trainset_size = 0;
+    // Independent sample size for the disk-vector codec. Zero selects up to
+    // MAX_PQ_TRAINING_SET_SIZE points.
+    size_t disk_vector_trainset_size = 0;
+    // Maximum temporary typed + float + encoded memory used by disk-vector
+    // streaming encoding. Zero selects the conservative 512 MiB default.
+    size_t disk_vector_encode_batch_bytes = 2048ULL * 1024 * 1024;
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;

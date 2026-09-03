@@ -17,7 +17,7 @@ else()
         pq_flash_index.cpp scratch.cpp logger.cpp utils.cpp filter_utils.cpp index_factory.cpp abstract_index.cpp pq_l2_distance.cpp pq_data_store.cpp
         defaults.cpp mem_utils.cpp
         local_storage_backend.cpp s3_storage_backend.cpp storage_backend_common.cpp
-        fbin_file.cpp faiss_mcq.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_centers.cpp assign_to_blocks.cpp
+        fbin_file.cpp faiss_mcq.cpp disk_vector_codec.cpp starters_utils.cpp faiss_graph_builders.cpp faiss_gpu_utils.cpp assign_centers.cpp assign_to_blocks.cpp
         disk_index_searcher.cpp index_artifacts.cpp separate_disk_layout.cpp
         layout_vector_reader.cpp worker_io_context.cpp rq_gpu_distance.cu)
 

@@ -397,7 +397,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
             print_variation(Lvec[level], "PQ comparisons/query", v.distance_comparisons_per_query);
             print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
-            print_variation(Lvec[level], "Full-vector dist (ms)", v.full_vector_distance_work_us, 1000.0);
+            print_variation(Lvec[level], "Disk rerank dist (ms)", v.full_vector_distance_work_us, 1000.0);
             print_variation(Lvec[level], "Other work(ms)", v.other_work_us, 1000.0);
             print_variation(Lvec[level], "Logical KiB/query", v.logical_read_kib_per_query);
             print_variation(Lvec[level], "Process CPU (s)", v.process_cpu_seconds);
@@ -444,7 +444,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                   << std::setw(15) << "PQ distance s" << std::setw(10) << "PQ dist %"
                   << std::setw(16) << "PQ cmps/q" << std::setw(18) << "Block nbrs cut/q"
                   << std::setw(15) << "Graph IO s" << std::setw(11) << "Graph IO %"
-                  << std::setw(16) << "Full-vector s" << std::setw(11) << "Fullvec %"
+                  << std::setw(16) << "Disk rerank s" << std::setw(11) << "Rerank %"
                   << std::setw(12) << "Other s" << std::setw(10) << "Other %"
                   << std::setw(16) << "Work/run wall" << std::endl;
     for (size_t level = 0; level < Lvec.size(); ++level)
@@ -796,7 +796,7 @@ int main(int argc, char **argv)
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
-                                       "Artifacts: train_codec, encode_base, create_disc_layout, "
+                                       "Artifacts: train_codec, encode_base, train_disk_codec, encode_disk_base, create_disc_layout, "
                                        "assign_points_to_blocks, train_starters, assign_starters. "
                                        "When omitted, the artifact is read from --index_path_prefix.");
         required_configs.add_options()("result_path", po::value<std::string>(&result_path_prefix)->required(),
@@ -879,7 +879,7 @@ int main(int argc, char **argv)
         optional_configs.add_options()("block_points_distance_threshold_multiplier",
                                        po::value<float>(&extra_opts.block_points_distance_threshold_multiplier)
                                            ->default_value(extra_opts.block_points_distance_threshold_multiplier),
-                                       "Expand a co-located block point only when its exact distance is at most "
+                                       "Expand a co-located block point only when its disk-reranking distance is at most "
                                        "this multiplier times a current retset distance. Zero disables filtering.");
         optional_configs.add_options()("block_points_distance_threshold_quantile",
                                        po::value<float>(&extra_opts.block_points_distance_threshold_quantile)

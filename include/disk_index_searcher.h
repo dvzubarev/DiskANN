@@ -83,7 +83,7 @@ struct search_disk_extra_opts
     // to enable the filter.
     uint32_t block_points_query_centers_topk = 0;
     uint32_t block_points_base_centers_topk = 0;
-    // Skip a co-located block point when its exact distance exceeds
+    // Skip a co-located block point when its disk-reranking distance exceeds
     // multiplier * the selected retset distance. Zero disables this filter.
     float block_points_distance_threshold_multiplier = 0.0f;
     // Quantile in the current L-sized retset used as the distance threshold;

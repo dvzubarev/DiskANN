@@ -9,20 +9,29 @@
 #include <limits>
 #include <ostream>
 #include <stdexcept>
+#include <vector>
 
 namespace diskann
 {
 namespace
 {
-constexpr size_t FIELD_COUNT = 25;
+constexpr size_t VERSION_1_FIELD_COUNT = 25;
+constexpr size_t VERSION_2_FIELD_COUNT = 27;
 
-std::array<uint64_t, FIELD_COUNT> fields(const SeparateDiskLayoutMetadata &m)
+std::vector<uint64_t> fields(const SeparateDiskLayoutMetadata &m)
 {
-    return {m.magic, m.version, m.layout_kind, m.build_id, m.graph_block_size, m.vector_block_size, m.point_count,
-            m.data_dim, m.element_type, m.element_width, m.medoid, m.frozen_point_count, m.frozen_location,
-            m.graph_record_bytes, m.max_degree, m.graph_nodes_per_block, m.vector_bytes, m.vectors_per_block,
-            m.blocks_per_vector, m.physical_order, m.mapping_version, m.graph_file_size, m.vector_file_size,
-            m.external_reorder_data, 0};
+    std::vector<uint64_t> values = {
+        m.magic, m.version, m.layout_kind, m.build_id, m.graph_block_size, m.vector_block_size, m.point_count,
+        m.data_dim, m.element_type, m.element_width, m.medoid, m.frozen_point_count, m.frozen_location,
+        m.graph_record_bytes, m.max_degree, m.graph_nodes_per_block, m.vector_bytes, m.vectors_per_block,
+        m.blocks_per_vector, m.physical_order, m.mapping_version, m.graph_file_size, m.vector_file_size,
+        m.external_reorder_data, 0};
+    if (m.version >= 2)
+    {
+        values.push_back(m.vector_storage);
+        values.push_back(m.codec_identity);
+    }
+    return values;
 }
 
 bool power_of_two(uint64_t n) { return n != 0 && (n & (n - 1)) == 0; }
@@ -60,6 +69,8 @@ bool is_separate_disk_layout(std::istream &reader)
 
 void write_separate_disk_layout_metadata(std::ostream &writer, const SeparateDiskLayoutMetadata &metadata)
 {
+    if (metadata.version != 1 && metadata.version != SEPARATE_DISK_LAYOUT_VERSION)
+        invalid("cannot write unsupported version");
     const auto values = fields(metadata);
     writer.write(reinterpret_cast<const char *>(values.data()), values.size() * sizeof(uint64_t));
     if (!writer)
@@ -68,10 +79,21 @@ void write_separate_disk_layout_metadata(std::ostream &writer, const SeparateDis
 
 SeparateDiskLayoutMetadata read_separate_disk_layout_metadata(std::istream &reader)
 {
-    std::array<uint64_t, FIELD_COUNT> v{};
-    reader.read(reinterpret_cast<char *>(v.data()), v.size() * sizeof(uint64_t));
+    std::array<uint64_t, 2> prefix{};
+    reader.read(reinterpret_cast<char *>(prefix.data()), prefix.size() * sizeof(uint64_t));
     if (!reader)
         invalid("truncated metadata");
+    if (prefix[0] != SEPARATE_DISK_LAYOUT_MAGIC || (prefix[1] != 1 && prefix[1] != SEPARATE_DISK_LAYOUT_VERSION))
+        invalid("unsupported magic or version");
+
+    const size_t field_count = prefix[1] == 1 ? VERSION_1_FIELD_COUNT : VERSION_2_FIELD_COUNT;
+    std::vector<uint64_t> v(field_count);
+    v[0] = prefix[0];
+    v[1] = prefix[1];
+    reader.read(reinterpret_cast<char *>(v.data() + 2), (field_count - 2) * sizeof(uint64_t));
+    if (!reader)
+        invalid("truncated metadata");
+
     SeparateDiskLayoutMetadata m;
     size_t i = 0;
     m.magic = v[i++]; m.version = v[i++]; m.layout_kind = v[i++]; m.build_id = v[i++];
@@ -81,6 +103,16 @@ SeparateDiskLayoutMetadata read_separate_disk_layout_metadata(std::istream &read
     m.graph_nodes_per_block = v[i++]; m.vector_bytes = v[i++]; m.vectors_per_block = v[i++];
     m.blocks_per_vector = v[i++]; m.physical_order = v[i++]; m.mapping_version = v[i++];
     m.graph_file_size = v[i++]; m.vector_file_size = v[i++]; m.external_reorder_data = v[i++];
+    ++i; // reserved
+    if (m.version >= 2)
+    {
+        m.vector_storage = v[i++];
+        m.codec_identity = v[i++];
+    }
+    else
+    {
+        m.vector_storage = static_cast<uint64_t>(SeparateVectorStorage::raw);
+    }
     return m;
 }
 
@@ -88,7 +120,8 @@ void validate_separate_disk_layout_metadata(const SeparateDiskLayoutMetadata &m,
                                             uint64_t actual_vector_size, uint64_t expected_points,
                                             uint64_t expected_dim, uint64_t expected_element_width)
 {
-    if (m.magic != SEPARATE_DISK_LAYOUT_MAGIC || m.version != SEPARATE_DISK_LAYOUT_VERSION || m.layout_kind != 1)
+    if (m.magic != SEPARATE_DISK_LAYOUT_MAGIC || (m.version != 1 && m.version != SEPARATE_DISK_LAYOUT_VERSION) ||
+        m.layout_kind != 1)
         invalid("unsupported magic, version, or layout kind");
     if (!power_of_two(m.graph_block_size) || !power_of_two(m.vector_block_size) || m.graph_block_size < 4096 ||
         m.vector_block_size < 4096)
@@ -100,9 +133,15 @@ void validate_separate_disk_layout_metadata(const SeparateDiskLayoutMetadata &m,
     if (m.graph_record_bytes != (m.max_degree + 1) * sizeof(uint32_t) || m.graph_record_bytes == 0 ||
         m.graph_record_bytes > m.graph_block_size || m.graph_nodes_per_block != m.graph_block_size / m.graph_record_bytes)
         invalid("inconsistent graph packing");
-    if (m.element_width == 0 || m.data_dim > std::numeric_limits<uint64_t>::max() / m.element_width ||
-        m.vector_bytes != m.data_dim * m.element_width || m.vector_bytes == 0)
-        invalid("inconsistent vector byte length");
+    if (m.vector_bytes == 0)
+        invalid("zero vector payload length");
+    const auto storage = static_cast<SeparateVectorStorage>(m.vector_storage);
+    if (storage != SeparateVectorStorage::raw && storage != SeparateVectorStorage::faiss_flat_code)
+        invalid("unknown vector storage kind");
+    if (storage == SeparateVectorStorage::raw &&
+        (m.element_width == 0 || m.data_dim > std::numeric_limits<uint64_t>::max() / m.element_width ||
+         m.vector_bytes != m.data_dim * m.element_width))
+        invalid("inconsistent raw vector byte length");
     if ((m.vector_bytes <= m.vector_block_size &&
          (m.vectors_per_block != m.vector_block_size / m.vector_bytes || m.blocks_per_vector != 0)) ||
         (m.vector_bytes > m.vector_block_size &&

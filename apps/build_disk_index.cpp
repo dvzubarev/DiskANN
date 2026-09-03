@@ -51,7 +51,7 @@ int main(int argc, char **argv)
         required_configs.add_options()("input_prefix", po::value<std::vector<std::string>>(&input_prefix_args)->multitoken(),
                                        "Override the prefix used to read a specific artifact produced by an "
                                        "earlier build step. Repeatable, format: <artifact=prefix>. "
-                                       "Artifacts: train_codec, encode_base, build_graph, create_disc_layout, "
+                                       "Artifacts: train_codec, encode_base, train_disk_codec, encode_disk_base, build_graph, create_disc_layout, "
                                        "assign_points_to_blocks, assign_base_points_to_centers, train_starters, "
                                        "assign_starters, partition_init, partition_build_index, partition_merge. "
                                        "Use partition_build_index<N> to route an individual shard index. "
@@ -69,6 +69,18 @@ int main(int argc, char **argv)
         optional_configs.add_options()("faiss_index",
                                        po::value<std::string>(&extra_opts.faiss_index),
                                        "Faiss index factory string");
+        optional_configs.add_options()("disk_vector_faiss_index",
+                                       po::value<std::string>(&extra_opts.disk_vector_faiss_index)
+                                           ->default_value(extra_opts.disk_vector_faiss_index),
+                                       "Standalone Faiss factory for compressed disk reranking vectors (SQ, RaBitQ, or EDEN)");
+        optional_configs.add_options()("disk_vector_trainset_size",
+                                       po::value<size_t>(&extra_opts.disk_vector_trainset_size)
+                                           ->default_value(extra_opts.disk_vector_trainset_size),
+                                       "Independent training sample count for the disk-vector codec; zero selects up to the project limit");
+        optional_configs.add_options()("disk_vector_encode_batch_bytes",
+                                       po::value<size_t>(&extra_opts.disk_vector_encode_batch_bytes)
+                                           ->default_value(extra_opts.disk_vector_encode_batch_bytes),
+                                       "Maximum temporary bytes used by disk-vector encoding batches");
         optional_configs.add_options()("trainset_size",
                                        po::value<size_t>(&extra_opts.trainset_size)->default_value(extra_opts.trainset_size),
                                        "Use this number of points when training PQ/RQ quantization."
@@ -263,8 +275,8 @@ int main(int argc, char **argv)
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
 
-        optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout"),
-                                       "Comma separated list of modes (train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout)");
+        optional_configs.add_options()("work_mode", po::value<std::string>(&work_mode_str)->default_value("train_codec,train_disk_codec,train_starters,assign_base_points_to_centers,encode_base,encode_disk_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout"),
+                                       "Comma separated list of modes (train_codec,train_disk_codec,train_starters,assign_base_points_to_centers,encode_base,encode_disk_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout)");
         optional_configs.add_options()("generate_sample_from_base", po::bool_switch()->default_value(false),
                                        "One use of a sample is to warmup caches at the search time.");
 
@@ -360,7 +372,7 @@ int main(int argc, char **argv)
         if (vm["starters_diversify"].as<bool>())
             extra_opts.starters_diversify = true;
 
-        // "train_codec,train_starters,assign_base_points_to_centers,encode_base,build_graph,assign_starters,assign_points_to_blocks,create_disc_layout";
+        // Parse the independently routable build stages.
         using std::operator""sv;
         using wm_t = diskann::DiskannBuildWorkMode;
         for(auto m : std::views::split(work_mode_str, ',')){
@@ -370,6 +382,10 @@ int main(int argc, char **argv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_TRAIN_STARTERS);
             else if(std::string_view(m) == "encode_base"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ENCODE_BASE);
+            else if(std::string_view(m) == "train_disk_codec"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_TRAIN_DISK_CODEC);
+            else if(std::string_view(m) == "encode_disk_base"sv)
+                extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_ENCODE_DISK_BASE);
             else if(std::string_view(m) == "build_graph"sv)
                 extra_opts.work_mode = wm_t(extra_opts.work_mode | wm_t::WM_BUILD_GRAPH);
             else if(std::string_view(m) == "assign_starters"sv)
@@ -411,29 +427,21 @@ int main(int argc, char **argv)
         return -1;
     }
 
-    if (extra_opts.separate_graph_vector_data &&
-        (append_reorder_data || disk_PQ != 0 || use_filters))
+    if (disk_PQ != 0)
     {
-        std::cerr << "--separate_graph_vector_data requires unfiltered search, PQ_disk_bytes=0, and no appended reorder data" << std::endl;
+        std::cerr << "PQ_disk_bytes is no longer supported for new index construction; use --disk_vector_faiss_index" << std::endl;
+        return -1;
+    }
+    if (append_reorder_data)
+    {
+        std::cerr << "--append_reorder_data belongs to the removed disk-PQ build path; use --disk_vector_faiss_index without reorder data" << std::endl;
         return -1;
     }
 
-    if (append_reorder_data)
+    if (extra_opts.separate_graph_vector_data && use_filters)
     {
-        if (disk_PQ == 0)
-        {
-            std::cout << "Error: It is not necessary to append data for reordering "
-                         "when vectors are not compressed on disk."
-                      << std::endl;
-            return -1;
-        }
-        if (data_type != std::string("float"))
-        {
-            std::cout << "Error: Appending data for reordering currently only "
-                         "supported for float data type."
-                      << std::endl;
-            return -1;
-        }
+        std::cerr << "--separate_graph_vector_data requires unfiltered search" << std::endl;
+        return -1;
     }
 
     diskann::defaults::init_block_size(extra_opts.block_size);

@@ -50,7 +50,7 @@ PQFlashIndex<T, CT, LabelT>::PQFlashIndex(std::shared_ptr<AlignedFileReader> &fi
     diskann::Metric metric_to_invoke = m;
     if (m == diskann::Metric::COSINE || m == diskann::Metric::INNER_PRODUCT)
     {
-        if (std::is_floating_point<T>::value)
+        if (std::is_floating_point<T>::value || std::is_same_v<T, diskann::float16_t>)
         {
             diskann::cout << "Since data is floating point, we assume that it has been appropriately pre-processed "
                              "(normalization for cosine, and convert-to-l2 by adding extra dimension for MIPS). So we "
@@ -86,7 +86,7 @@ template <typename T, typename CT, typename LabelT> PQFlashIndex<T, CT, LabelT>:
     if (_nhood_cache_buf != nullptr)
     {
         delete[] _nhood_cache_buf;
-        diskann::aligned_free(_coord_cache_buf);
+        diskann::aligned_free(_disk_payload_cache_buf);
     }
 
     if (_load_flag)
@@ -148,7 +148,22 @@ template <typename T, typename CT, typename LabelT> inline uint32_t *PQFlashInde
 
 template <typename T, typename CT, typename LabelT> inline T *PQFlashIndex<T, CT, LabelT>::offset_to_node_coords(char *node_buf)
 {
-    return (T *)(node_buf);
+    return reinterpret_cast<T *>(node_buf);
+}
+
+template <typename T, typename CT, typename LabelT>
+float PQFlashIndex<T, CT, LabelT>::distance_to_disk_payload(
+    const uint8_t *payload, const T *query, disk_vector_distance_t *codec_distance)
+{
+    if (_disk_vector_codec)
+    {
+        if (codec_distance == nullptr)
+            throw ANNException("Missing per-query disk-vector distance computer", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        return codec_distance->distance_to_code(payload);
+    }
+    return _dist_cmp->compare(query, reinterpret_cast<const T *>(payload),
+                              static_cast<uint32_t>(_data_dim));
 }
 
 template <typename T, typename CT, typename LabelT>
@@ -250,13 +265,13 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
     _nhood_cache_buf = new uint32_t[num_cached_nodes * (_max_degree + 1)];
     memset(_nhood_cache_buf, 0, num_cached_nodes * (_max_degree + 1));
 
-    // Separate layouts cache graph neighborhoods only. Exact vectors remain
+    // Separate layouts cache graph neighborhoods only. Vector payloads remain
     // asynchronous primary data and are never preloaded with the graph cache.
-    if (!_separate_graph_vectors)
+    if (!_separate_graph_vectors && num_cached_nodes != 0)
     {
-        size_t coord_cache_buf_len = num_cached_nodes * _aligned_dim;
-        diskann::alloc_aligned((void **)&_coord_cache_buf, coord_cache_buf_len * sizeof(T), 8 * sizeof(T));
-        memset(_coord_cache_buf, 0, coord_cache_buf_len * sizeof(T));
+        const size_t payload_cache_bytes = num_cached_nodes * _disk_bytes_per_point;
+        diskann::alloc_aligned((void **)&_disk_payload_cache_buf, payload_cache_bytes, 8 * sizeof(T));
+        memset(_disk_payload_cache_buf, 0, payload_cache_bytes);
     }
 
     size_t BLOCK_SIZE = 8;
@@ -273,7 +288,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
         for (size_t node_idx = start_idx; node_idx < end_idx; node_idx++)
         {
             nodes_to_read.push_back(node_list[node_idx]);
-            coord_buffers.push_back(_separate_graph_vectors ? nullptr : _coord_cache_buf + node_idx * _aligned_dim);
+            coord_buffers.push_back(_separate_graph_vectors ? nullptr : reinterpret_cast<T *>(
+                _disk_payload_cache_buf + node_idx * _disk_bytes_per_point));
             nbr_buffers.emplace_back(0, _nhood_cache_buf + node_idx * (_max_degree + 1));
         }
 
@@ -286,7 +302,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
             if (read_status[i] == true)
             {
                 if (!_separate_graph_vectors)
-                    _coord_cache.insert(std::make_pair(nodes_to_read[i], coord_buffers[i]));
+                    _disk_payload_cache.insert(std::make_pair(
+                        nodes_to_read[i], reinterpret_cast<uint8_t *>(coord_buffers[i])));
                 _nhood_cache.insert(std::make_pair(nodes_to_read[i], nbr_buffers[i]));
             }
         }
@@ -545,7 +562,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
         std::ifstream vectors(_vector_local_path, std::ios::binary);
         if (!vectors) throw ANNException("Unable to open mandatory vector file for medoids", -1,
                                          __FUNCSIG__, __FILE__, __LINE__);
-        std::vector<T> vector(_data_dim);
+        std::vector<uint8_t> payload(_vector_bytes_per_point);
+        std::vector<float> decoded(_disk_vector_codec ? _data_dim : 0);
         for (uint64_t cur_m = 0; cur_m < _num_medoids; ++cur_m)
         {
             const uint64_t id = _medoids[cur_m];
@@ -558,47 +576,54 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
             else
                 offset += position * _separate_metadata.blocks_per_vector * _vector_block_size;
             vectors.seekg(static_cast<std::streamoff>(offset));
-            vectors.read(reinterpret_cast<char *>(vector.data()), _vector_bytes_per_point);
+            vectors.read(reinterpret_cast<char *>(payload.data()), _vector_bytes_per_point);
             if (!vectors) throw ANNException("Unable to read medoid from mandatory vector file", -1,
                                              __FUNCSIG__, __FILE__, __LINE__);
-            for (uint32_t dim = 0; dim < _data_dim; ++dim)
-                _centroid_data[cur_m * _aligned_dim + dim] = static_cast<float>(vector[dim]);
+            if (_disk_vector_codec)
+            {
+                _disk_vector_codec->decode(1, payload.data(), decoded.data());
+                std::copy(decoded.begin(), decoded.end(), _centroid_data + cur_m * _aligned_dim);
+            }
+            else
+            {
+                const T *vector = reinterpret_cast<const T *>(payload.data());
+                for (uint32_t dim = 0; dim < _data_dim; ++dim)
+                    _centroid_data[cur_m * _aligned_dim + dim] = static_cast<float>(vector[dim]);
+            }
         }
         return;
     }
 
     std::vector<uint32_t> nodes_to_read;
+    std::vector<std::vector<uint8_t>> medoid_payloads(
+        _num_medoids, std::vector<uint8_t>(_disk_bytes_per_point));
     std::vector<T *> medoid_bufs;
     std::vector<std::pair<uint32_t, uint32_t *>> nbr_bufs;
 
     for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
     {
         nodes_to_read.push_back(_medoids[cur_m]);
-        medoid_bufs.push_back(new T[_data_dim]);
+        medoid_bufs.push_back(reinterpret_cast<T *>(medoid_payloads[cur_m].data()));
         nbr_bufs.emplace_back(0, nullptr);
     }
 
     auto read_status = read_nodes(nodes_to_read, medoid_bufs, nbr_bufs);
-
+    std::vector<float> decoded(_disk_vector_codec ? _data_dim : 0);
     for (uint64_t cur_m = 0; cur_m < _num_medoids; cur_m++)
     {
-        if (read_status[cur_m] == true)
+        if (!read_status[cur_m])
+            throw ANNException("Unable to read a medoid", -1, __FUNCSIG__, __FILE__, __LINE__);
+        if (_disk_vector_codec)
         {
-            if (!_use_disk_index_pq)
-            {
-                for (uint32_t i = 0; i < _data_dim; i++)
-                    _centroid_data[cur_m * _aligned_dim + i] = medoid_bufs[cur_m][i];
-            }
-            else
-            {
-                _disk_pq_table.inflate_vector((uint8_t *)medoid_bufs[cur_m], (_centroid_data + cur_m * _aligned_dim));
-            }
+            _disk_vector_codec->decode(1, medoid_payloads[cur_m].data(), decoded.data());
+            std::copy(decoded.begin(), decoded.end(), _centroid_data + cur_m * _aligned_dim);
         }
         else
         {
-            throw ANNException("Unable to read a medoid", -1, __FUNCSIG__, __FILE__, __LINE__);
+            const T *vector = reinterpret_cast<const T *>(medoid_payloads[cur_m].data());
+            for (uint32_t i = 0; i < _data_dim; ++i)
+                _centroid_data[cur_m * _aligned_dim + i] = static_cast<float>(vector[i]);
         }
-        delete[] medoid_bufs[cur_m];
     }
 }
 
@@ -1141,28 +1166,15 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         }
     }
 
-    std::string disk_pq_pivots_path = this->_disk_index_file + "_pq_pivots.bin";
+    const std::string disk_pq_pivots_path = this->_disk_index_file + "_pq_pivots.bin";
 #ifdef EXEC_ENV_OLS
-    if (files.fileExists(disk_pq_pivots_path))
-    {
-        _use_disk_index_pq = true;
-        // giving 0 chunks to make the _pq_table infer from the
-        // chunk_offsets file the correct value
-        _disk_pq_table.load_pq_centroid_bin(files, disk_pq_pivots_path.c_str(), 0);
+    const bool has_disk_pq = files.fileExists(disk_pq_pivots_path);
 #else
-    if (file_exists(disk_pq_pivots_path))
-    {
-        _use_disk_index_pq = true;
-        // giving 0 chunks to make the _pq_table infer from the
-        // chunk_offsets file the correct value
-        _disk_pq_table.load_pq_centroid_bin(disk_pq_pivots_path.c_str(), 0);
+    const bool has_disk_pq = file_exists(disk_pq_pivots_path);
 #endif
-        _disk_pq_n_chunks = _disk_pq_table.get_num_chunks();
-        _disk_bytes_per_point =
-            _disk_pq_n_chunks * sizeof(uint8_t); // revising disk_bytes_per_point since DISK PQ is used.
-        diskann::cout << "Disk index uses PQ data compressed down to " << _disk_pq_n_chunks << " bytes per point."
-                      << std::endl;
-    }
+    if (has_disk_pq)
+        throw ANNException("Legacy disk-PQ layouts are not supported; rebuild with raw or Faiss-compressed disk vectors",
+                           -1, __FUNCSIG__, __FILE__, __LINE__);
 
 // read index metadata
 #ifdef EXEC_ENV_OLS
@@ -1194,6 +1206,48 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 #endif
 
 #ifndef EXEC_ENV_OLS
+    auto load_runtime_disk_codec = [&](const disk_vector_identity_t &layout_identity,
+                                       uint64_t layout_build_id, uint64_t payload_bytes) {
+        std::string layout_prefix = _artifacts.resolve(Artifact::create_disc_layout);
+        if (layout_prefix.empty())
+        {
+            layout_prefix = this->_disk_index_file;
+            constexpr std::string_view disk_suffix = "_disk.index";
+            if (layout_prefix.ends_with(disk_suffix))
+                layout_prefix.resize(layout_prefix.size() - disk_suffix.size());
+        }
+        const std::string codec_path = disk_layout_codec_path(layout_prefix);
+        const std::string metadata_path = disk_layout_codec_meta_path(layout_prefix);
+        if (!file_exists(codec_path) || !file_exists(metadata_path))
+            throw ANNException("Compressed disk layout is incomplete: runtime vector codec sidecar is missing", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+
+        if (metric == diskann::Metric::INNER_PRODUCT)
+            throw ANNException("Faiss disk-vector compression supports L2 and normalized cosine search only", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        auto codec_rp = resolve_storage(codec_path);
+        const std::string local_codec_path = codec_rp.backend.ensure_local(codec_rp.path);
+        auto codec = std::make_unique<disk_vector_codec_t>(disk_vector_codec_t::load(local_codec_path));
+        const auto codec_metadata = read_disk_vector_metadata(metadata_path);
+        validate_disk_vector_codec_metadata(codec_metadata, *codec,
+                                            disk_vector_metadata_kind::layout_codec);
+        if (codec_metadata.codec_identity != layout_identity ||
+            codec_metadata.build_id != layout_build_id ||
+            codec_metadata.source_point_count != _num_points ||
+            codec_metadata.original_dim != _data_dim ||
+            codec_metadata.element_type != disk_vector_element_type_for<T>() ||
+            codec_metadata.element_width != sizeof(T) ||
+            codec_metadata.code_size != payload_bytes)
+            throw ANNException("Runtime disk-vector codec does not match the final layout", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        _disk_bytes_per_point = payload_bytes;
+        _vector_bytes_per_point = payload_bytes;
+        _disk_vector_storage = disk_vector_storage_kind::faiss_flat_code;
+        _disk_vector_codec = std::move(codec);
+        diskann::cout << "Disk reranking uses Faiss codec " << codec_metadata.factory << " ("
+                      << payload_bytes << " bytes/vector, approximate query-to-code distance)" << std::endl;
+    };
+
     if (is_separate_disk_layout(index_metadata))
     {
 #ifdef _WINDOWS
@@ -1208,8 +1262,21 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         const std::string vector_local = vector_rp.backend.ensure_local(vector_rp.path);
         validate_separate_disk_layout_metadata(metadata, get_file_size(this->_disk_index_file),
                                                get_file_size(vector_logical), _num_points, _data_dim, sizeof(T));
-        if (_use_disk_index_pq)
-            throw ANNException("Separate graph/vector indexes do not support disk PQ", -1, __FUNCSIG__, __FILE__, __LINE__);
+        if (metadata.element_type != static_cast<uint64_t>(disk_vector_element_type_for<T>()))
+            throw ANNException("Separate vector element type does not match the search template type", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        const auto vector_storage = static_cast<SeparateVectorStorage>(metadata.vector_storage);
+        if (vector_storage == SeparateVectorStorage::faiss_flat_code)
+        {
+            load_runtime_disk_codec(metadata.codec_identity, metadata.build_id, metadata.vector_bytes);
+        }
+        else
+        {
+            _disk_vector_storage = disk_vector_storage_kind::raw;
+            _disk_bytes_per_point = metadata.vector_bytes;
+            _vector_bytes_per_point = metadata.vector_bytes;
+            diskann::cout << "Disk reranking uses raw vectors (exact L2 distance)" << std::endl;
+        }
         if (_base_file.has_value())
             throw ANNException("Separate graph/vector indexes do not support --base_path", -1, __FUNCSIG__, __FILE__, __LINE__);
         _separate_graph_vectors = true;
@@ -1218,7 +1285,6 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         _vector_block_size = metadata.vector_block_size;
         _graph_record_bytes = metadata.graph_record_bytes;
         _graph_nodes_per_block = metadata.graph_nodes_per_block;
-        _vector_bytes_per_point = metadata.vector_bytes;
         _max_node_len = metadata.graph_record_bytes;
         _nnodes_per_sector = metadata.graph_nodes_per_block;
         _max_degree = metadata.max_degree;
@@ -1318,75 +1384,106 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
     }
 #endif
 
-    uint32_t nr, nc; // metadata itself is stored as bin format (nr is number of
-                     // metadata, nc should be 1)
+    uint32_t nr = 0, nc = 0; // metadata is [nr=u32][nc=u32][nr uint64 values]
     READ_U32(index_metadata, nr);
     READ_U32(index_metadata, nc);
+    if (!index_metadata || nc != 1 || nr < 11 || nr > defaults::SECTOR_LEN / sizeof(uint64_t) - 1)
+        throw ANNException("Invalid combined disk-index metadata shape", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    std::vector<uint64_t> metadata_values(nr);
+    index_metadata.read(reinterpret_cast<char *>(metadata_values.data()),
+                        static_cast<std::streamsize>(nr * sizeof(uint64_t)));
+    if (!index_metadata)
+        throw ANNException("Truncated combined disk-index metadata", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
 
-    uint64_t block_size;
-    READ_U64(index_metadata, block_size);
-    if (block_size > 128 * 4096){
+    const uint64_t block_size = metadata_values[0];
+    if (block_size > 128 * 4096 || block_size < 4096)
         throw ANNException("Unsupported block_size: " + std::to_string(block_size),
                            -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
     defaults::init_block_size(block_size);
-    diskann::cout<<"Block size is set to "<<defaults::SECTOR_LEN<<std::endl;
+    diskann::cout << "Block size is set to " << defaults::SECTOR_LEN << std::endl;
 
-    uint64_t disk_nnodes;
-    uint64_t disk_ndims; // can be disk PQ dim if disk_PQ is set to true
-    READ_U64(index_metadata, disk_nnodes);
-    READ_U64(index_metadata, disk_ndims);
-
+    const uint64_t disk_nnodes = metadata_values[1];
+    const uint64_t disk_ndims = metadata_values[2];
     if (disk_nnodes != _num_points)
     {
-        diskann::cout << "Mismatch in #points for compressed data file and disk "
-                         "index file: "
+        diskann::cout << "Mismatch in #points for compressed data file and disk index file: "
                       << disk_nnodes << " vs " << _num_points << std::endl;
         return -1;
     }
 
-    size_t medoid_id_on_file;
-    READ_U64(index_metadata, medoid_id_on_file);
-    READ_U64(index_metadata, _max_node_len);
-    READ_U64(index_metadata, _nnodes_per_sector);
-    _max_degree = ((_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t)) - 1;
+    const size_t medoid_id_on_file = metadata_values[3];
+    _max_node_len = metadata_values[4];
+    _nnodes_per_sector = metadata_values[5];
+    _num_frozen_points = metadata_values[6];
+    const uint64_t file_frozen_id = metadata_values[7];
+    _starters_num = metadata_values[8]; // retained for compatibility
+    _reorder_data_exists = metadata_values[9] != 0;
 
+    if (_reorder_data_exists)
+        throw ANNException("Legacy disk-PQ reorder data is not supported", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+
+    constexpr size_t file_size_field = 10;
+    const uint64_t recorded_file_size = metadata_values[file_size_field];
+    if (recorded_file_size != get_file_size(this->_disk_index_file))
+        throw ANNException("Combined disk-index recorded and physical file sizes differ", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+
+    const size_t extension = file_size_field + 1;
+    if (nr > extension)
+    {
+        constexpr size_t extension_fields = 9;
+        if (nr < extension + extension_fields ||
+            metadata_values[extension] != DISK_VECTOR_LAYOUT_EXTENSION_MAGIC ||
+            metadata_values[extension + 1] != DISK_VECTOR_LAYOUT_EXTENSION_VERSION)
+            throw ANNException("Unsupported combined disk-vector metadata extension", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        const auto storage = static_cast<disk_vector_storage_kind>(metadata_values[extension + 2]);
+        if (storage != disk_vector_storage_kind::faiss_flat_code)
+            throw ANNException("Unknown combined disk-vector storage kind", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        const uint64_t original_dim = metadata_values[extension + 3];
+        const auto element_type = static_cast<disk_vector_element_type>(metadata_values[extension + 4]);
+        const uint64_t element_width = metadata_values[extension + 5];
+        const uint64_t payload_bytes = metadata_values[extension + 6];
+        const disk_vector_identity_t identity = metadata_values[extension + 7];
+        const uint64_t build_id = metadata_values[extension + 8];
+        if (original_dim != _data_dim || disk_ndims != _data_dim ||
+            element_type != disk_vector_element_type_for<T>() || element_width != sizeof(T) ||
+            payload_bytes == 0)
+            throw ANNException("Combined disk-vector metadata does not match the search data type or dimension", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        load_runtime_disk_codec(identity, build_id, payload_bytes);
+    }
+    else
+    {
+        if (disk_ndims != _data_dim)
+            throw ANNException("Legacy combined raw-vector layout dimension does not match the search index", -1,
+                               __FUNCSIG__, __FILE__, __LINE__);
+        _disk_vector_storage = disk_vector_storage_kind::raw;
+        diskann::cout << "Disk reranking uses raw vectors (exact distance)" << std::endl;
+    }
+
+    if (_max_node_len <= _disk_bytes_per_point ||
+        (_max_node_len - _disk_bytes_per_point) % sizeof(uint32_t) != 0)
+        throw ANNException("Combined disk layout has inconsistent record geometry", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    _max_degree = ((_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t)) - 1;
     if (_max_degree > defaults::MAX_GRAPH_DEGREE)
     {
         std::stringstream stream;
-        stream << "Error loading index. Ensure that max graph degree (R) does "
-                  "not exceed "
+        stream << "Error loading index. Ensure that max graph degree (R) does not exceed "
                << defaults::MAX_GRAPH_DEGREE << std::endl;
         throw diskann::ANNException(stream.str(), -1, __FUNCSIG__, __FILE__, __LINE__);
     }
 
-    // setting up concept of frozen points in disk index for streaming-DiskANN
-    READ_U64(index_metadata, this->_num_frozen_points);
-    uint64_t file_frozen_id;
-    READ_U64(index_metadata, file_frozen_id);
-    if (this->_num_frozen_points == 1)
-        this->_frozen_location = file_frozen_id;
-    if (this->_num_frozen_points == 1)
+    if (_num_frozen_points == 1)
     {
-        diskann::cout << " Detected frozen point in index at location " << this->_frozen_location
+        _frozen_location = file_frozen_id;
+        diskann::cout << " Detected frozen point in index at location " << _frozen_location
                       << ". Will not output it at search time." << std::endl;
-    }
-
-    //It is only for compatibility here
-    READ_U64(index_metadata, this->_starters_num);
-
-    READ_U64(index_metadata, this->_reorder_data_exists);
-    if (this->_reorder_data_exists)
-    {
-        if (this->_use_disk_index_pq == false)
-        {
-            throw ANNException("Reordering is designed for used with disk PQ "
-                               "compression option",
-                               -1, __FUNCSIG__, __FILE__, __LINE__);
-        }
-        READ_U64(index_metadata, this->_reorder_data_start_sector);
-        READ_U64(index_metadata, this->_ndims_reorder_vecs);
-        READ_U64(index_metadata, this->_nvecs_per_sector);
     }
 
     diskann::cout << "Disk-Index File Meta-data: ";
@@ -1977,11 +2074,24 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
     //TODO check that metrics are the same
     //_faiss_index->metric_type
 
-    for (size_t i = 0; i < this->_data_dim; i++){
+    float query_norm = 0.0f;
+    for (size_t i = 0; i < this->_data_dim; i++)
+    {
         aligned_query_T[i] = query1[i];
         prepared_query[i] = static_cast<float>(query1[i]);
+        if (metric == diskann::Metric::COSINE)
+            query_norm += prepared_query[i] * prepared_query[i];
     }
-
+    if (metric == diskann::Metric::COSINE)
+    {
+        query_norm = std::sqrt(query_norm);
+        if (query_norm != 0.0f)
+            for (size_t i = 0; i < this->_data_dim; ++i)
+            {
+                prepared_query[i] /= query_norm;
+                aligned_query_T[i] = static_cast<T>(prepared_query[i]);
+            }
+    }
 
     _faiss_storage->verbose = true;
 
@@ -2086,7 +2196,6 @@ void PQFlashIndex<T, CT, LabelT>::faiss_cached_beam_search(const T *query1,
             };
     }
 
-    float query_norm = 0;
     LabelT dummy_filter = 0;
     auto io_limit = std::numeric_limits<uint32_t>::max();
     if (stats)
@@ -2283,20 +2392,20 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     // Declared after request containers so it drains I/O before their elements
     // are destroyed if traversal exits through an exception.
     auto io_query = io.begin_query();
-    T *aligned_vector = scratch->coord_scratch;
-    std::vector<Neighbor> exact;
-    exact.reserve(l_search);
-    std::unordered_set<uint32_t> exact_ids;
-    exact_ids.reserve(l_search);
+    const float *query_float = scratch->pq_scratch()->aligned_query_float;
+    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
+    if (disk_distance) disk_distance->set_query(query_float);
+    std::vector<Neighbor> reranked;
+    reranked.reserve(l_search);
+    std::unordered_set<uint32_t> reranked_ids;
+    reranked_ids.reserve(l_search);
 
-    auto calculate_exact = [&](uint32_t id, const std::byte *coordinates)
+    auto calculate_reranked = [&](uint32_t id, const std::byte *payload)
     {
-        if (!exact_ids.insert(id).second)
+        if (!reranked_ids.insert(id).second)
             return;
-        std::fill_n(aligned_vector, _aligned_dim, T{});
-        std::memcpy(aligned_vector, coordinates, _vector_bytes_per_point);
-        exact.emplace_back(id, _dist_cmp->compare(scratch->aligned_query_T(), aligned_vector,
-                                                   static_cast<uint32_t>(_aligned_dim)));
+        reranked.emplace_back(id, distance_to_disk_payload(
+            reinterpret_cast<const uint8_t *>(payload), scratch->aligned_query_T(), disk_distance.get()));
     };
 
     auto process_ready_vector_blocks = [&]
@@ -2324,13 +2433,13 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
                                         (_id_by_position ? _id_by_position[position]
                                                          : static_cast<uint32_t>(position));
                     candidate_ids.insert(id);
-                    calculate_exact(id, bytes + slot * _vector_bytes_per_point);
+                    calculate_reranked(id, bytes + slot * _vector_bytes_per_point);
                 }
             }
             else
             {
                 for (const auto &[id, within] : state.candidates)
-                    calculate_exact(id, bytes + within);
+                    calculate_reranked(id, bytes + within);
             }
 
             if (stats)
@@ -2657,16 +2766,16 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
         stats->max_vector_inflight = io_query.max_vector_inflight();
     }
     process_ready_vector_blocks();
-    std::sort(exact.begin(), exact.end());
-    if (exact.size() < k_search)
-        throw ANNException("Separate graph/vector traversal produced fewer exact candidates than k_search", -1,
+    std::sort(reranked.begin(), reranked.end());
+    if (reranked.size() < k_search)
+        throw ANNException("Separate graph/vector traversal produced fewer reranking candidates than k_search", -1,
                            __FUNCSIG__, __FILE__, __LINE__);
     for (uint64_t i = 0; i < k_search; ++i)
     {
-        indices[i] = exact[i].id;
+        indices[i] = reranked[i].id;
         if (distances)
         {
-            distances[i] = exact[i].distance;
+            distances[i] = reranked[i].distance;
             if (metric == Metric::INNER_PRODUCT)
             {
                 distances[i] = -distances[i];
@@ -2697,7 +2806,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
 
     SSDQueryScratch<T> *scratch = &req_data->scratch;
     cache_t<T> &cache = req_data->cache;
-    cache.resize(extra_args.local_cache_max_size, true);
+    cache.resize(extra_args.local_cache_max_size, true, _disk_bytes_per_point);
     NeighborPriorityQueue &retset = scratch->retset;
     retset.reserve(l_search);
     NeighborPriorityQueue &full_starters = scratch->full_starters_queue;
@@ -2714,7 +2823,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.reserve(3 * l_search);
     float *dist_scratch = scratch->pq_scratch()->aligned_dist_scratch;
     T *aligned_query = scratch->aligned_query_T();
-    T *data_buf = scratch->coord_scratch;
+    const float *query_float = scratch->pq_scratch()->aligned_query_float;
+    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
+    if (disk_distance) disk_distance->set_query(query_float);
 
     auto compute_block_dists = [&](const uint32_t *ids, uint64_t count, float *out)
     {
@@ -2730,12 +2841,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                                                  extra_args.rq_query_norm, out))
             compute_dists(ids, count, out);
     };
-    auto exact_distance = [&](const T *coords)
+    auto reranking_distance = [&](const void *payload)
     {
         Timer timer;
-        std::fill_n(data_buf, _aligned_dim, T{});
-        std::memcpy(data_buf, coords, _disk_bytes_per_point);
-        const float distance = _dist_cmp->compare(aligned_query, data_buf, static_cast<uint32_t>(_aligned_dim));
+        const float distance = distance_to_disk_payload(
+            static_cast<const uint8_t *>(payload), aligned_query, disk_distance.get());
         if (stats) stats->full_vector_distance_us += static_cast<float>(timer.elapsed());
         return distance;
     };
@@ -2790,7 +2900,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     struct DeferredCached
     {
         uint32_t id = 0;
-        const T *coords = nullptr;
+        const uint8_t *payload = nullptr;
         const uint32_t *neighbors = nullptr;
         uint32_t count = 0;
     };
@@ -2856,13 +2966,25 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             auto cached = cache.nhood_cache_.find(node.id);
             if (cached != cache.nhood_cache_.end())
             {
-                auto coords = cache.coord_cache_.find(node.id);
-                if (coords == cache.coord_cache_.end())
-                    throw ANNException("Combined-layout cache is missing coordinates", -1,
+                auto payload = cache.payload_cache_.find(node.id);
+                if (payload == cache.payload_cache_.end())
+                    throw ANNException("Combined-layout cache is missing its vector payload", -1,
                                        __FUNCSIG__, __FILE__, __LINE__);
                 if (stats) ++stats->n_cache_hits;
                 deferred_cached.push_back(
-                    DeferredCached{node.id, coords->second, cached->second.second, cached->second.first});
+                    DeferredCached{node.id, payload->second, cached->second.second, cached->second.first});
+                continue;
+            }
+            auto global = _nhood_cache.find(node.id);
+            if (global != _nhood_cache.end())
+            {
+                auto payload = _disk_payload_cache.find(node.id);
+                if (payload == _disk_payload_cache.end())
+                    throw ANNException("Global combined cache is missing its vector payload", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                if (stats) ++stats->n_cache_hits;
+                deferred_cached.push_back(
+                    DeferredCached{node.id, payload->second, global->second.second, global->second.first});
                 continue;
             }
 
@@ -2888,7 +3010,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                                        __FUNCSIG__, __FILE__, __LINE__);
                 if (stats) ++stats->n_cache_hits;
                 deferred_cached.push_back(DeferredCached{
-                    node.id, offset_to_node_coords(record), nhood + 1, nhood[0]});
+                    node.id, reinterpret_cast<const uint8_t *>(record), nhood + 1, nhood[0]});
                 continue;
             }
 
@@ -2930,7 +3052,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             {
                 process_approximate_neighborhood(entry.neighbors, entry.count);
                 if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.insert(entry.id);
-                full_retset.emplace_back(entry.id, exact_distance(entry.coords));
+                full_retset.emplace_back(entry.id, reranking_distance(entry.payload));
             }
             deferred_cached.clear();
             fill_pipeline();
@@ -3056,8 +3178,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     if (count > _max_degree)
                         throw ANNException("Corrupt combined graph record degree", -1,
                                            __FUNCSIG__, __FILE__, __LINE__);
-                    cache.insert(id, offset_to_node_coords(record), static_cast<uint32_t>(_data_dim),
-                                 nhood + 1, count);
+                    cache.insert_payload(id, reinterpret_cast<const uint8_t *>(record),
+                                         _disk_bytes_per_point, nhood + 1, count);
                 }
             }
 
@@ -3070,11 +3192,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             }
 
             // Cached expansions are handled above. These requested nodes came
-            // from completed disk blocks and still need their exact distances.
+            // from completed disk blocks and still need disk-payload reranking.
             for (uint32_t id : completed.requested_ids)
             {
                 char *record = record_for(completed, id);
-                full_retset.emplace_back(id, exact_distance(offset_to_node_coords(record)));
+                full_retset.emplace_back(id, reranking_distance(record));
             }
 
             if (extra_args.calc_dist_from_block_points)
@@ -3098,7 +3220,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                         if (stats) stats->block_neighbor_entries_pruned += count;
                         continue;
                     }
-                    const float distance = exact_distance(offset_to_node_coords(record));
+                    const float distance = reranking_distance(record);
                     full_retset.emplace_back(id, distance);
                     if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
                     {
@@ -3134,7 +3256,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         }
 
         // Keep every completed buffer alive until the shared GPU batch and all
-        // exact reads above have consumed their records.
+        // disk-payload reranking above have consumed their records.
         for (size_t completed_index = 0; completed_index < completed_count; ++completed_index)
         {
             CompletedBlock &completed = completed_slots[completed_index];
@@ -3156,9 +3278,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         std::unordered_set<uint32_t> seen;
         seen.reserve(full_retset.size() * 2);
         for (const Neighbor &neighbor : full_retset) seen.insert(neighbor.id);
-        for (const auto &entry : cache.coord_cache_)
+        for (const auto &entry : cache.payload_cache_)
             if (seen.insert(entry.first).second)
-                full_retset.emplace_back(entry.first, exact_distance(entry.second));
+                full_retset.emplace_back(entry.first, reranking_distance(entry.second));
     }
 
     std::sort(full_retset.begin(), full_retset.end());
@@ -3202,9 +3324,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 {
     if (_separate_graph_vectors)
     {
-        if (use_filter || use_reorder_data || _use_disk_index_pq || _reorder_data_exists || extra_args.SL != 0 ||
+        if (use_filter || use_reorder_data || _reorder_data_exists || extra_args.SL != 0 ||
             _base_file.has_value())
-            throw ANNException("Separate graph/vector search supports only unfiltered, no disk-PQ, no reorder/base-file, SL=0 queries",
+            throw ANNException("Separate graph/vector search supports only unfiltered, no reorder/base-file, SL=0 queries",
                                -1, __FUNCSIG__, __FILE__, __LINE__);
         cached_beam_search_separate_impl(query1, req_data, compute_dists, query_norm, k_search, l_search,
                                          indices, distances, beam_width, io_limit, stats, extra_args);
@@ -3216,9 +3338,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         throw ANNException("Asynchronous combined-layout search requires Linux io_uring", -1,
                            __FUNCSIG__, __FILE__, __LINE__);
 #else
-        if (use_filter || use_reorder_data || _use_disk_index_pq || _reorder_data_exists || extra_args.SL != 0)
-            throw ANNException("Asynchronous combined-layout search supports only unfiltered, no disk-PQ, "
-                               "no reorder, SL=0 queries", -1, __FUNCSIG__, __FILE__, __LINE__);
+        if (use_filter || use_reorder_data || _reorder_data_exists || extra_args.SL != 0)
+            throw ANNException("Asynchronous combined-layout search supports only unfiltered, no reorder, SL=0 queries", -1, __FUNCSIG__, __FILE__, __LINE__);
         cached_beam_search_monolithic_async_impl(req_data, compute_dists, query_norm, k_search, l_search,
                                                  indices, distances, beam_width, io_limit, stats, extra_args);
         return;
@@ -3233,14 +3354,10 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
     SSDQueryScratch<T>* query_scratch = &(req_data->scratch);
     cache_t<T>& cache = req_data->cache;
-    cache.resize(extra_args.local_cache_max_size, true);
+    cache.resize(extra_args.local_cache_max_size, true, _disk_bytes_per_point);
     assert (cache.cached_ == 0);
 
     T *aligned_query_T = query_scratch->aligned_query_T();
-    // pointers to buffers for data
-    T *data_buf = query_scratch->coord_scratch;
-    _mm_prefetch((char *)data_buf, _MM_HINT_T1);
-
 
     auto ctx = req_data->ctx;
     auto &visited = query_scratch->visited;
@@ -3284,7 +3401,19 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         if (stats)
             stats->distance_compute_us += (float)timer.elapsed();
     };
-    auto timed_full_vector_distance = [this, aligned_query_T, stats](const T *coords, uint32_t dim)
+    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
+    if (disk_distance) disk_distance->set_query(query_float);
+    auto timed_disk_payload_distance = [this, aligned_query_T,
+                                        codec_distance = disk_distance.get(), stats](const void *payload)
+    {
+        Timer timer;
+        const float distance = distance_to_disk_payload(static_cast<const uint8_t *>(payload),
+                                                        aligned_query_T, codec_distance);
+        if (stats)
+            stats->full_vector_distance_us += (float)timer.elapsed();
+        return distance;
+    };
+    auto timed_raw_vector_distance = [this, aligned_query_T, stats](const T *coords, uint32_t dim)
     {
         Timer timer;
         const float distance = _dist_cmp->compare(aligned_query_T, coords, dim);
@@ -3316,7 +3445,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
     frontier_nhoods.reserve(2 * beam_width);
     std::vector<AlignedRead> frontier_read_reqs;
     frontier_read_reqs.reserve(2 * beam_width);
-    std::vector<std::pair<uint32_t, std::pair<uint32_t, uint32_t *>>> cached_nhoods;
+    struct CachedNeighborhood
+    {
+        uint32_t id;
+        const uint8_t *payload;
+        uint32_t count;
+        const uint32_t *neighbors;
+    };
+    std::vector<CachedNeighborhood> cached_nhoods;
     cached_nhoods.reserve(2 * beam_width);
     std::vector<Neighbor> neighbor_batch;
     neighbor_batch.reserve(_max_degree);
@@ -3350,15 +3486,30 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             auto iter = cache.nhood_cache_.find(nbr.id);
             if (iter != cache.nhood_cache_.end())
             {
-                cached_nhoods.push_back(std::make_pair(nbr.id, iter->second));
-                if (stats != nullptr)
-                {
-                    stats->n_cache_hits++;
-                }
+                auto payload = cache.payload_cache_.find(nbr.id);
+                if (payload == cache.payload_cache_.end())
+                    throw ANNException("Local combined cache is missing its vector payload", -1,
+                                       __FUNCSIG__, __FILE__, __LINE__);
+                cached_nhoods.push_back({nbr.id, payload->second, iter->second.first, iter->second.second});
+                if (stats != nullptr) stats->n_cache_hits++;
             }
             else
             {
-                frontier.push_back(nbr.id);
+                auto global = _nhood_cache.find(nbr.id);
+                if (global != _nhood_cache.end())
+                {
+                    auto payload = _disk_payload_cache.find(nbr.id);
+                    if (payload == _disk_payload_cache.end())
+                        throw ANNException("Global combined cache is missing its vector payload", -1,
+                                           __FUNCSIG__, __FILE__, __LINE__);
+                    cached_nhoods.push_back({nbr.id, payload->second, global->second.first,
+                                             global->second.second});
+                    if (stats != nullptr) stats->n_cache_hits++;
+                }
+                else
+                {
+                    frontier.push_back(nbr.id);
+                }
             }
             if (this->_count_visited_nodes)
             {
@@ -3412,27 +3563,13 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         for (auto &cached_nhood : cached_nhoods)
         {
             if (extra_args.calc_dist_from_block_points &&
-                expanded_neighborhoods.find(cached_nhood.first) != expanded_neighborhoods.end())
+                expanded_neighborhoods.find(cached_nhood.id) != expanded_neighborhoods.end())
                 continue;
-            auto global_cache_iter = cache.coord_cache_.find(cached_nhood.first);
-            T *node_fp_coords_copy = global_cache_iter->second;
-            float cur_expanded_dist;
-            if (!_use_disk_index_pq)
-            {
-                cur_expanded_dist = timed_full_vector_distance(node_fp_coords_copy, (uint32_t)_aligned_dim);
-            }
-            else
-            {
-                if (metric == diskann::Metric::INNER_PRODUCT)
-                    cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)node_fp_coords_copy);
-                else
-                    cur_expanded_dist = _disk_pq_table.l2_distance( // disk_pq does not support OPQ yet
-                        query_float, (uint8_t *)node_fp_coords_copy);
-            }
-            full_retset.push_back(Neighbor((uint32_t)cached_nhood.first, cur_expanded_dist));
+            const float cur_expanded_dist = timed_disk_payload_distance(cached_nhood.payload);
+            full_retset.push_back(Neighbor(cached_nhood.id, cur_expanded_dist));
 
-            uint64_t nnbrs = cached_nhood.second.first;
-            uint32_t *node_nbrs = cached_nhood.second.second;
+            const uint64_t nnbrs = cached_nhood.count;
+            const uint32_t *node_nbrs = cached_nhood.neighbors;
 
             // compute node_nbrs <-> query dists in PQ space
             cpu_timer.reset();
@@ -3462,7 +3599,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             }
             retset.insert_batch(neighbor_batch);
             if (extra_args.calc_dist_from_block_points)
-                expanded_neighborhoods.insert(cached_nhood.first);
+                expanded_neighborhoods.insert(cached_nhood.id);
         }
 #ifdef USE_BING_INFRA
         // process each frontier nhood - compute distances to unvisited nodes
@@ -3527,9 +3664,10 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                     node_fp_coords = offset_to_node_coords(node_disk_buf);
                 }else{
                     if (extra_args.cache_block_points and not extra_args.calc_dist_from_block_points) {
-                        cache.insert(bidx, (const T*)block, get_data_dim(),
-                                     (const uint32_t*)(block + _disk_bytes_per_point + sizeof(uint32_t)),
-                                     nns);
+                        cache.insert_payload(
+                            bidx, reinterpret_cast<const uint8_t *>(block), _disk_bytes_per_point,
+                            reinterpret_cast<const uint32_t *>(block + _disk_bytes_per_point + sizeof(uint32_t)),
+                            nns);
                     }else if (extra_args.calc_dist_from_block_points) {
                         // `visited` only records that a point has been added to
                         // retset. It must not prevent an as-yet-unexpanded block
@@ -3542,8 +3680,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                             }
                             else
                             {
-                                const float distance = timed_full_vector_distance(
-                                    (const T *)block, (uint32_t)this->_data_dim);
+                                const float distance = timed_disk_payload_distance(block);
                                 full_retset.emplace_back(bidx, distance);
                                 if (!extra_args.block_point_passes_distance_filter(distance, retset, metric))
                                 {
@@ -3555,7 +3692,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                     visited.insert(bidx);
                                     const uint32_t *nntemp =
                                         (const uint32_t *)(block + _disk_bytes_per_point + sizeof(uint32_t));
-                                    // Update discovery in the original point order so exact
+                                    // Update discovery in the original point order so reranking
                                     // candidate selection is unchanged, and scan only rows
                                     // whose distances can actually enter the queue.
                                     for (uint32_t m = 0; m < nns; ++m)
@@ -3601,19 +3738,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 expanded_neighborhoods.find(cur_idx) != expanded_neighborhoods.end())
                 continue;
 
-            memcpy(data_buf, node_fp_coords, _disk_bytes_per_point);
-            float cur_expanded_dist;
-            if (!_use_disk_index_pq)
-            {
-                cur_expanded_dist = timed_full_vector_distance(data_buf, (uint32_t)_aligned_dim);
-            }
-            else
-            {
-                if (metric == diskann::Metric::INNER_PRODUCT)
-                    cur_expanded_dist = _disk_pq_table.inner_product(query_float, (uint8_t *)data_buf);
-                else
-                    cur_expanded_dist = _disk_pq_table.l2_distance(query_float, (uint8_t *)data_buf);
-            }
+            const float cur_expanded_dist = timed_disk_payload_distance(node_fp_coords);
             full_retset.push_back(Neighbor(frontier_nhood.first, cur_expanded_dist));
             uint32_t *node_nbrs = (node_buf + 1);
             // compute node_nbrs <-> query dist in PQ space
@@ -3668,12 +3793,11 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
 
 
-        for(auto cache_it = cache.coord_cache_.begin(); cache_it != cache.coord_cache_.end(); ++cache_it){
+        for (auto cache_it = cache.payload_cache_.begin(); cache_it != cache.payload_cache_.end(); ++cache_it) {
             auto cur_idx = cache_it->first;
             auto fit = seen.find(cur_idx);
             if (fit == std::end(seen)) {
-                memcpy(data_buf, cache_it->second, _disk_bytes_per_point);
-                auto dist = timed_full_vector_distance(data_buf, (uint32_t)_aligned_dim);
+                const auto dist = timed_disk_payload_distance(cache_it->second);
                 full_retset.push_back(Neighbor(cur_idx, dist));
                 ++cmps;
             }
@@ -3728,7 +3852,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             auto id = full_retset[i].id;
             // MULTISECTORFIX
             auto location = (sector_scratch + i * defaults::SECTOR_LEN) + VECTOR_SECTOR_OFFSET(id);
-            full_retset[i].distance = timed_full_vector_distance((T *)location, (uint32_t)this->_data_dim);
+            full_retset[i].distance = timed_raw_vector_distance(
+                reinterpret_cast<T *>(location), static_cast<uint32_t>(_data_dim));
         }
 
         std::sort(full_retset.begin(), full_retset.end());

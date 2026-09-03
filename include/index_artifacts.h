@@ -42,6 +42,8 @@ namespace diskann
 /// Each maps to a well-known filename suffix (appended by the caller):
 ///   train_codec           -> "_pq_pivots.bin" (+ ".meta")  [WM_TRAIN_CODEC]
 ///   encode_base           -> "_pq_compressed.bin"          [WM_ENCODE_BASE]
+///   train_disk_codec      -> "_disk_vector_codec.faiss" (+ metadata) [WM_TRAIN_DISK_CODEC]
+///   encode_disk_base      -> "_disk_encoded_vectors.bin" (+ metadata) [WM_ENCODE_DISK_BASE]
 ///   build_graph           -> "_mem.index"                   [WM_BUILD_GRAPH]
 ///   create_disc_layout    -> "_disk.index", "_medoids.bin", "_centroids.bin" [WM_CREATE_DISC_LAYOUT]
 ///   assign_points_to_blocks -> "_idx2block_map.ibin", "_block2idx_map.ibin" [WM_ASSIGN_POINTS_TO_BLOCKS]
@@ -55,6 +57,8 @@ enum class Artifact : uint8_t
 {
     train_codec = 0,
     encode_base,
+    train_disk_codec,
+    encode_disk_base,
     build_graph,
     create_disc_layout,
     assign_points_to_blocks,
@@ -78,6 +82,10 @@ inline constexpr Artifact artifact_from_name(std::string_view name) noexcept
         return Artifact::train_codec;
     if (name == "encode_base")
         return Artifact::encode_base;
+    if (name == "train_disk_codec")
+        return Artifact::train_disk_codec;
+    if (name == "encode_disk_base")
+        return Artifact::encode_disk_base;
     if (name == "build_graph")
         return Artifact::build_graph;
     if (name == "create_disc_layout")
@@ -130,6 +138,10 @@ inline constexpr std::string_view artifact_name(Artifact a) noexcept
         return "train_codec";
     case Artifact::encode_base:
         return "encode_base";
+    case Artifact::train_disk_codec:
+        return "train_disk_codec";
+    case Artifact::encode_disk_base:
+        return "encode_disk_base";
     case Artifact::build_graph:
         return "build_graph";
     case Artifact::create_disc_layout:

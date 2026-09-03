@@ -16,7 +16,7 @@ inline constexpr char SEPARATE_VECTOR_POSITION_MAP_SUFFIX[] = ".vector_position_
 inline constexpr char SEPARATE_VECTOR_ID_MAP_SUFFIX[] = ".vector_id_by_position.ibin";
 
 inline constexpr uint64_t SEPARATE_DISK_LAYOUT_MAGIC = 0x53475644414E4E31ULL; // "SGVDANN1"
-inline constexpr uint64_t SEPARATE_DISK_LAYOUT_VERSION = 1;
+inline constexpr uint64_t SEPARATE_DISK_LAYOUT_VERSION = 2;
 
 enum class SeparateElementType : uint64_t
 {
@@ -24,6 +24,12 @@ enum class SeparateElementType : uint64_t
     uint8 = 2,
     float32 = 3,
     float16 = 4
+};
+
+enum class SeparateVectorStorage : uint64_t
+{
+    raw = 0,
+    faiss_flat_code = 1
 };
 
 enum class SeparatePhysicalOrder : uint64_t
@@ -59,6 +65,9 @@ struct SeparateDiskLayoutMetadata
     uint64_t graph_file_size = 0;
     uint64_t vector_file_size = 0;
     uint64_t external_reorder_data = 0;
+    // Version 2 fields. Version 1 is interpreted as raw storage.
+    uint64_t vector_storage = static_cast<uint64_t>(SeparateVectorStorage::raw);
+    uint64_t codec_identity = 0;
 };
 
 bool is_separate_disk_layout(std::istream &reader);

@@ -55,7 +55,8 @@ class layout_vector_reader_t
     bool try_get_completed_page(size_t &slot);
 
     friend void gather_layout_vectors(layout_vector_reader_t &reader, uint64_t vector_bytes,
-                                      std::span<const layout_node_task_t> tasks, char *chunk);
+                                      std::span<const layout_node_task_t> tasks, char *chunk,
+                                      uint64_t source_data_offset);
 
     struct impl_t;
     std::unique_ptr<impl_t> impl_;
@@ -64,7 +65,8 @@ class layout_vector_reader_t
 // Tasks must be sorted by id. Reads each source page at most once for this task
 // batch and scatters the fixed-size fbin vectors into their final destinations.
 void gather_layout_vectors(layout_vector_reader_t &reader, uint64_t vector_bytes,
-                           std::span<const layout_node_task_t> tasks, char *chunk);
+                           std::span<const layout_node_task_t> tasks, char *chunk,
+                           uint64_t source_data_offset = 8);
 
 #endif // !_WINDOWS
 

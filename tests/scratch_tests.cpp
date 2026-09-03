@@ -147,4 +147,21 @@ BOOST_AUTO_TEST_CASE(float16_insert_copies_only_the_coordinate)
         BOOST_TEST(static_cast<float>(cache.coord_cache_buf_[i]) == static_cast<float>(sentinel));
 }
 
+BOOST_AUTO_TEST_CASE(opaque_payload_cache_preserves_packed_codes)
+{
+    diskann::cache_t<float> cache(/*dim=*/8, /*degree=*/3);
+    cache.resize(/*max_sz=*/2, /*cache_coordinates=*/true, /*payload_bytes=*/5);
+    const uint8_t code[5] = {3, 1, 4, 1, 5};
+    const uint32_t neighbors[3] = {8, 9, 10};
+
+    BOOST_REQUIRE(cache.insert_payload(7, code, sizeof(code), neighbors, 3));
+    const auto payload = cache.payload_cache_.find(7);
+    BOOST_REQUIRE(payload != cache.payload_cache_.end());
+    BOOST_TEST(std::equal(code, code + sizeof(code), payload->second));
+    const auto nhood = cache.lookup_nns(7);
+    BOOST_REQUIRE_EQUAL(nhood.size(), 3u);
+    BOOST_TEST(std::equal(neighbors, neighbors + 3, nhood.begin()));
+    BOOST_TEST(cache.coord_cache_.empty());
+}
+
 BOOST_AUTO_TEST_SUITE_END()

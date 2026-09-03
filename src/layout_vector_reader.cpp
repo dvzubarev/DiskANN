@@ -210,7 +210,8 @@ void layout_vector_reader_t::read_pages(std::span<const uint64_t> offsets)
 }
 
 void gather_layout_vectors(layout_vector_reader_t &reader, uint64_t vector_bytes,
-                           std::span<const layout_node_task_t> tasks, char *chunk)
+                           std::span<const layout_node_task_t> tasks, char *chunk,
+                           uint64_t source_data_offset)
 {
     if (vector_bytes == 0 || chunk == nullptr)
         throw std::invalid_argument("gather_layout_vectors requires non-empty vectors and an output chunk");
@@ -222,7 +223,7 @@ void gather_layout_vectors(layout_vector_reader_t &reader, uint64_t vector_bytes
 
     std::vector<std::vector<layout_page_scatter_t>> slot_scatters(reader.queue_depth());
     size_t task_index = 0;
-    uint64_t source = 8 + static_cast<uint64_t>(tasks.front().id) * vector_bytes;
+    uint64_t source = source_data_offset + static_cast<uint64_t>(tasks.front().id) * vector_bytes;
     uint64_t remaining = vector_bytes;
     uint64_t destination = tasks.front().destination;
 
@@ -252,7 +253,7 @@ void gather_layout_vectors(layout_vector_reader_t &reader, uint64_t vector_bytes
                 ++task_index;
                 if (task_index == tasks.size())
                     break;
-                source = 8 + static_cast<uint64_t>(tasks[task_index].id) * vector_bytes;
+                source = source_data_offset + static_cast<uint64_t>(tasks[task_index].id) * vector_bytes;
                 remaining = vector_bytes;
                 destination = tasks[task_index].destination;
             }

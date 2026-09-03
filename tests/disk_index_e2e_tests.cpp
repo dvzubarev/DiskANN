@@ -440,6 +440,11 @@ struct BuildConfig
     bool separate_graph_vector_data = false;
     uint32_t vector_block_size = 4096;
 
+    // Optional independent codec for disk-resident reranking payloads.
+    std::string disk_vector_faiss_index;
+    size_t disk_vector_trainset_size = 0;
+    size_t disk_vector_encode_batch_bytes = 1024 * 1024;
+
     diskann::partition_shard_data_reader_t partition_shard_data_reader =
         diskann::partition_shard_data_reader_t::async;
     uint32_t partition_shard_data_reader_parallelism = 512;
@@ -456,7 +461,10 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
                uint32_t block_size = 4096,
                diskann::partition_shard_data_reader_t partition_shard_data_reader =
                    diskann::partition_shard_data_reader_t::async,
-               uint32_t partition_shard_data_reader_parallelism = 512)
+               uint32_t partition_shard_data_reader_parallelism = 512,
+               const std::string &disk_vector_faiss_index = "",
+               size_t disk_vector_trainset_size = 0,
+               size_t disk_vector_encode_batch_bytes = 1024 * 1024)
 {
     diskann::defaults::init_block_size(block_size);
 
@@ -473,6 +481,9 @@ int build_step(const diskann::index_artifacts_t &artifacts, const std::string &p
     opts.create_base_topk_assignment = create_base_topk_assignment;
     opts.partition_shard_data_reader = partition_shard_data_reader;
     opts.partition_shard_data_reader_parallelism = partition_shard_data_reader_parallelism;
+    opts.disk_vector_faiss_index = disk_vector_faiss_index;
+    opts.disk_vector_trainset_size = disk_vector_trainset_size;
+    opts.disk_vector_encode_batch_bytes = disk_vector_encode_batch_bytes;
 
     omp_set_num_threads((int)num_threads);
 
@@ -493,6 +504,16 @@ int run_train_codec(const diskann::index_artifacts_t &artifacts, const BuildConf
 
 /// Step 2: train starter centroids, producing `<out>/..._starters.bin`.
 /// `artifacts.base_path` supplies the training data file.
+int run_train_disk_codec(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
+{
+    std::string params = build_params(cfg.graph_R, cfg.graph_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
+    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_TRAIN_DISK_CODEC,
+                      cfg.base_limit, cfg.T, 0, "", 0, false, 4096, "none", 1, 0,
+                      cfg.block_size, cfg.partition_shard_data_reader,
+                      cfg.partition_shard_data_reader_parallelism, cfg.disk_vector_faiss_index,
+                      cfg.disk_vector_trainset_size, cfg.disk_vector_encode_batch_bytes);
+}
+
 int run_train_starters(const diskann::index_artifacts_t &artifacts, const BuildConfig &cfg)
 {
     // R/L default to 64/100 (matching the CLI which doesn't pass -R/-L for
@@ -605,7 +626,10 @@ int run_assign_points_to_blocks(const diskann::index_artifacts_t &artifacts, con
     return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_ASSIGN_POINTS_TO_BLOCKS,
                       cfg.base_limit, cfg.T, /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
                       cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
-                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size);
+                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size,
+                      cfg.partition_shard_data_reader, cfg.partition_shard_data_reader_parallelism,
+                      cfg.disk_vector_faiss_index, cfg.disk_vector_trainset_size,
+                      cfg.disk_vector_encode_batch_bytes);
 }
 
 /// Final step: create the on-disk layout, producing `<out>/..._disk.index`.
@@ -614,10 +638,16 @@ int run_create_disc_layout(const diskann::index_artifacts_t &artifacts,
                            const BuildConfig &cfg)
 {
     std::string params = build_params(cfg.graph_R, cfg.disk_layout_L, cfg.B, cfg.M, cfg.T, 0, false, 0, 0);
-    return build_step(artifacts, params, diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT, cfg.base_limit, cfg.T,
+    auto mode = diskann::DiskannBuildWorkMode::WM_CREATE_DISC_LAYOUT;
+    if (!cfg.disk_vector_faiss_index.empty())
+        mode = diskann::DiskannBuildWorkMode(mode | diskann::DiskannBuildWorkMode::WM_ENCODE_DISK_BASE);
+    return build_step(artifacts, params, mode, cfg.base_limit, cfg.T,
                       /*create_n_starters=*/0, /*faiss_index=*/"", /*partition_num=*/0,
                       cfg.separate_graph_vector_data, cfg.vector_block_size, cfg.block_assigning_algo,
-                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size);
+                      cfg.block_assigning_clust_topk, /*create_base_topk_assignment=*/0, cfg.block_size,
+                      cfg.partition_shard_data_reader, cfg.partition_shard_data_reader_parallelism,
+                      cfg.disk_vector_faiss_index, cfg.disk_vector_trainset_size,
+                      cfg.disk_vector_encode_batch_bytes);
 }
 
 /// Run the six required build steps and optional block-assignment step,
@@ -630,6 +660,7 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
 {
     // Per-step output dirs (relative to the backend's base_location).
     std::string train_codec_dir = work_prefix + "/train_codec";
+    std::string train_disk_codec_dir = work_prefix + "/train_disk_codec";
     std::string train_starters_dir = work_prefix + "/train_starters";
     std::string encode_base_dir = work_prefix + "/encode_base";
     std::string build_graph_dir = work_prefix + "/build_graph";
@@ -649,6 +680,17 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         a.base_path = paths.train_file;
         BOOST_TEST(run_train_codec(a, cfg) == 0);
         BOOST_TEST(diskann::file_exists(a.resolve(diskann::Artifact::train_codec) + "_pq_pivots.bin"));
+    }
+
+    if (!cfg.disk_vector_faiss_index.empty())
+    {
+        BOOST_TEST_MESSAGE("train_disk_codec");
+        diskann::index_artifacts_t a;
+        a.output_prefix = train_disk_codec_dir;
+        a.base_path = paths.base_file;
+        BOOST_TEST(run_train_disk_codec(a, cfg) == 0);
+        BOOST_TEST(diskann::file_exists(diskann::disk_vector_codec_path(train_disk_codec_dir)));
+        BOOST_TEST(diskann::file_exists(diskann::disk_vector_codec_meta_path(train_disk_codec_dir)));
     }
 
     BOOST_TEST_MESSAGE("[2/6] train_starters");
@@ -796,6 +838,8 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
         else
             a.set_input(diskann::Artifact::build_graph, build_graph_dir);
         a.set_input(diskann::Artifact::train_starters, train_starters_dir);
+        if (!cfg.disk_vector_faiss_index.empty())
+            a.set_input(diskann::Artifact::train_disk_codec, train_disk_codec_dir);
         if (needs_center_assignments)
             a.set_input(diskann::Artifact::assign_base_points_to_centers, assign_base_points_to_centers_dir);
         BOOST_TEST(run_assign_points_to_blocks(a, cfg) == 0);
@@ -816,9 +860,16 @@ void build_disk_pipeline(const DatasetPaths &paths, const std::string &work_pref
             a.set_input(diskann::Artifact::build_graph, build_graph_dir);   // read graph from step 4
         if (cfg.block_assigning_algo != "none")
             a.set_input(diskann::Artifact::assign_points_to_blocks, assign_points_to_blocks_dir);
+        if (!cfg.disk_vector_faiss_index.empty())
+            a.set_input(diskann::Artifact::train_disk_codec, train_disk_codec_dir);
         BOOST_TEST(run_create_disc_layout(a, cfg) == 0);
         const std::string disk_index = a.resolve(diskann::Artifact::create_disc_layout) + "_disk.index";
         BOOST_TEST(diskann::file_exists(disk_index));
+        if (!cfg.disk_vector_faiss_index.empty())
+        {
+            BOOST_TEST(diskann::file_exists(diskann::disk_layout_codec_path(create_disc_layout_dir)));
+            BOOST_TEST(diskann::file_exists(diskann::disk_layout_codec_meta_path(create_disc_layout_dir)));
+        }
         if (cfg.block_assigning_algo != "none" && !cfg.separate_graph_vector_data)
         {
             // These compatibility copies are emitted only by the combined
@@ -1409,6 +1460,79 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
             return;
         }
         throw;
+    }
+#endif
+}
+
+// ---------------------------------------------------------------------------
+// Faiss-compressed disk-vector reranking. This covers codec sidecar loading,
+// native query-to-code distances, byte-oriented caches, and both physical
+// layouts. Encoding is fused into layout creation.
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(test_search_faiss_compressed_disk_vectors, DiskIndexE2EFixture)
+{
+#ifdef _WINDOWS
+    BOOST_TEST_MESSAGE("skipped (separate graph/vector search requires Linux)");
+#else
+    setup(BackendKind::Local);
+    SyntheticDatasetConfig dcfg;
+    dcfg.base_num = 2000;
+    dcfg.query_num = 20;
+    dcfg.dim = 24;
+    dcfg.gt_k = 10;
+    dcfg.num_clusters = 50;
+    generate_synthetic_dataset(data_dir(), dcfg);
+    const auto paths = resolve_synthetic_dataset(data_dir());
+
+    for (bool separate : {false, true})
+    {
+        const std::string prefix = index_path_prefix() +
+            (separate ? "_compressed_separate" : "_compressed_combined");
+        BuildConfig bcfg;
+        bcfg.base_limit = dcfg.base_num;
+        bcfg.train_limit = dcfg.base_num;
+        bcfg.graph_R = 12;
+        bcfg.graph_L = 24;
+        bcfg.disk_layout_L = 24;
+        bcfg.create_n_starters = 50;
+        bcfg.disk_vector_faiss_index = "SQ4";
+        bcfg.disk_vector_trainset_size = dcfg.base_num;
+        bcfg.separate_graph_vector_data = separate;
+        build_disk_pipeline(paths, prefix, bcfg);
+
+        BOOST_TEST(!diskann::file_exists(
+            diskann::disk_encoded_vector_path(prefix + "/create_disc_layout")));
+
+        auto artifacts = search_artifacts(prefix, paths);
+        if (separate) artifacts.base_path.clear();
+        SearchConfig scfg;
+        scfg.K = 5;
+        scfg.Lvec = {24};
+        scfg.beamwidth = 2;
+        scfg.num_threads = 2;
+        scfg.num_nodes_to_cache = 32;
+        scfg.async_io_queue_depth = 16;
+        scfg.async_monolithic_io = !separate;
+        const SearchResult result = run_search(artifacts, scfg);
+        BOOST_REQUIRE_EQUAL(result.measurements.size(), 1u);
+        BOOST_REQUIRE_EQUAL(result.measurements.front().dists.size(), dcfg.query_num * scfg.K);
+        for (float distance : result.measurements.front().dists)
+        {
+            BOOST_TEST(distance >= 0.0f);
+            BOOST_TEST(distance < std::numeric_limits<float>::max());
+        }
+        if (!separate)
+        {
+            scfg.async_monolithic_io = false;
+            const SearchResult synchronous = run_search(artifacts, scfg);
+            BOOST_REQUIRE_EQUAL(synchronous.measurements.size(), 1u);
+            BOOST_TEST(synchronous.measurements.front().ids == result.measurements.front().ids);
+            BOOST_REQUIRE_EQUAL(synchronous.measurements.front().dists.size(),
+                                result.measurements.front().dists.size());
+            for (size_t i = 0; i < synchronous.measurements.front().dists.size(); ++i)
+                BOOST_TEST(synchronous.measurements.front().dists[i] == result.measurements.front().dists[i],
+                           boost::test_tools::tolerance(1e-6f));
+        }
     }
 #endif
 }

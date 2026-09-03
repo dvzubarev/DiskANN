@@ -31,11 +31,13 @@ template <typename T>
 struct cache_t{
 
     cache_t(size_t dim, uint32_t degree);
-    void resize(size_t max_sz, bool cache_coordinates);
+    void resize(size_t max_sz, bool cache_coordinates, size_t payload_bytes = 0);
 
     std::span<const T> lookup_coord(uint32_t idx) const;
     std::span<const uint32_t> lookup_nns(uint32_t idx) const;
     bool insert(uint32_t idx, const T* coord, uint32_t coord_dim, const uint32_t* nns, uint32_t nns_num);
+    bool insert_payload(uint32_t idx, const uint8_t *payload, size_t payload_bytes,
+                        const uint32_t *nns, uint32_t nns_num);
     bool insert_nhood(uint32_t idx, const uint32_t *nns, uint32_t nns_num);
     void clear();
 
@@ -46,6 +48,13 @@ struct cache_t{
     // coord_cache; The T* in coord_cache are offsets into coord_cache_buf
     std::vector<T> coord_cache_buf_;
     tsl::robin_map<uint32_t, T*> coord_cache_;
+
+    // Opaque disk payload storage used by compressed combined layouts. Kept
+    // alongside the typed API so existing raw-coordinate users remain source
+    // compatible.
+    std::vector<uint8_t> payload_cache_buf_;
+    tsl::robin_map<uint32_t, uint8_t *> payload_cache_;
+    size_t payload_bytes_ = 0;
     size_t max_sz_;
     size_t cached_;
 
