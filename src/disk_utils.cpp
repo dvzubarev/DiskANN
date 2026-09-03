@@ -2128,6 +2128,487 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     diskann::cout << "Output disk index file written to " << output_file << std::endl;
 }
 
+// State shared by the disk-index pipeline stages.  Keep this deliberately as a
+// context rather than growing the argument lists of individual stages.
+template <typename T, typename LabelT> struct disk_index_build_context_t
+{
+    disk_index_build_context_t(
+        const index_artifacts_t &artifacts, const disk_builder_extra_opts_t &extra_opts,
+        fbin_file_t &data_file, Timer &timer, const std::vector<std::string> &param_list,
+        Metric compare_metric, bool use_opq, bool use_filters, uint32_t R, uint32_t L,
+        uint32_t num_threads, uint32_t Lf, size_t build_pq_bytes, double final_index_ram_limit,
+        double indexing_ram_budget, const std::string &labels_file_to_use,
+        const std::string &universal_label, std::unique_ptr<disk_vector_codec_t> &disk_vector_codec,
+        disk_vector_codec_metadata_t &disk_codec_metadata, const fbin_file_t *disk_base_identity_file,
+        bool &have_preencoded_disk_base, bool reorder_data)
+        : artifacts(artifacts), extra_opts(extra_opts), data_file(data_file), timer(timer),
+          param_list(param_list), compare_metric(compare_metric), use_opq(use_opq), use_filters(use_filters),
+          R(R), L(L), num_threads(num_threads), Lf(Lf), build_pq_bytes(build_pq_bytes),
+          final_index_ram_limit(final_index_ram_limit), indexing_ram_budget(indexing_ram_budget),
+          labels_file_to_use(labels_file_to_use), universal_label(universal_label),
+          compress_disk_vectors(!extra_opts.disk_vector_faiss_index.empty()),
+          disk_vector_codec(disk_vector_codec), disk_codec_metadata(disk_codec_metadata),
+          disk_base_identity_file(disk_base_identity_file),
+          have_preencoded_disk_base(have_preencoded_disk_base), reorder_data(reorder_data)
+    {
+        pq_pivots_path = artifacts.resolve(Artifact::train_codec) + "_pq_pivots.bin";
+        pq_compressed_vectors_path = artifacts.resolve(Artifact::encode_base) + "_pq_compressed.bin";
+        center_vecs_path = artifacts.resolve(Artifact::train_starters) + "_starters.bin";
+        center_assignments_file = center_assignments_path(
+            artifacts.resolve(Artifact::assign_base_points_to_centers) + "_starters.bin");
+        mem_index_path = artifacts.resolve_mem_index();
+        starters_graph_path = artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
+
+        disk_index_path = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
+        labels_to_medoids_path = disk_index_path + "_labels_to_medoids.txt";
+        const std::string blocks_mapping_prefix = artifacts.resolve(Artifact::assign_points_to_blocks);
+        idx2block_mapping_path = blocks_mapping_prefix + "_idx2block_map.ibin";
+        block2idx_mapping_path = blocks_mapping_prefix + "_block2idx_map.ibin";
+        vector_idx2block_mapping_path = blocks_mapping_prefix + "_vector_idx2block_map.ibin";
+        vector_block2idx_mapping_path = blocks_mapping_prefix + "_vector_block2idx_map.ibin";
+        disk_vector_mapping_metadata_path = disk_vector_mapping_meta_path(blocks_mapping_prefix);
+
+        trained_disk_codec_path = disk_vector_codec_path(artifacts.resolve(Artifact::train_disk_codec));
+        trained_disk_codec_meta_path = disk_vector_codec_meta_path(artifacts.resolve(Artifact::train_disk_codec));
+        encoded_disk_base_path = disk_encoded_vector_path(artifacts.resolve(Artifact::encode_disk_base));
+        encoded_disk_base_meta_path = disk_encoded_vector_meta_path(artifacts.resolve(Artifact::encode_disk_base));
+        runtime_disk_codec_path = disk_layout_codec_path(artifacts.resolve(Artifact::create_disc_layout));
+        runtime_disk_codec_meta_path = disk_layout_codec_meta_path(artifacts.resolve(Artifact::create_disc_layout));
+        medoids_path = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
+        centroids_path = artifacts.resolve(Artifact::partition_merge) + "_centroids.bin";
+    }
+
+    const index_artifacts_t &artifacts;
+    const disk_builder_extra_opts_t &extra_opts;
+    fbin_file_t &data_file;
+    Timer &timer;
+    const std::vector<std::string> &param_list;
+    Metric compare_metric;
+    bool use_opq;
+    bool use_filters;
+    uint32_t R;
+    uint32_t L;
+    uint32_t num_threads;
+    uint32_t Lf;
+    size_t build_pq_bytes;
+    double final_index_ram_limit;
+    double indexing_ram_budget;
+    std::string labels_file_to_use;
+    std::string universal_label;
+
+    bool compress_disk_vectors;
+    std::unique_ptr<disk_vector_codec_t> &disk_vector_codec;
+    disk_vector_codec_metadata_t &disk_codec_metadata;
+    const fbin_file_t *disk_base_identity_file;
+    bool &have_preencoded_disk_base;
+    bool reorder_data;
+
+    std::string pq_pivots_path;
+    std::string pq_compressed_vectors_path;
+    std::string center_vecs_path;
+    std::string center_assignments_file;
+    std::string labels_to_medoids_path;
+    std::string mem_index_path;
+    std::string starters_graph_path;
+    std::string disk_index_path;
+    std::string idx2block_mapping_path;
+    std::string block2idx_mapping_path;
+    std::string vector_idx2block_mapping_path;
+    std::string vector_block2idx_mapping_path;
+    std::string disk_vector_mapping_metadata_path;
+    std::string trained_disk_codec_path;
+    std::string trained_disk_codec_meta_path;
+    std::string encoded_disk_base_path;
+    std::string encoded_disk_base_meta_path;
+    std::string runtime_disk_codec_path;
+    std::string runtime_disk_codec_meta_path;
+    std::string medoids_path;
+    std::string centroids_path;
+};
+
+template <typename T, typename LabelT>
+void prepare_disk_vectors_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    if (!context.compress_disk_vectors)
+        return;
+
+    const auto &extra_opts = context.extra_opts;
+    const bool train_codec = extra_opts.work_mode & WM_TRAIN_DISK_CODEC;
+    const bool encode_base = extra_opts.work_mode & WM_ENCODE_DISK_BASE;
+    const bool create_layout = extra_opts.work_mode & WM_CREATE_DISC_LAYOUT;
+    if (context.use_filters || context.reorder_data)
+        throw ANNException("--disk_vector_faiss_index does not support filters or reorder data", -1);
+
+    const bool codec_is_needed = train_codec || encode_base || create_layout ||
+                                 (extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS);
+    context.timer.reset();
+    if (!codec_is_needed)
+        (void)disk_vector_codec_t::create(context.data_file.dim, extra_opts.disk_vector_faiss_index);
+
+    if (train_codec){
+        context.disk_codec_metadata =
+            train_disk_vector_codec<T>(
+                                       context.data_file, extra_opts.disk_vector_faiss_index,
+                                       extra_opts.disk_vector_trainset_size,
+                                       context.trained_disk_codec_path, context.trained_disk_codec_meta_path,
+                                       context.disk_base_identity_file->path);
+        diskann::cout << context.timer.elapsed_seconds_for_step("training disk vectors") << std::endl;
+        context.timer.reset();
+    }
+
+    if (encode_base || create_layout || (extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS))
+    {
+        if (!file_exists(context.trained_disk_codec_path) || !file_exists(context.trained_disk_codec_meta_path))
+            throw ANNException("Disk-vector compression requires the train_disk_codec artifact", -1);
+        context.disk_vector_codec =
+            std::make_unique<disk_vector_codec_t>(disk_vector_codec_t::load(context.trained_disk_codec_path));
+        context.disk_codec_metadata = read_disk_vector_metadata(context.trained_disk_codec_meta_path);
+        validate_disk_vector_codec_metadata(context.disk_codec_metadata, *context.disk_vector_codec,
+                                            disk_vector_metadata_kind::trained_codec);
+        if (context.disk_codec_metadata.factory != extra_opts.disk_vector_faiss_index ||
+            context.disk_codec_metadata.original_dim != context.data_file.dim ||
+            context.disk_codec_metadata.element_type != disk_vector_element_type_for<T>() ||
+            context.disk_codec_metadata.element_width != sizeof(T))
+            throw ANNException("Routed disk-vector codec does not match the requested factory or base type", -1);
+    }
+
+    const bool encoded_files_exist = (encode_base || create_layout) &&
+                                     (file_exists(context.encoded_disk_base_path) ||
+                                      file_exists(context.encoded_disk_base_meta_path));
+    if (encoded_files_exist)
+    {
+        if (!file_exists(context.encoded_disk_base_path) || !file_exists(context.encoded_disk_base_meta_path))
+            throw ANNException("Incomplete encode_disk_base artifact", -1);
+        validate_disk_encoded_vectors(context.encoded_disk_base_path, context.encoded_disk_base_meta_path,
+                                      *context.disk_vector_codec, *context.disk_base_identity_file,
+                                      disk_vector_element_type_for<T>(), sizeof(T));
+        context.have_preencoded_disk_base = true;
+    }
+
+    // In an encode+layout job, absence of reusable encoded vectors selects the
+    // bounded fused source in create_disk_layout_stage.
+    if (encode_base && !create_layout && !context.have_preencoded_disk_base)
+    {
+        encode_disk_vector_base<T>(context.data_file, *context.disk_vector_codec, context.disk_codec_metadata,
+                                   extra_opts.disk_vector_encode_batch_bytes, context.encoded_disk_base_path,
+                                   context.encoded_disk_base_meta_path, context.disk_base_identity_file);
+        context.have_preencoded_disk_base = true;
+        
+        diskann::cout << context.timer.elapsed_seconds_for_step("encoding base vectors with disk encoder") << std::endl;
+    }
+    if (create_layout && !encode_base && !context.have_preencoded_disk_base)
+        throw ANNException(
+            "create_disc_layout with disk-vector compression requires encode_disk_base input or WM_ENCODE_DISK_BASE",
+            -1);
+
+}
+
+template <typename T, typename LabelT>
+void generate_quantized_data_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    auto &data_file = context.data_file;
+    const auto &extra_opts = context.extra_opts;
+    const bool train_codec = (extra_opts.work_mode & WM_TRAIN_CODEC) && !file_exists(context.pq_pivots_path);
+    const bool encode_base = extra_opts.work_mode & WM_ENCODE_BASE;
+    if (!train_codec && !encode_base)
+        return;
+
+    context.timer.reset();
+
+    size_t num_pq_chunks = (size_t)(std::floor)(uint64_t(context.final_index_ram_limit / data_file.num_points));
+    num_pq_chunks = num_pq_chunks <= 0 ? 1 : num_pq_chunks;
+    num_pq_chunks = num_pq_chunks > data_file.dim ? data_file.dim : num_pq_chunks;
+    num_pq_chunks = num_pq_chunks > MAX_PQ_CHUNKS ? MAX_PQ_CHUNKS : num_pq_chunks;
+
+    if (context.param_list.size() >= 9 && atoi(context.param_list[8].c_str()) <= MAX_PQ_CHUNKS &&
+        atoi(context.param_list[8].c_str()) > 0)
+    {
+        std::cout << "Use quantized dimension (QD) to overwrite derived quantized dimension from search_DRAM_budget (B)"
+                  << std::endl;
+        num_pq_chunks = atoi(context.param_list[8].c_str());
+    }
+
+    if (extra_opts.faiss_index.empty())
+    {
+        diskann::cout << "Compressing " << data_file.dim << "-dimensional data into " << num_pq_chunks
+                      << " bytes per vector." << std::endl;
+        generate_quantized_data<T>(data_file, context.pq_pivots_path, context.pq_compressed_vectors_path,
+                                   context.compare_metric, num_pq_chunks, context.use_opq, extra_opts.trainset_size,
+                                   extra_opts.work_mode);
+    }
+    else
+    {
+        diskann::cout << "Compressing " << data_file.dim << "-dimensional data data with faiss ("
+                      << extra_opts.faiss_index << ")" << std::endl;
+        faiss_generate_mcq_data<T>(extra_opts, data_file, context.pq_pivots_path,
+                                   context.pq_compressed_vectors_path, context.compare_metric,
+                                   extra_opts.faiss_index, extra_opts.work_mode);
+    }
+    diskann::cout << context.timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
+}
+
+template <typename T, typename LabelT>
+void build_graph_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    auto &data_file = context.data_file;
+    if (!((extra_opts.work_mode & WM_BUILD_GRAPH) || work_mode_is_partitioned(extra_opts.work_mode)))
+        return;
+
+    context.timer.reset();
+    if (data_file.num_points == 0)
+        throw std::runtime_error("Cannot build an index for an empty dataset");
+    const double sampling_rate = std::min(1.0, 1'000'000.0 / static_cast<double>(data_file.num_points));
+    diskann::build_merged_vamana_index<T, LabelT>(
+        extra_opts, data_file, diskann::Metric::L2, context.L, context.R, sampling_rate,
+        context.indexing_ram_budget, context.artifacts, context.build_pq_bytes, context.use_opq,
+        context.num_threads, context.use_filters, context.labels_file_to_use,
+        context.labels_to_medoids_path, context.universal_label, context.Lf);
+    diskann::cout << context.timer.elapsed_seconds_for_step("building merged graph index") << std::endl;
+}
+
+template <typename T, typename LabelT>
+void train_starters_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    if (!(extra_opts.work_mode & WM_TRAIN_STARTERS) || extra_opts.create_n_starters == 0)
+        return;
+    context.timer.reset();
+    train_starters<T>(context.data_file, context.center_vecs_path, diskann::Metric::L2, extra_opts);
+    diskann::cout << context.timer.elapsed_seconds_for_step("train starters") << std::endl;
+}
+
+template <typename T, typename LabelT>
+void assign_base_points_to_centers_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    if (!(extra_opts.work_mode & WM_ASSIGN_BASE_POINTS_TO_CENTERS) ||
+        extra_opts.create_base_topk_assignment == 0)
+        return;
+    context.timer.reset();
+    assign_base_points_to_centers<T>(context.data_file, context.center_vecs_path,
+                                     context.center_assignments_file, extra_opts);
+    diskann::cout << context.timer.elapsed_seconds_for_step("assign base points to centers") << std::endl;
+}
+
+template <typename T, typename LabelT>
+void assign_starters_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    if (!((extra_opts.work_mode & WM_ASSIGN_STARTERS) &&
+          (extra_opts.create_n_starters > 0 || file_exists(context.center_vecs_path))))
+        return;
+    context.timer.reset();
+    assign_starters<T>(context.data_file, context.mem_index_path, context.center_vecs_path,
+                       context.starters_graph_path, context.R, extra_opts);
+    diskann::cout << context.timer.elapsed_seconds_for_step("assign starters") << std::endl;
+}
+
+template <typename T, typename LabelT>
+size_t graph_points_per_layout_block(const disk_index_build_context_t<T, LabelT> &context)
+{
+    mmaped_graph_t layout_graph(context.mem_index_path, context.data_file.num_points);
+    const uint64_t graph_bytes =
+        (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
+    if (!context.extra_opts.separate_graph_vector_data)
+    {
+        const uint64_t payload_bytes = context.compress_disk_vectors ? context.disk_vector_codec->code_size()
+                                                                      : context.data_file.dim * sizeof(T);
+        const size_t capacity = defaults::SECTOR_LEN / (payload_bytes + graph_bytes);
+        if (capacity == 0)
+            throw ANNException("Combined graph/vector record does not fit in --block_size", -1);
+        return capacity;
+    }
+
+    if (graph_bytes > context.extra_opts.block_size)
+        throw ANNException("Graph record does not fit in --block_size", -1);
+    return context.extra_opts.block_size / graph_bytes;
+}
+
+template <typename T, typename LabelT>
+size_t vector_points_per_layout_block(const disk_index_build_context_t<T, LabelT> &context)
+{
+    const uint64_t vector_bytes = context.compress_disk_vectors ? context.disk_vector_codec->code_size()
+                                                                 : context.data_file.dim * sizeof(T);
+    return vector_bytes <= context.extra_opts.vector_block_size
+               ? context.extra_opts.vector_block_size / vector_bytes
+               : 1;
+}
+
+static void save_blocks_mapping(const blocks_mapping_t &mapping, const std::string &idx_path,
+                                const std::string &block_path)
+{
+    mapping.validate();
+    save_bin(idx_path, mapping.idx2block_.data(), mapping.idx2block_.size(), 1);
+    save_bin(block_path, mapping.block2idx_.data(), mapping.num_blocks(), mapping.points_per_block_);
+}
+
+template <typename T, typename LabelT>
+std::unique_ptr<blocks_mapping_t> load_blocks_mapping(const disk_index_build_context_t<T, LabelT> &context,
+                                                       size_t points_per_block, const std::string &idx_path,
+                                                       const std::string &block_path)
+{
+    auto mapping = std::make_unique<blocks_mapping_t>(context.data_file.num_points, points_per_block);
+    std::unique_ptr<uint32_t[]> idx2block;
+    std::unique_ptr<uint32_t[]> block2idx;
+    size_t idx_rows = 0, idx_cols = 0, block_rows = 0, block_cols = 0;
+    load_bin<uint32_t>(idx_path, idx2block, idx_rows, idx_cols);
+    load_bin<uint32_t>(block_path, block2idx, block_rows, block_cols);
+    if (idx_rows != context.data_file.num_points || idx_cols != 1 ||
+        block_rows != mapping->num_blocks() || block_cols != points_per_block)
+        throw ANNException("Block mapping dimensions do not match the requested disk layout", -1);
+    mapping->idx2block_.assign(idx2block.get(), idx2block.get() + idx_rows);
+    mapping->block2idx_.assign(block2idx.get(), block2idx.get() + block_rows * block_cols);
+    mapping->validate();
+    return mapping;
+}
+
+template <typename T, typename LabelT>
+void assign_points_to_blocks_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    if (!(extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS) || extra_opts.block_assigning_algo == "none")
+        return;
+
+    context.timer.reset();
+    blocks_mapping_t graph_mapping = assign_points_to_blocks<T>(
+        context.data_file, context.center_vecs_path, context.mem_index_path, diskann::Metric::L2,
+        graph_points_per_layout_block(context), extra_opts, true, false, context.center_assignments_file);
+    save_blocks_mapping(graph_mapping, context.idx2block_mapping_path, context.block2idx_mapping_path);
+    diskann::cout << context.timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
+    context.timer.reset();
+
+
+    if (extra_opts.separate_graph_vector_data)
+    {
+        blocks_mapping_t vector_mapping = assign_points_to_blocks<T>(
+            context.data_file, context.center_vecs_path, context.mem_index_path, diskann::Metric::L2,
+            vector_points_per_layout_block(context), extra_opts, true, true, context.center_assignments_file);
+        save_blocks_mapping(vector_mapping, context.vector_idx2block_mapping_path,
+                            context.vector_block2idx_mapping_path);
+        diskann::cout << context.timer.elapsed_seconds_for_step("assigning vectors to blocks") << std::endl;
+    }
+    if (context.compress_disk_vectors)
+    {
+        auto mapping_metadata = context.disk_codec_metadata;
+        mapping_metadata.kind = disk_vector_metadata_kind::block_mapping;
+        mapping_metadata.source_point_count = context.data_file.num_points;
+        mapping_metadata.base_identity = disk_vector_base_identity(
+            *context.disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
+        write_disk_vector_metadata(context.disk_vector_mapping_metadata_path, mapping_metadata);
+    }
+}
+
+template <typename T, typename LabelT>
+void create_disk_layout_stage(disk_index_build_context_t<T, LabelT> &context)
+{
+    const auto &extra_opts = context.extra_opts;
+    auto &data_file = context.data_file;
+    if (!(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT))
+        return;
+
+    context.timer.reset();
+    std::unique_ptr<blocks_mapping_t> graph_mapping;
+    std::unique_ptr<blocks_mapping_t> vector_mapping;
+    if (extra_opts.block_assigning_algo != "none")
+    {
+        if (context.compress_disk_vectors)
+        {
+            if (!file_exists(context.disk_vector_mapping_metadata_path))
+                throw ANNException("Compressed layout block mapping is missing disk-vector metadata", -1);
+            const auto mapping_metadata = read_disk_vector_metadata(context.disk_vector_mapping_metadata_path);
+            validate_disk_vector_codec_metadata(mapping_metadata, *context.disk_vector_codec,
+                                                disk_vector_metadata_kind::block_mapping);
+            if (mapping_metadata.source_point_count != data_file.num_points ||
+                mapping_metadata.base_identity != disk_vector_base_identity(
+                    *context.disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T)))
+                throw ANNException("Block mapping was generated for a different disk-vector base", -1);
+        }
+        graph_mapping = load_blocks_mapping(context, graph_points_per_layout_block(context),
+                                            context.idx2block_mapping_path, context.block2idx_mapping_path);
+        if (extra_opts.separate_graph_vector_data)
+            vector_mapping = load_blocks_mapping(context, vector_points_per_layout_block(context),
+                                                 context.vector_idx2block_mapping_path,
+                                                 context.vector_block2idx_mapping_path);
+    }
+
+    if (context.compress_disk_vectors)
+    {
+        context.disk_codec_metadata.kind = disk_vector_metadata_kind::layout_codec;
+        context.disk_codec_metadata.source_point_count = data_file.num_points;
+        context.disk_codec_metadata.base_identity = disk_vector_base_identity(
+            *context.disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
+        context.disk_codec_metadata.build_id = static_cast<uint64_t>(
+            std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        disk_layout_vector_source<T> vector_source(
+            data_file,
+            context.have_preencoded_disk_base ? disk_layout_vector_source<T>::mode_t::pre_encoded
+                                              : disk_layout_vector_source<T>::mode_t::fused,
+            context.disk_vector_codec.get(),
+            context.have_preencoded_disk_base ? context.encoded_disk_base_path : std::string{},
+            extra_opts.disk_vector_encode_batch_bytes);
+        if (!extra_opts.separate_graph_vector_data)
+            create_disk_layout_with_source<T>(data_file, context.mem_index_path, context.disk_index_path,
+                                              graph_mapping.get(), vector_source, &context.disk_codec_metadata);
+        else if (graph_mapping && vector_mapping)
+            create_separate_disk_layout_with_source<T>(
+                data_file, context.mem_index_path, context.disk_index_path, extra_opts.block_size,
+                extra_opts.vector_block_size, *graph_mapping, *vector_mapping, vector_source,
+                &context.disk_codec_metadata);
+        else if (!graph_mapping && !vector_mapping)
+            create_separate_disk_layout_with_source<T>(
+                data_file, context.mem_index_path, context.disk_index_path, extra_opts.block_size,
+                extra_opts.vector_block_size, vector_source, &context.disk_codec_metadata);
+        else
+            throw ANNException("Separate layout requires both graph and vector mappings", -1);
+    }
+    else if (extra_opts.separate_graph_vector_data)
+    {
+        if (context.use_filters)
+            throw ANNException("--separate_graph_vector_data requires an unfiltered index", -1);
+        if (graph_mapping && vector_mapping)
+            create_separate_disk_layout<T>(data_file, context.mem_index_path, context.disk_index_path,
+                                           extra_opts.block_size, extra_opts.vector_block_size,
+                                           *graph_mapping, *vector_mapping);
+        else if (!graph_mapping && !vector_mapping)
+            create_separate_disk_layout<T>(data_file, context.mem_index_path, context.disk_index_path,
+                                           extra_opts.block_size, extra_opts.vector_block_size);
+        else
+            throw ANNException("Separate layout requires both graph and vector mappings", -1);
+    }
+    else if (graph_mapping)
+        diskann::create_disk_layout<T>(data_file, context.mem_index_path, context.disk_index_path, *graph_mapping);
+    else
+        diskann::create_disk_layout<T>(data_file, context.mem_index_path, context.disk_index_path, "");
+
+    if (context.compress_disk_vectors)
+    {
+        try
+        {
+            copy_file(context.trained_disk_codec_path, context.runtime_disk_codec_path);
+            write_disk_vector_metadata(context.runtime_disk_codec_meta_path, context.disk_codec_metadata);
+        }
+        catch (...)
+        {
+            delete_file(context.runtime_disk_codec_path);
+            delete_file(context.runtime_disk_codec_meta_path);
+            delete_file(context.disk_index_path);
+            if (extra_opts.separate_graph_vector_data)
+                delete_file(separate_vector_path(context.disk_index_path));
+            throw;
+        }
+    }
+    diskann::cout << context.timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
+
+    const std::string layout_prefix = context.artifacts.resolve(Artifact::create_disc_layout);
+    const std::string dst_medoids = layout_prefix + "_medoids.bin";
+    const std::string dst_centroids = layout_prefix + "_centroids.bin";
+    if (context.medoids_path != dst_medoids && file_exists(context.medoids_path))
+        copy_file(context.medoids_path, dst_medoids);
+    if (context.centroids_path != dst_centroids && file_exists(context.centroids_path))
+        copy_file(context.centroids_path, dst_centroids);
+}
+
 template <typename T, typename LabelT>
 int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildParameters,
                      diskann::Metric compareMetric, bool use_opq, bool use_filters,
@@ -2213,33 +2694,9 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     std::string labels_file_original = label_file;
     const std::string &index_prefix_path = artifacts.output_prefix;
     std::string labels_file_to_use = index_prefix_path + "_label_formatted.txt";
-    std::string pq_pivots_path = artifacts.resolve(Artifact::train_codec) + "_pq_pivots.bin";
-    std::string pq_compressed_vectors_path = artifacts.resolve(Artifact::encode_base) + "_pq_compressed.bin";
-    const std::string trained_disk_codec_path = disk_vector_codec_path(artifacts.resolve(Artifact::train_disk_codec));
-    const std::string trained_disk_codec_meta_path = disk_vector_codec_meta_path(artifacts.resolve(Artifact::train_disk_codec));
-    const std::string encoded_disk_base_path = disk_encoded_vector_path(artifacts.resolve(Artifact::encode_disk_base));
-    const std::string encoded_disk_base_meta_path = disk_encoded_vector_meta_path(artifacts.resolve(Artifact::encode_disk_base));
-    const std::string runtime_disk_codec_path = disk_layout_codec_path(artifacts.resolve(Artifact::create_disc_layout));
-    const std::string runtime_disk_codec_meta_path = disk_layout_codec_meta_path(artifacts.resolve(Artifact::create_disc_layout));
-    // The mem index is produced by partition_merge (partitioned) or build_graph (non-partitioned).
+    // These are needed during preprocessing and cleanup before/after the staged context exists.
     std::string mem_index_path = artifacts.resolve_mem_index();
     std::string disk_index_path = artifacts.resolve(Artifact::create_disc_layout) + "_disk.index";
-    std::string blocks_mapping_prefix = artifacts.resolve(Artifact::assign_points_to_blocks);
-    std::string idx2block_mapping_path = blocks_mapping_prefix + "_idx2block_map.ibin";
-    std::string block2idx_mapping_path = blocks_mapping_prefix + "_block2idx_map.ibin";
-    std::string vector_idx2block_mapping_path = blocks_mapping_prefix + "_vector_idx2block_map.ibin";
-    std::string vector_block2idx_mapping_path = blocks_mapping_prefix + "_vector_block2idx_map.ibin";
-    const std::string disk_vector_mapping_metadata_path = disk_vector_mapping_meta_path(blocks_mapping_prefix);
-    std::string medoids_path = artifacts.resolve(Artifact::partition_merge) + "_medoids.bin";
-    std::string centroids_path = artifacts.resolve(Artifact::partition_merge) + "_centroids.bin";
-    std::string center_vecs_path = artifacts.resolve(Artifact::train_starters) + "_starters.bin";
-    std::string center_assignments_file = center_assignments_path(
-        artifacts.resolve(Artifact::assign_base_points_to_centers) + "_starters.bin");
-    // The starter->base graph is produced by assign_starters and read only at
-    // search; it lives under the assign_starters prefix.
-    std::string starters_graph_path = artifacts.resolve(Artifact::assign_starters) + "_starters.bin_graph.bin";
-
-    std::string labels_to_medoids_path = disk_index_path + "_labels_to_medoids.txt";
     std::string mem_labels_file = mem_index_path + "_labels.txt";
     std::string disk_labels_file = disk_index_path + "_labels.txt";
     std::string mem_univ_label_file = mem_index_path + "_universal_label.txt";
@@ -2349,9 +2806,6 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     Timer timer;
 
     const bool compress_disk_vectors = !extra_opts.disk_vector_faiss_index.empty();
-    const bool train_disk_codec_mode = extra_opts.work_mode & WM_TRAIN_DISK_CODEC;
-    const bool encode_disk_base_mode = extra_opts.work_mode & WM_ENCODE_DISK_BASE;
-    const bool create_layout_mode = extra_opts.work_mode & WM_CREATE_DISC_LAYOUT;
     std::unique_ptr<fbin_file_t> logical_disk_base;
     const fbin_file_t *disk_base_identity_file = &data_file;
     if (compress_disk_vectors && data_file.path != base_file)
@@ -2363,352 +2817,30 @@ int build_disk_index(const index_artifacts_t &artifacts, const char *indexBuildP
     disk_vector_codec_metadata_t disk_codec_metadata;
     bool have_preencoded_disk_base = false;
 
-    if (compress_disk_vectors)
-    {
-        if (use_filters || reorder_data)
-            throw ANNException("--disk_vector_faiss_index does not support filters or reorder data", -1);
+    disk_index_build_context_t<T, LabelT> build_context(
+        artifacts, extra_opts, data_file, timer, param_list, compareMetric, use_opq, use_filters,
+        R, L, num_threads, Lf, build_pq_bytes, final_index_ram_limit, indexing_ram_budget,
+        labels_file_to_use, universal_label, disk_vector_codec, disk_codec_metadata,
+        disk_base_identity_file, have_preencoded_disk_base, reorder_data);
 
-        const bool disk_codec_is_needed = train_disk_codec_mode || encode_disk_base_mode || create_layout_mode ||
-                                               (extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS);
-        if (!disk_codec_is_needed)
-            (void)disk_vector_codec_t::create(data_file.dim, extra_opts.disk_vector_faiss_index);
+    prepare_disk_vectors_stage(build_context);
+    generate_quantized_data_stage(build_context);
 
-        if (train_disk_codec_mode)
-        {
-            disk_codec_metadata = train_disk_vector_codec<T>(
-                data_file, extra_opts.disk_vector_faiss_index, extra_opts.disk_vector_trainset_size,
-                trained_disk_codec_path, trained_disk_codec_meta_path, disk_base_identity_file->path);
-        }
-
-        if (encode_disk_base_mode || create_layout_mode ||
-            (extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS))
-        {
-            if (!file_exists(trained_disk_codec_path) || !file_exists(trained_disk_codec_meta_path))
-                throw ANNException("Disk-vector compression requires the train_disk_codec artifact", -1);
-            disk_vector_codec = std::make_unique<disk_vector_codec_t>(
-                disk_vector_codec_t::load(trained_disk_codec_path));
-            disk_codec_metadata = read_disk_vector_metadata(trained_disk_codec_meta_path);
-            validate_disk_vector_codec_metadata(disk_codec_metadata, *disk_vector_codec,
-                                                disk_vector_metadata_kind::trained_codec);
-            if (disk_codec_metadata.factory != extra_opts.disk_vector_faiss_index ||
-                disk_codec_metadata.original_dim != data_file.dim ||
-                disk_codec_metadata.element_type != disk_vector_element_type_for<T>() ||
-                disk_codec_metadata.element_width != sizeof(T))
-                throw ANNException("Routed disk-vector codec does not match the requested factory or base type", -1);
-        }
-
-        const bool encoded_files_exist = (encode_disk_base_mode || create_layout_mode) &&
-                                         (file_exists(encoded_disk_base_path) || file_exists(encoded_disk_base_meta_path));
-        if (encoded_files_exist)
-        {
-            if (!file_exists(encoded_disk_base_path) || !file_exists(encoded_disk_base_meta_path))
-                throw ANNException("Incomplete encode_disk_base artifact", -1);
-            validate_disk_encoded_vectors(encoded_disk_base_path, encoded_disk_base_meta_path, *disk_vector_codec,
-                                          *disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
-            have_preencoded_disk_base = true;
-        }
-
-        // Materialize only an encode-only invocation. In an encode+layout job,
-        // absence of a reusable input selects the bounded fused source below.
-        if (encode_disk_base_mode && !create_layout_mode && !have_preencoded_disk_base)
-        {
-            encode_disk_vector_base<T>(data_file, *disk_vector_codec, disk_codec_metadata,
-                                       extra_opts.disk_vector_encode_batch_bytes,
-                                       encoded_disk_base_path, encoded_disk_base_meta_path,
-                                       disk_base_identity_file);
-            have_preencoded_disk_base = true;
-        }
-        if (create_layout_mode && !encode_disk_base_mode && !have_preencoded_disk_base)
-            throw ANNException("create_disc_layout with disk-vector compression requires encode_disk_base input or WM_ENCODE_DISK_BASE", -1);
-    }
-
-    if(extra_opts.faiss_index.empty()){
-        size_t num_pq_chunks = (size_t)(std::floor)(uint64_t(final_index_ram_limit / data_file.num_points));
-
-        num_pq_chunks = num_pq_chunks <= 0 ? 1 : num_pq_chunks;
-        num_pq_chunks = num_pq_chunks > data_file.dim ? data_file.dim : num_pq_chunks;
-        num_pq_chunks = num_pq_chunks > MAX_PQ_CHUNKS ? MAX_PQ_CHUNKS : num_pq_chunks;
-
-        if (param_list.size() >= 9 && atoi(param_list[8].c_str()) <= MAX_PQ_CHUNKS && atoi(param_list[8].c_str()) > 0)
-        {
-            std::cout << "Use quantized dimension (QD) to overwrite derived quantized "
-                         "dimension from search_DRAM_budget (B)"
-                      << std::endl;
-            num_pq_chunks = atoi(param_list[8].c_str());
-        }
-
-        diskann::cout << "Compressing " << data_file.dim << "-dimensional data into "
-        << num_pq_chunks << " bytes per vector."<< std::endl;
-        generate_quantized_data<T>(data_file, pq_pivots_path, pq_compressed_vectors_path, compareMetric,
-                                   num_pq_chunks, use_opq, extra_opts.trainset_size, extra_opts.work_mode);
-
-
-    }else{
-        diskann::cout << "Compressing " << data_file.dim << "-dimensional data data with faiss ("
-        << extra_opts.faiss_index << ")"<< std::endl;
-        faiss_generate_mcq_data<T>(extra_opts, data_file, pq_pivots_path, pq_compressed_vectors_path,
-                                   compareMetric, extra_opts.faiss_index, extra_opts.work_mode);
-    }
-
-
-
-    diskann::cout << timer.elapsed_seconds_for_step("generating quantized data") << std::endl;
-
-    if(extra_opts.work_mode & WM_TRAIN_STARTERS and extra_opts.create_n_starters > 0){
-        train_starters<T>(data_file, center_vecs_path, diskann::Metric::L2, extra_opts);
-        diskann::cout << timer.elapsed_seconds_for_step("train starters") << std::endl;
-    }
-
-    if ((extra_opts.work_mode & WM_ASSIGN_BASE_POINTS_TO_CENTERS) &&
-        extra_opts.create_base_topk_assignment != 0)
-    {
-        timer.reset();
-        assign_base_points_to_centers<T>(data_file, center_vecs_path, center_assignments_file, extra_opts);
-        diskann::cout << timer.elapsed_seconds_for_step("assign base points to centers") << std::endl;
-    }
+    train_starters_stage(build_context);
+    assign_base_points_to_centers_stage(build_context);
 
 // Gopal. Splitting diskann_dll into separate DLLs for search and build.
 // This code should only be available in the "build" DLL.
 #if defined(DISKANN_RELEASE_UNUSED_TCMALLOC_MEMORY_AT_CHECKPOINTS) && defined(DISKANN_BUILD)
     MallocExtension::instance()->ReleaseFreeMemory();
 #endif
-    // A partition stage is itself a graph-build request. It may be submitted
-    // without WM_BUILD_GRAPH when the three stages run as separate jobs.
-    if ((extra_opts.work_mode & WM_BUILD_GRAPH) || work_mode_is_partitioned(extra_opts.work_mode))
-    {
-        // Whether it is cosine or inner product, we still use L2 due to preprocessing.
-        timer.reset();
-
-        if (data_file.num_points == 0)
-            throw std::runtime_error("Cannot build an index for an empty dataset");
-
-        const double sampling_rate = std::min(1.0, 1'000'000.0 / static_cast<double>(data_file.num_points));
-
-        // This owns both the one-shot and partitioned orchestration. For a
-        // non-Vamana graph it delegates each materialized shard to
-        // dispatch_index_building, whose graph format is consumable by
-        // merge_shards.
-        diskann::build_merged_vamana_index<T, LabelT>(extra_opts, data_file, diskann::Metric::L2, L, R, sampling_rate,
-                                                      indexing_ram_budget, artifacts, build_pq_bytes, use_opq,
-                                                      num_threads, use_filters, labels_file_to_use,
-                                                      labels_to_medoids_path, universal_label, Lf);
-        diskann::cout << timer.elapsed_seconds_for_step("building merged graph index") << std::endl;
-    }
+    build_graph_stage(build_context);
 
 
-    if(extra_opts.work_mode & WM_ASSIGN_STARTERS and (extra_opts.create_n_starters > 0 or file_exists(center_vecs_path))){
-        timer.reset();
+    assign_starters_stage(build_context);
 
-        assign_starters<T>(data_file,
-                           mem_index_path,
-                           center_vecs_path,
-                           starters_graph_path,
-                           R,
-                           extra_opts);
-        diskann::cout << timer.elapsed_seconds_for_step("assign starters") << std::endl;
-    }
-
-    timer.reset();
-
-    auto graph_points_per_layout_block = [&]() -> size_t {
-        mmaped_graph_t layout_graph(mem_index_path, data_file.num_points);
-        const uint64_t graph_bytes =
-            (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
-        if (!extra_opts.separate_graph_vector_data)
-        {
-            const uint64_t payload_bytes = compress_disk_vectors ? disk_vector_codec->code_size()
-                                                                 : data_file.dim * sizeof(T);
-            const size_t capacity = defaults::SECTOR_LEN / (payload_bytes + graph_bytes);
-            if (capacity == 0)
-                throw ANNException("Combined graph/vector record does not fit in --block_size", -1);
-            return capacity;
-        }
-
-        if (graph_bytes > extra_opts.block_size)
-            throw ANNException("Graph record does not fit in --block_size", -1);
-        return extra_opts.block_size / graph_bytes;
-    };
-    auto vector_points_per_layout_block = [&]() -> size_t {
-        const uint64_t vector_bytes = compress_disk_vectors ? disk_vector_codec->code_size()
-                                                             : static_cast<uint64_t>(data_file.dim) * sizeof(T);
-        return vector_bytes <= extra_opts.vector_block_size ? extra_opts.vector_block_size / vector_bytes : 1;
-    };
-
-    if ((extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS) && extra_opts.block_assigning_algo != "none")
-    {
-        auto save_mapping = [&](const blocks_mapping_t &mapping, const std::string &idx_path,
-                                const std::string &block_path) {
-            mapping.validate();
-            save_bin(idx_path, mapping.idx2block_.data(), mapping.idx2block_.size(), 1);
-            save_bin(block_path, mapping.block2idx_.data(), mapping.num_blocks(), mapping.points_per_block_);
-        };
-        blocks_mapping_t graph_mapping = assign_points_to_blocks<T>(
-            data_file, center_vecs_path, mem_index_path, diskann::Metric::L2,
-            graph_points_per_layout_block(), extra_opts, true, false, center_assignments_file);
-        save_mapping(graph_mapping, idx2block_mapping_path, block2idx_mapping_path);
-        if (extra_opts.separate_graph_vector_data)
-        {
-            blocks_mapping_t vector_mapping = assign_points_to_blocks<T>(
-                data_file, center_vecs_path, mem_index_path, diskann::Metric::L2,
-                vector_points_per_layout_block(), extra_opts, true, true, center_assignments_file);
-            save_mapping(vector_mapping, vector_idx2block_mapping_path, vector_block2idx_mapping_path);
-        }
-        if (compress_disk_vectors)
-        {
-            auto mapping_metadata = disk_codec_metadata;
-            mapping_metadata.kind = disk_vector_metadata_kind::block_mapping;
-            mapping_metadata.source_point_count = data_file.num_points;
-            mapping_metadata.base_identity = disk_vector_base_identity(
-                *disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
-            write_disk_vector_metadata(disk_vector_mapping_metadata_path, mapping_metadata);
-        }
-        diskann::cout << timer.elapsed_seconds_for_step("assigning points to blocks") << std::endl;
-    }
-
-    timer.reset();
-
-    if(extra_opts.work_mode & WM_CREATE_DISC_LAYOUT){
-        std::unique_ptr<blocks_mapping_t> graph_mapping;
-        std::unique_ptr<blocks_mapping_t> vector_mapping;
-        auto load_mapping = [&](size_t points_per_block, const std::string &idx_path,
-                                const std::string &block_path) {
-            auto mapping = std::make_unique<blocks_mapping_t>(data_file.num_points, points_per_block);
-            std::unique_ptr<uint32_t[]> idx2block;
-            std::unique_ptr<uint32_t[]> block2idx;
-            size_t idx_rows = 0, idx_cols = 0, block_rows = 0, block_cols = 0;
-            load_bin<uint32_t>(idx_path, idx2block, idx_rows, idx_cols);
-            load_bin<uint32_t>(block_path, block2idx, block_rows, block_cols);
-            if (idx_rows != data_file.num_points || idx_cols != 1 ||
-                block_rows != mapping->num_blocks() || block_cols != points_per_block)
-                throw ANNException("Block mapping dimensions do not match the requested disk layout", -1);
-            mapping->idx2block_.assign(idx2block.get(), idx2block.get() + idx_rows);
-            mapping->block2idx_.assign(block2idx.get(), block2idx.get() + block_rows * block_cols);
-            mapping->validate();
-            return mapping;
-        };
-        if (extra_opts.block_assigning_algo != "none")
-        {
-            if (compress_disk_vectors)
-            {
-                if (!file_exists(disk_vector_mapping_metadata_path))
-                    throw ANNException("Compressed layout block mapping is missing disk-vector metadata", -1);
-                const auto mapping_metadata = read_disk_vector_metadata(disk_vector_mapping_metadata_path);
-                validate_disk_vector_codec_metadata(mapping_metadata, *disk_vector_codec,
-                                                    disk_vector_metadata_kind::block_mapping);
-                if (mapping_metadata.source_point_count != data_file.num_points ||
-                    mapping_metadata.base_identity != disk_vector_base_identity(
-                        *disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T)))
-                    throw ANNException("Block mapping was generated for a different disk-vector base", -1);
-            }
-            graph_mapping = load_mapping(graph_points_per_layout_block(), idx2block_mapping_path,
-                                         block2idx_mapping_path);
-            if (extra_opts.separate_graph_vector_data)
-                vector_mapping = load_mapping(vector_points_per_layout_block(), vector_idx2block_mapping_path,
-                                              vector_block2idx_mapping_path);
-        }
-
-        if (compress_disk_vectors && !extra_opts.separate_graph_vector_data)
-        {
-            disk_codec_metadata.kind = disk_vector_metadata_kind::layout_codec;
-            disk_codec_metadata.source_point_count = data_file.num_points;
-            disk_codec_metadata.base_identity = disk_vector_base_identity(
-                *disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
-            disk_codec_metadata.build_id = static_cast<uint64_t>(
-                std::chrono::high_resolution_clock::now().time_since_epoch().count());
-            disk_layout_vector_source<T> vector_source(
-                data_file,
-                have_preencoded_disk_base ? disk_layout_vector_source<T>::mode_t::pre_encoded
-                                          : disk_layout_vector_source<T>::mode_t::fused,
-                disk_vector_codec.get(), have_preencoded_disk_base ? encoded_disk_base_path : std::string{},
-                extra_opts.disk_vector_encode_batch_bytes);
-            create_disk_layout_with_source<T>(data_file, mem_index_path, disk_index_path,
-                                              graph_mapping.get(), vector_source, &disk_codec_metadata);
-        }
-        else if (compress_disk_vectors && extra_opts.separate_graph_vector_data)
-        {
-            disk_codec_metadata.kind = disk_vector_metadata_kind::layout_codec;
-            disk_codec_metadata.source_point_count = data_file.num_points;
-            disk_codec_metadata.base_identity = disk_vector_base_identity(
-                *disk_base_identity_file, disk_vector_element_type_for<T>(), sizeof(T));
-            disk_codec_metadata.build_id = static_cast<uint64_t>(
-                std::chrono::high_resolution_clock::now().time_since_epoch().count());
-            disk_layout_vector_source<T> vector_source(
-                data_file,
-                have_preencoded_disk_base ? disk_layout_vector_source<T>::mode_t::pre_encoded
-                                          : disk_layout_vector_source<T>::mode_t::fused,
-                disk_vector_codec.get(), have_preencoded_disk_base ? encoded_disk_base_path : std::string{},
-                extra_opts.disk_vector_encode_batch_bytes);
-            if (graph_mapping && vector_mapping)
-                create_separate_disk_layout_with_source<T>(
-                    data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                    extra_opts.vector_block_size, *graph_mapping, *vector_mapping, vector_source,
-                    &disk_codec_metadata);
-            else if (!graph_mapping && !vector_mapping)
-                create_separate_disk_layout_with_source<T>(
-                    data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                    extra_opts.vector_block_size, vector_source, &disk_codec_metadata);
-            else
-                throw ANNException("Separate layout requires both graph and vector mappings", -1);
-        }
-        else if (extra_opts.separate_graph_vector_data)
-        {
-            if (use_filters)
-                throw ANNException("--separate_graph_vector_data requires an unfiltered index", -1);
-            if (graph_mapping && vector_mapping)
-                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                                               extra_opts.vector_block_size, *graph_mapping, *vector_mapping);
-            else if (!graph_mapping && !vector_mapping)
-                create_separate_disk_layout<T>(data_file, mem_index_path, disk_index_path, extra_opts.block_size,
-                                               extra_opts.vector_block_size);
-            else
-                throw ANNException("Separate layout requires both graph and vector mappings", -1);
-        }
-        else
-        {
-            if (graph_mapping){
-                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, *graph_mapping);
-            }else{
-                diskann::create_disk_layout<T>(data_file, mem_index_path, disk_index_path, "");
-            }
-        }
-        if (compress_disk_vectors)
-        {
-            // Publish the trained empty codec beside the layout. The layout
-            // metadata and sidecar metadata carry the same build ID; metadata
-            // is the final publication marker.
-            const std::string codec_tmp = runtime_disk_codec_path + ".tmp." +
-                                          std::to_string(disk_codec_metadata.build_id);
-            try
-            {
-                copy_file(trained_disk_codec_path, codec_tmp);
-                rename_file(codec_tmp, runtime_disk_codec_path);
-                write_disk_vector_metadata(runtime_disk_codec_meta_path, disk_codec_metadata);
-            }
-            catch (...)
-            {
-                delete_file(codec_tmp);
-                delete_file(runtime_disk_codec_path);
-                delete_file(runtime_disk_codec_meta_path);
-                delete_file(disk_index_path);
-                if (extra_opts.separate_graph_vector_data)
-                    delete_file(separate_vector_path(disk_index_path));
-                throw;
-            }
-        }
-        diskann::cout << timer.elapsed_seconds_for_step("generating disk layout") << std::endl;
-
-        // Move medoids and centroids from the partition_merge prefix (where
-        // the MERGE stage left them) to the create_disc_layout prefix so they
-        // sit next to the disk index. No-op when both resolve to the same
-        // prefix (single-prefix / non-partitioned builds).
-        std::string layout_prefix = artifacts.resolve(Artifact::create_disc_layout);
-        std::string dst_medoids = layout_prefix + "_medoids.bin";
-        std::string dst_centroids = layout_prefix + "_centroids.bin";
-        if (medoids_path != dst_medoids && file_exists(medoids_path))
-            copy_file(medoids_path, dst_medoids);
-        if (centroids_path != dst_centroids && file_exists(centroids_path))
-            copy_file(centroids_path, dst_centroids);
-    }
+    assign_points_to_blocks_stage(build_context);
+    create_disk_layout_stage(build_context);
 
     if (extra_opts.generate_sample_from_base) {
         double ten_percent_points = std::ceil(data_file.num_points * 0.1);
