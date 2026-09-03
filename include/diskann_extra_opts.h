@@ -53,6 +53,9 @@ struct disk_builder_extra_opts_t{
     // Independent sample size for the disk-vector codec. Zero selects up to
     // MAX_PQ_TRAINING_SET_SIZE points.
     size_t disk_vector_trainset_size = 0;
+    // ScalarQuantizer range training configuration.
+    std::string disk_vector_sq_rangestat = "minmax";
+    float disk_vector_sq_rangestat_arg = 0;
     // Maximum temporary typed + float + encoded memory used by disk-vector
     // streaming encoding. Zero selects the conservative 512 MiB default.
     size_t disk_vector_encode_batch_bytes = 2048ULL * 1024 * 1024;

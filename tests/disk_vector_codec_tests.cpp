@@ -68,6 +68,66 @@ BOOST_AUTO_TEST_CASE(factory_validation_and_code_sizes)
 
     for (const std::string factory : {"Flat", "PQ4", "IVF4,Flat", "PCA8,SQ4", "RQ2x4", "RaBitQ4fs"})
         BOOST_CHECK_THROW(diskann::disk_vector_codec_t::create(dim, factory), std::exception);
+
+    for (const std::string factory : {"HR,RaBitQ4", "RR,RaBitQ4", "HR,EDEN4BIASED"})
+    {
+        const auto codec = diskann::disk_vector_codec_t::create(32, factory);
+        BOOST_TEST(codec.original_dim() == 32);
+        BOOST_TEST(codec.code_size() > 0);
+    }
+}
+
+BOOST_AUTO_TEST_CASE(codec_training_options)
+{
+    constexpr size_t dim = 32;
+    constexpr size_t count = 128;
+    const auto vectors = make_vectors(count, dim);
+
+    diskann::disk_vector_codec_options_t options;
+    auto rabitq = diskann::disk_vector_codec_t::train(dim, "HR,RaBitQ4", count, vectors.data(), options);
+    BOOST_TEST(rabitq.rabitq_query_bits() == 0);
+    std::vector<uint8_t> codes(count * rabitq.code_size());
+    rabitq.encode(count, vectors.data(), codes.data());
+    auto distance = rabitq.make_distance_computer();
+    distance->set_query(vectors.data());
+    BOOST_TEST(std::isfinite(distance->distance_to_code(codes.data())));
+
+    temp_directory_t temp;
+    const std::string path = (temp.path / "hr-rabitq.faiss").string();
+    rabitq.save(path);
+    auto loaded = diskann::disk_vector_codec_t::load(path);
+    auto loaded_distance = loaded.make_distance_computer();
+    loaded_distance->set_query(vectors.data());
+    BOOST_TEST(distance->distance_to_code(codes.data()) == loaded_distance->distance_to_code(codes.data()),
+               boost::test_tools::tolerance(1e-6f));
+    std::vector<float> decoded(count * dim);
+    BOOST_CHECK_NO_THROW(loaded.decode(count, codes.data(), decoded.data()));
+    for (float value : decoded) BOOST_TEST(std::isfinite(value));
+
+    BOOST_CHECK_THROW(loaded.set_rabitq_query_bits(1), std::exception);
+    BOOST_CHECK_THROW(loaded.set_rabitq_query_bits(9), std::exception);
+
+    auto one_bit_rabitq = diskann::disk_vector_codec_t::train(dim, "RaBitQ", count, vectors.data());
+    std::vector<uint8_t> one_bit_codes(count * one_bit_rabitq.code_size());
+    one_bit_rabitq.encode(count, vectors.data(), one_bit_codes.data());
+    one_bit_rabitq.set_rabitq_query_bits(1);
+    auto one_bit_distance = one_bit_rabitq.make_distance_computer();
+    one_bit_distance->set_query(vectors.data() + dim);
+    const float qb1 = one_bit_distance->distance_to_code(one_bit_codes.data() + 7 * one_bit_rabitq.code_size());
+    one_bit_rabitq.set_rabitq_query_bits(4);
+    auto four_bit_distance = one_bit_rabitq.make_distance_computer();
+    four_bit_distance->set_query(vectors.data() + dim);
+    const float qb4 = four_bit_distance->distance_to_code(one_bit_codes.data() + 7 * one_bit_rabitq.code_size());
+    BOOST_TEST(qb1 != qb4);
+
+    options.sq_rangestat = "meanstd";
+    options.sq_rangestat_arg = 2.5f;
+    auto sq = diskann::disk_vector_codec_t::train(dim, "SQ4", count, vectors.data(), options);
+    BOOST_TEST(sq.sq_rangestat() == "meanstd");
+    BOOST_TEST(sq.sq_rangestat_arg() == 2.5f);
+
+    options.sq_rangestat = "invalid";
+    BOOST_CHECK_THROW(diskann::disk_vector_codec_t::create(dim, "SQ4", options), std::exception);
 }
 
 BOOST_AUTO_TEST_CASE(roundtrip_encoding_and_external_code_distance)
@@ -125,7 +185,7 @@ BOOST_AUTO_TEST_CASE(metadata_and_streaming_encoded_base_roundtrip)
     const std::string codec_path = (temp.path / "codec.faiss").string();
     const std::string codec_meta = (temp.path / "codec.meta").string();
     const auto trained_meta = diskann::train_disk_vector_codec<float>(
-        data_file, "SQ4", 19, codec_path, codec_meta);
+        data_file, "SQ4", 19, {}, codec_path, codec_meta);
     auto codec = diskann::disk_vector_codec_t::load(codec_path);
     diskann::validate_disk_vector_codec_metadata(
         diskann::read_disk_vector_metadata(codec_meta), codec,

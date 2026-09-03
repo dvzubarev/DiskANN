@@ -17,6 +17,7 @@
 
 #include <faiss/IndexEDEN.h>
 #include <faiss/IndexFlatCodes.h>
+#include <faiss/IndexPreTransform.h>
 #include <faiss/IndexRaBitQ.h>
 #include <faiss/IndexScalarQuantizer.h>
 #include <faiss/impl/DistanceComputer.h>
@@ -76,6 +77,18 @@ std::vector<uint8_t> serialize_index(const faiss::Index *index)
     return std::move(writer.data);
 }
 
+faiss::IndexFlatCodes *flat_codec(faiss::Index *index)
+{
+    if (auto *pre = dynamic_cast<faiss::IndexPreTransform *>(index))
+        index = pre->index;
+    return dynamic_cast<faiss::IndexFlatCodes *>(index);
+}
+
+const faiss::IndexFlatCodes *flat_codec(const faiss::Index *index)
+{
+    return flat_codec(const_cast<faiss::Index *>(index));
+}
+
 disk_vector_codec_family validate_index(faiss::Index *index)
 {
     if (index == nullptr)
@@ -83,6 +96,16 @@ disk_vector_codec_family validate_index(faiss::Index *index)
     if (index->metric_type != faiss::METRIC_L2)
         throw std::invalid_argument("Disk-vector codecs must use METRIC_L2");
 
+    if (auto *pre = dynamic_cast<faiss::IndexPreTransform *>(index))
+    {
+        if (pre->chain.empty() || dynamic_cast<faiss::IndexPreTransform *>(pre->index) != nullptr)
+            throw std::invalid_argument("Disk-vector codec supports one Faiss pre-transform chain");
+        for (const auto *transform : pre->chain)
+            if (dynamic_cast<const faiss::HadamardRotation *>(transform) == nullptr &&
+                dynamic_cast<const faiss::RandomRotationMatrix *>(transform) == nullptr)
+                throw std::invalid_argument("Disk-vector codecs only support HR and RR pre-transforms");
+        index = pre->index;
+    }
     if (typeid(*index) == typeid(faiss::IndexScalarQuantizer))
         return disk_vector_codec_family::scalar_quantizer;
     if (typeid(*index) == typeid(faiss::IndexRaBitQ))
@@ -90,7 +113,43 @@ disk_vector_codec_family validate_index(faiss::Index *index)
     if (typeid(*index) == typeid(faiss::IndexEDEN))
         return disk_vector_codec_family::eden;
     throw std::invalid_argument(
-        "Unsupported --disk_vector_faiss_index: expected a direct IndexScalarQuantizer, IndexRaBitQ, or IndexEDEN");
+        "Unsupported --disk_vector_faiss_index: expected SQ, RaBitQ, or EDEN, optionally preceded by HR/RR");
+}
+
+faiss::ScalarQuantizer::RangeStat parse_sq_rangestat(const std::string &value)
+{
+    if (value == "minmax") return faiss::ScalarQuantizer::RS_minmax;
+    if (value == "quantiles") return faiss::ScalarQuantizer::RS_quantiles;
+    if (value == "meanstd") return faiss::ScalarQuantizer::RS_meanstd;
+    if (value == "optim") return faiss::ScalarQuantizer::RS_optim;
+    throw std::invalid_argument("--disk_vector_sq_rangestat must be minmax, quantiles, meanstd, or optim");
+}
+
+std::string sq_rangestat_name(faiss::ScalarQuantizer::RangeStat value)
+{
+    switch (value)
+    {
+    case faiss::ScalarQuantizer::RS_minmax: return "minmax";
+    case faiss::ScalarQuantizer::RS_quantiles: return "quantiles";
+    case faiss::ScalarQuantizer::RS_meanstd: return "meanstd";
+    case faiss::ScalarQuantizer::RS_optim: return "optim";
+    }
+    throw std::runtime_error("Loaded SQ codec has an unknown range statistic");
+}
+
+void configure_index(faiss::Index *index, const disk_vector_codec_options_t &options)
+{
+    auto *flat = flat_codec(index);
+    // Query precision is a search-time choice, not part of training.
+    if (auto *rabitq = dynamic_cast<faiss::IndexRaBitQ *>(flat))
+        rabitq->qb = 0;
+    if (auto *sq = dynamic_cast<faiss::IndexScalarQuantizer *>(flat))
+    {
+        if (!std::isfinite(options.sq_rangestat_arg))
+            throw std::invalid_argument("--disk_vector_sq_rangestat_arg must be finite");
+        sq->sq.rangestat = parse_sq_rangestat(options.sq_rangestat);
+        sq->sq.rangestat_arg = options.sq_rangestat_arg;
+    }
 }
 
 void publish_bytes(const std::string &path, const std::vector<uint8_t> &bytes)
@@ -130,7 +189,9 @@ std::vector<uint8_t> metadata_bytes(const disk_vector_codec_metadata_t &m)
     append(bytes, m.codec_identity);
     append(bytes, m.base_identity);
     append(bytes, m.build_id);
+    append(bytes, m.sq_rangestat_arg);
     append_string(bytes, m.factory);
+    append_string(bytes, m.sq_rangestat);
     append_string(bytes, m.faiss_version);
     append_string(bytes, m.source_path);
     return bytes;
@@ -146,24 +207,41 @@ void require_same_identity(const disk_vector_identity_t &left, const disk_vector
 class faiss_disk_vector_distance_t final : public disk_vector_distance_t
 {
   public:
-    explicit faiss_disk_vector_distance_t(const faiss::IndexFlatCodes &index)
-        : computer_(index.get_FlatCodesDistanceComputer())
+    explicit faiss_disk_vector_distance_t(const faiss::Index &index)
+        : pretransform_(dynamic_cast<const faiss::IndexPreTransform *>(&index)),
+          computer_(flat_codec(&index)->get_FlatCodesDistanceComputer())
     {
         if (!computer_)
             throw std::runtime_error("Faiss codec did not provide a distance computer");
+        if (pretransform_)
+            transformed_query_.resize(static_cast<size_t>(pretransform_->index->d));
     }
 
-    void set_query(const float *query) override { computer_->set_query(query); }
+    void set_query(const float *query) override
+    {
+        if (!pretransform_)
+        {
+            computer_->set_query(query);
+            return;
+        }
+        const float *transformed = pretransform_->apply_chain(1, query);
+        std::copy(transformed, transformed + transformed_query_.size(), transformed_query_.begin());
+        if (transformed != query)
+            delete[] transformed;
+        computer_->set_query(transformed_query_.data());
+    }
     float distance_to_code(const uint8_t *code) const override { return computer_->distance_to_code(code); }
 
   private:
+    const faiss::IndexPreTransform *pretransform_;
+    std::vector<float> transformed_query_;
     mutable std::unique_ptr<faiss::FlatCodesDistanceComputer> computer_;
 };
 } // namespace
 
 struct disk_vector_codec_t::impl_t
 {
-    std::unique_ptr<faiss::IndexFlatCodes> index;
+    std::unique_ptr<faiss::Index> index;
     disk_vector_codec_family family;
 };
 
@@ -172,7 +250,8 @@ disk_vector_codec_t::~disk_vector_codec_t() = default;
 disk_vector_codec_t::disk_vector_codec_t(disk_vector_codec_t &&) noexcept = default;
 disk_vector_codec_t &disk_vector_codec_t::operator=(disk_vector_codec_t &&) noexcept = default;
 
-disk_vector_codec_t disk_vector_codec_t::create(size_t original_dim, const std::string &factory)
+disk_vector_codec_t disk_vector_codec_t::create(size_t original_dim, const std::string &factory,
+                                                const disk_vector_codec_options_t &options)
 {
     if (factory.empty())
         throw std::invalid_argument("Disk-vector Faiss factory string must not be empty");
@@ -182,17 +261,17 @@ disk_vector_codec_t disk_vector_codec_t::create(size_t original_dim, const std::
     std::unique_ptr<faiss::Index> candidate(
         faiss::index_factory(static_cast<int>(original_dim), factory.c_str(), faiss::METRIC_L2));
     const auto family = validate_index(candidate.get());
-    auto *flat = dynamic_cast<faiss::IndexFlatCodes *>(candidate.get());
-    if (flat == nullptr || flat->sa_code_size() == 0)
+    if (candidate->sa_code_size() == 0 || flat_codec(candidate.get()) == nullptr)
         throw std::invalid_argument("Disk-vector codec has zero or unavailable standalone code size");
-    candidate.release();
-    return disk_vector_codec_t(std::make_unique<impl_t>(impl_t{std::unique_ptr<faiss::IndexFlatCodes>(flat), family}));
+    configure_index(candidate.get(), options);
+    return disk_vector_codec_t(std::make_unique<impl_t>(impl_t{std::move(candidate), family}));
 }
 
 disk_vector_codec_t disk_vector_codec_t::train(size_t original_dim, const std::string &factory,
-                                                size_t count, const float *vectors)
+                                                size_t count, const float *vectors,
+                                                const disk_vector_codec_options_t &options)
 {
-    auto codec = create(original_dim, factory);
+    auto codec = create(original_dim, factory, options);
     codec.train(count, vectors);
     return codec;
 }
@@ -202,11 +281,11 @@ disk_vector_codec_t disk_vector_codec_t::load(const std::string &path)
     FaissBackendIOReader reader(path);
     std::unique_ptr<faiss::Index> candidate(faiss::read_index(&reader));
     const auto family = validate_index(candidate.get());
-    auto *flat = dynamic_cast<faiss::IndexFlatCodes *>(candidate.get());
-    if (!flat || !flat->is_trained || flat->sa_code_size() == 0 || flat->ntotal != 0 || flat->codes.size() != 0)
+    auto *flat = flat_codec(candidate.get());
+    if (!flat || !candidate->is_trained || candidate->sa_code_size() == 0 || candidate->ntotal != 0 ||
+        flat->ntotal != 0 || flat->codes.size() != 0)
         throw std::runtime_error("Invalid trained disk-vector codec: codec must be trained, empty, and have a code size");
-    candidate.release();
-    return disk_vector_codec_t(std::make_unique<impl_t>(impl_t{std::unique_ptr<faiss::IndexFlatCodes>(flat), family}));
+    return disk_vector_codec_t(std::make_unique<impl_t>(impl_t{std::move(candidate), family}));
 }
 
 void disk_vector_codec_t::save(const std::string &path) const
@@ -231,6 +310,38 @@ size_t disk_vector_codec_t::code_size() const { return impl_->index->sa_code_siz
 disk_vector_codec_family disk_vector_codec_t::family() const { return impl_->family; }
 bool disk_vector_codec_t::is_trained() const { return impl_->index->is_trained; }
 uint64_t disk_vector_codec_t::stored_point_count() const { return static_cast<uint64_t>(impl_->index->ntotal); }
+uint32_t disk_vector_codec_t::rabitq_query_bits() const
+{
+    if (const auto *rabitq = dynamic_cast<const faiss::IndexRaBitQ *>(flat_codec(impl_->index.get())))
+        return rabitq->qb;
+    return 0;
+}
+void disk_vector_codec_t::set_rabitq_query_bits(uint32_t bits)
+{
+    if (bits > 8)
+        throw std::invalid_argument("--disk_vector_rabitq_query_bits must be between 0 and 8");
+    if (auto *rabitq = dynamic_cast<faiss::IndexRaBitQ *>(flat_codec(impl_->index.get())))
+    {
+        if (bits != 0 && rabitq->rabitq.nb_bits > 1)
+            throw std::invalid_argument(
+                "Faiss ignores query quantization for full multi-bit RaBitQ distances; use 0 for RaBitQ2+");
+        rabitq->qb = static_cast<uint8_t>(bits);
+    }
+    else if (bits != 0)
+        throw std::invalid_argument("--disk_vector_rabitq_query_bits requires a RaBitQ disk-vector codec");
+}
+std::string disk_vector_codec_t::sq_rangestat() const
+{
+    if (const auto *sq = dynamic_cast<const faiss::IndexScalarQuantizer *>(flat_codec(impl_->index.get())))
+        return sq_rangestat_name(sq->sq.rangestat);
+    return "minmax";
+}
+float disk_vector_codec_t::sq_rangestat_arg() const
+{
+    if (const auto *sq = dynamic_cast<const faiss::IndexScalarQuantizer *>(flat_codec(impl_->index.get())))
+        return sq->sq.rangestat_arg;
+    return 0;
+}
 
 void disk_vector_codec_t::encode(size_t count, const float *vectors, uint8_t *codes) const
 {
@@ -318,7 +429,9 @@ disk_vector_codec_metadata_t read_disk_vector_metadata(const std::string &path)
     m.codec_identity = take<disk_vector_identity_t>(bytes, offset);
     m.base_identity = take<disk_vector_identity_t>(bytes, offset);
     m.build_id = take<uint64_t>(bytes, offset);
+    m.sq_rangestat_arg = take<float>(bytes, offset);
     m.factory = take_string(bytes, offset);
+    m.sq_rangestat = take_string(bytes, offset);
     m.faiss_version = take_string(bytes, offset);
     m.source_path = take_string(bytes, offset);
     if (offset != bytes.size())
@@ -332,7 +445,9 @@ void validate_disk_vector_codec_metadata(const disk_vector_codec_metadata_t &m,
 {
     if (m.kind != expected_kind || m.metric != static_cast<uint32_t>(faiss::METRIC_L2) ||
         m.original_dim != codec.original_dim() || m.code_size != codec.code_size() ||
-        m.family != codec.family() || m.element_width == 0 || m.factory.empty())
+        m.family != codec.family() || m.element_width == 0 || m.factory.empty() ||
+        m.sq_rangestat != codec.sq_rangestat() ||
+        m.sq_rangestat_arg != codec.sq_rangestat_arg())
         throw std::runtime_error("Disk-vector codec metadata is incompatible with the loaded codec");
     const double expected_bits = 8.0 * codec.code_size() / codec.original_dim();
     const double expected_factor = static_cast<double>(codec.original_dim()) * m.element_width / codec.code_size();
@@ -411,6 +526,7 @@ template <typename T>
 disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_file,
                                                      const std::string &factory,
                                                      size_t requested_training_count,
+                                                     const disk_vector_codec_options_t &options,
                                                      const std::string &codec_path,
                                                      const std::string &metadata_path,
                                                      const std::string &source_identity_path)
@@ -430,7 +546,7 @@ disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_fil
         throw std::runtime_error("Disk-vector training sampler returned an invalid sample");
     sample_count = (std::min)(sample_count, requested);
 
-    auto codec = disk_vector_codec_t::train(data_file.dim, factory, sample_count, sample);
+    auto codec = disk_vector_codec_t::train(data_file.dim, factory, sample_count, sample, options);
     disk_vector_codec_metadata_t metadata;
     metadata.kind = disk_vector_metadata_kind::trained_codec;
     metadata.family = codec.family();
@@ -443,6 +559,8 @@ disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_fil
     metadata.actual_compression_factor = static_cast<double>(data_file.dim) * sizeof(T) / codec.code_size();
     metadata.training_sample_count = sample_count;
     metadata.codec_identity = codec.identity();
+    metadata.sq_rangestat = codec.sq_rangestat();
+    metadata.sq_rangestat_arg = codec.sq_rangestat_arg();
     metadata.factory = factory;
     metadata.faiss_version = VERSION_STRING;
     metadata.source_path = source_identity_path.empty() ? data_file.path : source_identity_path;
@@ -531,8 +649,8 @@ disk_vector_codec_metadata_t encode_disk_vector_base(const fbin_file_t &data_fil
 
 #define INSTANTIATE_DISK_VECTOR_STAGES(T) \
     template disk_vector_codec_metadata_t train_disk_vector_codec<T>( \
-        const fbin_file_t &, const std::string &, size_t, const std::string &, const std::string &, \
-        const std::string &); \
+        const fbin_file_t &, const std::string &, size_t, const disk_vector_codec_options_t &, \
+        const std::string &, const std::string &, const std::string &); \
     template disk_vector_codec_metadata_t encode_disk_vector_base<T>( \
         const fbin_file_t &, const disk_vector_codec_t &, const disk_vector_codec_metadata_t &, size_t, \
         const std::string &, const std::string &, const fbin_file_t *)

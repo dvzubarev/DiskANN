@@ -854,6 +854,10 @@ int main(int argc, char **argv)
                                        "Precompute distance for batched queries on gpu (for batch_size > 1).");
         optional_configs.add_options()("unpack_faiss_codes", po::bool_switch()->default_value(false),
                                        "Unpack compressed vectors to uint16_t codes to speed up search.");
+        optional_configs.add_options()("disk_vector_rabitq_query_bits",
+                                       po::value<uint32_t>(&extra_opts.disk_vector_rabitq_query_bits)
+                                           ->default_value(extra_opts.disk_vector_rabitq_query_bits),
+                                       "RaBitQ reranking query bits (0 uses the FP32 query)");
 
         optional_configs.add_options()("disable_starters", po::bool_switch()->default_value(false),
                                        "Do not use starters even if they are stored along with index.");

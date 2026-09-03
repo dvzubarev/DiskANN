@@ -2233,6 +2233,9 @@ void prepare_disk_vectors_stage(disk_index_build_context_t<T, LabelT> &context)
         return;
 
     const auto &extra_opts = context.extra_opts;
+    const disk_vector_codec_options_t codec_options{
+        extra_opts.disk_vector_sq_rangestat,
+        extra_opts.disk_vector_sq_rangestat_arg};
     const bool train_codec = extra_opts.work_mode & WM_TRAIN_DISK_CODEC;
     const bool encode_base = extra_opts.work_mode & WM_ENCODE_DISK_BASE;
     const bool create_layout = extra_opts.work_mode & WM_CREATE_DISC_LAYOUT;
@@ -2243,13 +2246,13 @@ void prepare_disk_vectors_stage(disk_index_build_context_t<T, LabelT> &context)
                                  (extra_opts.work_mode & WM_ASSIGN_POINTS_TO_BLOCKS);
     context.timer.reset();
     if (!codec_is_needed)
-        (void)disk_vector_codec_t::create(context.data_file.dim, extra_opts.disk_vector_faiss_index);
+        (void)disk_vector_codec_t::create(context.data_file.dim, extra_opts.disk_vector_faiss_index, codec_options);
 
     if (train_codec){
         context.disk_codec_metadata =
             train_disk_vector_codec<T>(
                                        context.data_file, extra_opts.disk_vector_faiss_index,
-                                       extra_opts.disk_vector_trainset_size,
+                                       extra_opts.disk_vector_trainset_size, codec_options,
                                        context.trained_disk_codec_path, context.trained_disk_codec_meta_path,
                                        context.disk_base_identity_file->path);
         diskann::cout << context.timer.elapsed_seconds_for_step("training disk vectors") << std::endl;
@@ -2268,7 +2271,10 @@ void prepare_disk_vectors_stage(disk_index_build_context_t<T, LabelT> &context)
         if (context.disk_codec_metadata.factory != extra_opts.disk_vector_faiss_index ||
             context.disk_codec_metadata.original_dim != context.data_file.dim ||
             context.disk_codec_metadata.element_type != disk_vector_element_type_for<T>() ||
-            context.disk_codec_metadata.element_width != sizeof(T))
+            context.disk_codec_metadata.element_width != sizeof(T) ||
+            (context.disk_codec_metadata.family == disk_vector_codec_family::scalar_quantizer &&
+             (context.disk_codec_metadata.sq_rangestat != codec_options.sq_rangestat ||
+              context.disk_codec_metadata.sq_rangestat_arg != codec_options.sq_rangestat_arg)))
             throw ANNException("Routed disk-vector codec does not match the requested factory or base type", -1);
     }
 

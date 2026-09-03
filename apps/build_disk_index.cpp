@@ -77,6 +77,14 @@ int main(int argc, char **argv)
                                        po::value<size_t>(&extra_opts.disk_vector_trainset_size)
                                            ->default_value(extra_opts.disk_vector_trainset_size),
                                        "Independent training sample count for the disk-vector codec; zero selects up to the project limit");
+        optional_configs.add_options()("disk_vector_sq_rangestat",
+                                       po::value<std::string>(&extra_opts.disk_vector_sq_rangestat)
+                                           ->default_value(extra_opts.disk_vector_sq_rangestat),
+                                       "SQ range statistic: minmax, quantiles, meanstd, or optim");
+        optional_configs.add_options()("disk_vector_sq_rangestat_arg",
+                                       po::value<float>(&extra_opts.disk_vector_sq_rangestat_arg)
+                                           ->default_value(extra_opts.disk_vector_sq_rangestat_arg),
+                                       "Argument supplied to the selected SQ range statistic");
         optional_configs.add_options()("disk_vector_encode_batch_bytes",
                                        po::value<size_t>(&extra_opts.disk_vector_encode_batch_bytes)
                                            ->default_value(extra_opts.disk_vector_encode_batch_bytes),

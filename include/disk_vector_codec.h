@@ -78,7 +78,7 @@ using disk_vector_identity_t = uint64_t;
 struct disk_vector_codec_metadata_t
 {
     static constexpr uint64_t MAGIC = 0x4456434D45544131ULL; // "DVCMETA1"
-    static constexpr uint32_t VERSION = 1;
+    static constexpr uint32_t VERSION = 2;
 
     disk_vector_metadata_kind kind = disk_vector_metadata_kind::trained_codec;
     disk_vector_codec_family family = disk_vector_codec_family::scalar_quantizer;
@@ -94,7 +94,9 @@ struct disk_vector_codec_metadata_t
     disk_vector_identity_t codec_identity{};
     disk_vector_identity_t base_identity{};
     uint64_t build_id = 0;
+    float sq_rangestat_arg = 0;
     std::string factory;
+    std::string sq_rangestat = "minmax";
     std::string faiss_version;
     std::string source_path;
 };
@@ -118,6 +120,12 @@ class disk_vector_distance_t
     virtual float distance_to_code(const uint8_t *code) const = 0;
 };
 
+struct disk_vector_codec_options_t
+{
+    std::string sq_rangestat = "minmax";
+    float sq_rangestat_arg = 0;
+};
+
 class disk_vector_codec_t
 {
   public:
@@ -127,9 +135,11 @@ class disk_vector_codec_t
     disk_vector_codec_t(const disk_vector_codec_t &) = delete;
     disk_vector_codec_t &operator=(const disk_vector_codec_t &) = delete;
 
-    static disk_vector_codec_t create(size_t original_dim, const std::string &factory);
+    static disk_vector_codec_t create(size_t original_dim, const std::string &factory,
+                                      const disk_vector_codec_options_t &options = {});
     static disk_vector_codec_t train(size_t original_dim, const std::string &factory,
-                                     size_t count, const float *vectors);
+                                     size_t count, const float *vectors,
+                                     const disk_vector_codec_options_t &options = {});
     static disk_vector_codec_t load(const std::string &path);
 
     void save(const std::string &path) const;
@@ -140,6 +150,10 @@ class disk_vector_codec_t
     disk_vector_codec_family family() const;
     bool is_trained() const;
     uint64_t stored_point_count() const;
+    uint32_t rabitq_query_bits() const;
+    void set_rabitq_query_bits(uint32_t bits);
+    std::string sq_rangestat() const;
+    float sq_rangestat_arg() const;
 
     void encode(size_t count, const float *vectors, uint8_t *codes) const;
     void decode(size_t count, const uint8_t *codes, float *vectors) const;
@@ -188,6 +202,7 @@ template <typename T>
 disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_file,
                                                       const std::string &factory,
                                                       size_t requested_training_count,
+                                                      const disk_vector_codec_options_t &options,
                                                       const std::string &codec_path,
                                                       const std::string &metadata_path,
                                                       const std::string &source_identity_path = {});

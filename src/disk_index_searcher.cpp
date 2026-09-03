@@ -1247,6 +1247,7 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     {
         throw diskann::ANNException("Failed to load flash index: " + artifacts_.output_prefix, res);
     }
+    flash_index_->set_disk_vector_rabitq_query_bits(opts_.disk_vector_rabitq_query_bits);
 
     if (opts_.batch_size > 1 && opts_.unpack_faiss_codes)
         flash_index_->unpack_faiss_codes();

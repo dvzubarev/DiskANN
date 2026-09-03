@@ -71,6 +71,8 @@ struct search_disk_extra_opts
     uint32_t batch_size = 1;
     bool precompute_on_gpu = false;
     bool unpack_faiss_codes = false;
+    // RaBitQ reranking query precision. Zero uses the FP32 query.
+    uint32_t disk_vector_rabitq_query_bits = 0;
 
     bool enable_starters = true;
     uint32_t starters_topk = 3;

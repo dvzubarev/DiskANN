@@ -233,6 +233,13 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     std::unique_ptr<float[]> get_starter_vecs(size_t& num, size_t& dim);
 
     void unpack_faiss_codes();
+    void set_disk_vector_rabitq_query_bits(uint32_t bits)
+    {
+        if (_disk_vector_codec)
+            _disk_vector_codec->set_rabitq_query_bits(bits);
+        else if (bits != 0)
+            throw std::invalid_argument("--disk_vector_rabitq_query_bits requires a RaBitQ disk-vector codec");
+    }
 
     //
     // node_ids: input list of node_ids to be read
