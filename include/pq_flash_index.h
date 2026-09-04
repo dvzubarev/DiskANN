@@ -277,8 +277,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     // ptr to start of the node
     DISKANN_DLLEXPORT char *offset_to_node(char *sector_buf, uint64_t node_id);
 
-    // returns region of `node_buf` containing [NNBRS][NBR_ID(uint32_t)]
+    // Returns the fixed-width, sentinel-terminated neighbor array.
     DISKANN_DLLEXPORT uint32_t *offset_to_node_nhood(char *node_buf);
+    uint32_t node_nhood_size(const uint32_t *neighbors) const;
 
     // returns the opaque vector payload at the start of `node_buf`
     DISKANN_DLLEXPORT T *offset_to_node_coords(char *node_buf);
@@ -298,9 +299,9 @@ template <typename T, typename CT = T, typename LabelT = uint32_t> class PQFlash
     // offset in sector: [0]
     //
     // Common info
-    // coords start at ofsset
-    // #nbrs of node `i`: *(unsigned*) (offset + disk_bytes_per_point)
-    // nbrs of node `i` : (unsigned*) (offset + disk_bytes_per_point + 1)
+    // coords start at offset
+    // neighbors start at offset + disk_bytes_per_point and occupy max_degree
+    // uint32_t slots; the first GRAPH_NEIGHBOR_SENTINEL terminates short lists.
 
     uint64_t _max_node_len = 0;
     uint64_t _nnodes_per_sector = 0; // 0 for multi-sector nodes, >0 for multi-node sectors

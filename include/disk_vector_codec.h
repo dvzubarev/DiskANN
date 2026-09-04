@@ -25,7 +25,7 @@ inline constexpr char DISK_LAYOUT_CODEC_SUFFIX[] = "_disk.index.vector_codec.fai
 inline constexpr char DISK_LAYOUT_CODEC_META_SUFFIX[] = "_disk.index.vector_codec.meta";
 inline constexpr char DISK_VECTOR_MAPPING_META_SUFFIX[] = "_disk_vector_mapping.meta";
 inline constexpr uint64_t DISK_VECTOR_LAYOUT_EXTENSION_MAGIC = 0x4456434C41594F31ULL; // "DVCLAYO1"
-inline constexpr uint64_t DISK_VECTOR_LAYOUT_EXTENSION_VERSION = 1;
+inline constexpr uint64_t DISK_VECTOR_LAYOUT_EXTENSION_VERSION = 2;
 
 inline std::string disk_vector_codec_path(const std::string &prefix) { return prefix + DISK_VECTOR_CODEC_SUFFIX; }
 inline std::string disk_vector_codec_meta_path(const std::string &prefix) { return prefix + DISK_VECTOR_CODEC_META_SUFFIX; }

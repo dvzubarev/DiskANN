@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <sstream>
 #include <vector>
 
 #include <faiss/IndexFlatCodes.h>
@@ -19,6 +20,7 @@
 #endif
 #include "disk_vector_codec.h"
 #include "faiss_io.h"
+#include "separate_disk_layout.h"
 #include "utils.h"
 #ifdef __GNUC__
 #pragma GCC diagnostic pop
@@ -205,6 +207,18 @@ BOOST_AUTO_TEST_CASE(metadata_and_streaming_encoded_base_roundtrip)
     BOOST_CHECK_THROW(diskann::validate_disk_encoded_vectors(
         encoded, encoded_meta, codec, data_file, diskann::disk_vector_element_type::float32, sizeof(float)),
         std::exception);
+}
+
+BOOST_AUTO_TEST_CASE(obsolete_separate_graph_layout_is_rejected)
+{
+    const uint64_t prefix[] = {diskann::SEPARATE_DISK_LAYOUT_MAGIC, 2};
+    std::string bytes(reinterpret_cast<const char *>(prefix), sizeof(prefix));
+    std::istringstream reader(bytes, std::ios::binary);
+    BOOST_CHECK_EXCEPTION(
+        diskann::read_separate_disk_layout_metadata(reader), std::runtime_error,
+        [](const std::runtime_error &error) {
+            return std::string(error.what()).find("obsolete graph record format") != std::string::npos;
+        });
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -16,7 +16,7 @@ inline constexpr char SEPARATE_VECTOR_POSITION_MAP_SUFFIX[] = ".vector_position_
 inline constexpr char SEPARATE_VECTOR_ID_MAP_SUFFIX[] = ".vector_id_by_position.ibin";
 
 inline constexpr uint64_t SEPARATE_DISK_LAYOUT_MAGIC = 0x53475644414E4E31ULL; // "SGVDANN1"
-inline constexpr uint64_t SEPARATE_DISK_LAYOUT_VERSION = 2;
+inline constexpr uint64_t SEPARATE_DISK_LAYOUT_VERSION = 3;
 
 enum class SeparateElementType : uint64_t
 {
@@ -65,7 +65,8 @@ struct SeparateDiskLayoutMetadata
     uint64_t graph_file_size = 0;
     uint64_t vector_file_size = 0;
     uint64_t external_reorder_data = 0;
-    // Version 2 fields. Version 1 is interpreted as raw storage.
+    // Version 2 fields, retained in version 3. Version 3 changes graph records
+    // from [degree][neighbors...] to sentinel-terminated [neighbors...].
     uint64_t vector_storage = static_cast<uint64_t>(SeparateVectorStorage::raw);
     uint64_t codec_identity = 0;
 };

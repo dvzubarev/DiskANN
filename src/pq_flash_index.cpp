@@ -146,6 +146,18 @@ template <typename T, typename CT, typename LabelT> inline uint32_t *PQFlashInde
     return reinterpret_cast<uint32_t *>(node_buf + (_separate_graph_vectors ? 0 : _disk_bytes_per_point));
 }
 
+template <typename T, typename CT, typename LabelT>
+inline uint32_t PQFlashIndex<T, CT, LabelT>::node_nhood_size(const uint32_t *neighbors) const
+{
+    // Valid records contain one contiguous neighbor prefix followed by
+    // sentinels. Most Vamana nodes are close to full degree, so counting the
+    // short sentinel suffix avoids rescanning all real neighbors.
+    uint32_t count = static_cast<uint32_t>(_max_degree);
+    while (count != 0 && neighbors[count - 1] == GRAPH_NEIGHBOR_SENTINEL)
+        --count;
+    return count;
+}
+
 template <typename T, typename CT, typename LabelT> inline T *PQFlashIndex<T, CT, LabelT>::offset_to_node_coords(char *node_buf)
 {
     return reinterpret_cast<T *>(node_buf);
@@ -245,9 +257,9 @@ std::vector<bool> PQFlashIndex<T, CT, LabelT>::read_nodes(const std::vector<uint
         if (nbr_buffers[i].second != nullptr)
         {
             uint32_t *node_nhood = offset_to_node_nhood(node_buf);
-            auto num_nbrs = *node_nhood;
+            const uint32_t num_nbrs = node_nhood_size(node_nhood);
             nbr_buffers[i].first = num_nbrs;
-            memcpy(nbr_buffers[i].second, node_nhood + 1, num_nbrs * sizeof(uint32_t));
+            memcpy(nbr_buffers[i].second, node_nhood, num_nbrs * sizeof(uint32_t));
         }
     }
 
@@ -262,8 +274,8 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
     size_t num_cached_nodes = node_list.size();
 
     // Allocate space for neighborhood cache
-    _nhood_cache_buf = new uint32_t[num_cached_nodes * (_max_degree + 1)];
-    memset(_nhood_cache_buf, 0, num_cached_nodes * (_max_degree + 1));
+    _nhood_cache_buf = new uint32_t[num_cached_nodes * _max_degree];
+    memset(_nhood_cache_buf, 0, num_cached_nodes * _max_degree * sizeof(uint32_t));
 
     // Separate layouts cache graph neighborhoods only. Vector payloads remain
     // asynchronous primary data and are never preloaded with the graph cache.
@@ -290,7 +302,7 @@ template <typename T, typename CT, typename LabelT> void PQFlashIndex<T, CT, Lab
             nodes_to_read.push_back(node_list[node_idx]);
             coord_buffers.push_back(_separate_graph_vectors ? nullptr : reinterpret_cast<T *>(
                 _disk_payload_cache_buf + node_idx * _disk_bytes_per_point));
-            nbr_buffers.emplace_back(0, _nhood_cache_buf + node_idx * (_max_degree + 1));
+            nbr_buffers.emplace_back(0, _nhood_cache_buf + node_idx * _max_degree);
         }
 
         // issue the reads
@@ -492,7 +504,7 @@ void PQFlashIndex<T, CT, LabelT>::cache_bfs_levels(uint64_t num_nodes_to_cache, 
             for (size_t cur_pt = start; cur_pt < end; cur_pt++)
             {
                 nodes_to_read.push_back(nodes_to_expand[cur_pt]);
-                nbr_buffers.emplace_back(0, new uint32_t[_max_degree + 1]);
+                nbr_buffers.emplace_back(0, new uint32_t[_max_degree]);
             }
 
             // issue read requests
@@ -1432,37 +1444,38 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
                            __FUNCSIG__, __FILE__, __LINE__);
 
     const size_t extension = file_size_field + 1;
-    if (nr > extension)
-    {
-        constexpr size_t extension_fields = 9;
-        if (nr < extension + extension_fields ||
-            metadata_values[extension] != DISK_VECTOR_LAYOUT_EXTENSION_MAGIC ||
-            metadata_values[extension + 1] != DISK_VECTOR_LAYOUT_EXTENSION_VERSION)
-            throw ANNException("Unsupported combined disk-vector metadata extension", -1,
-                               __FUNCSIG__, __FILE__, __LINE__);
-        const auto storage = static_cast<disk_vector_storage_kind>(metadata_values[extension + 2]);
-        if (storage != disk_vector_storage_kind::faiss_flat_code)
-            throw ANNException("Unknown combined disk-vector storage kind", -1,
-                               __FUNCSIG__, __FILE__, __LINE__);
-        const uint64_t original_dim = metadata_values[extension + 3];
-        const auto element_type = static_cast<disk_vector_element_type>(metadata_values[extension + 4]);
-        const uint64_t element_width = metadata_values[extension + 5];
-        const uint64_t payload_bytes = metadata_values[extension + 6];
-        const disk_vector_identity_t identity = metadata_values[extension + 7];
-        const uint64_t build_id = metadata_values[extension + 8];
-        if (original_dim != _data_dim || disk_ndims != _data_dim ||
-            element_type != disk_vector_element_type_for<T>() || element_width != sizeof(T) ||
-            payload_bytes == 0)
-            throw ANNException("Combined disk-vector metadata does not match the search data type or dimension", -1,
-                               __FUNCSIG__, __FILE__, __LINE__);
+    constexpr size_t extension_fields = 9;
+    if (nr < extension + extension_fields)
+        throw ANNException("Obsolete combined graph record format; rebuild the disk index", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    if (metadata_values[extension] != DISK_VECTOR_LAYOUT_EXTENSION_MAGIC ||
+        metadata_values[extension + 1] != DISK_VECTOR_LAYOUT_EXTENSION_VERSION)
+        throw ANNException("Unsupported combined disk layout version; rebuild the disk index", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    const auto storage = static_cast<disk_vector_storage_kind>(metadata_values[extension + 2]);
+    if (storage != disk_vector_storage_kind::raw && storage != disk_vector_storage_kind::faiss_flat_code)
+        throw ANNException("Unknown combined disk-vector storage kind", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    const uint64_t original_dim = metadata_values[extension + 3];
+    const auto element_type = static_cast<disk_vector_element_type>(metadata_values[extension + 4]);
+    const uint64_t element_width = metadata_values[extension + 5];
+    const uint64_t payload_bytes = metadata_values[extension + 6];
+    const disk_vector_identity_t identity = metadata_values[extension + 7];
+    const uint64_t build_id = metadata_values[extension + 8];
+    if (original_dim != _data_dim || disk_ndims != _data_dim ||
+        element_type != disk_vector_element_type_for<T>() || element_width != sizeof(T) || payload_bytes == 0)
+        throw ANNException("Combined disk-vector metadata does not match the search data type or dimension", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    if (storage == disk_vector_storage_kind::faiss_flat_code)
         load_runtime_disk_codec(identity, build_id, payload_bytes);
-    }
     else
     {
-        if (disk_ndims != _data_dim)
-            throw ANNException("Legacy combined raw-vector layout dimension does not match the search index", -1,
+        if (payload_bytes != _data_dim * sizeof(T))
+            throw ANNException("Combined raw-vector payload length is inconsistent", -1,
                                __FUNCSIG__, __FILE__, __LINE__);
         _disk_vector_storage = disk_vector_storage_kind::raw;
+        _disk_bytes_per_point = payload_bytes;
+        _vector_bytes_per_point = payload_bytes;
         diskann::cout << "Disk reranking uses raw vectors (exact distance)" << std::endl;
     }
 
@@ -1470,7 +1483,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         (_max_node_len - _disk_bytes_per_point) % sizeof(uint32_t) != 0)
         throw ANNException("Combined disk layout has inconsistent record geometry", -1,
                            __FUNCSIG__, __FILE__, __LINE__);
-    _max_degree = ((_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t)) - 1;
+    _max_degree = (_max_node_len - _disk_bytes_per_point) / sizeof(uint32_t);
     if (_max_degree > defaults::MAX_GRAPH_DEGREE)
     {
         std::stringstream stream;
@@ -2594,11 +2607,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             if (retained != completed_graph_slots.get() + completed_count)
             {
                 const uint32_t *record = completed_record_for(*retained, node.id);
-                if (record[0] > _max_degree)
-                    throw ANNException("Corrupt graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
+                const uint32_t count = node_nhood_size(record);
                 if (stats) ++stats->n_cache_hits;
-                deferred_cached_graph.push_back(DeferredCachedGraph{node.id, record + 1, record[0]});
+                deferred_cached_graph.push_back(DeferredCachedGraph{node.id, record, count});
                 continue;
             }
 
@@ -2691,10 +2702,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
                 const uint64_t slot = position % _graph_nodes_per_block;
                 const uint32_t *record = reinterpret_cast<const uint32_t *>(
                     block_data + slot * _graph_record_bytes);
-                if (record[0] > _max_degree)
-                    throw ANNException("Corrupt graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
-                process_neighborhood(id, record + 1, record[0]);
+                process_neighborhood(id, record, node_nhood_size(record));
             }
 
             block->active = false;
@@ -2723,10 +2731,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
                                                         : static_cast<uint32_t>(first_position + slot);
                     const uint32_t *record = reinterpret_cast<const uint32_t *>(
                         block_data + slot * _graph_record_bytes);
-                    if (record[0] > _max_degree)
-                        throw ANNException("Corrupt graph record degree", -1,
-                                           __FUNCSIG__, __FILE__, __LINE__);
-                    cache.insert_nhood(id, record + 1, record[0]);
+                    cache.insert_nhood(id, record, node_nhood_size(record));
                 }
             }
 
@@ -2734,11 +2739,6 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
             {
                 const uint32_t id = _id_by_position ? _id_by_position[first_position + slot]
                                                     : static_cast<uint32_t>(first_position + slot);
-                const uint32_t *record = reinterpret_cast<const uint32_t *>(
-                    block_data + slot * _graph_record_bytes);
-                if (record[0] > _max_degree)
-                    throw ANNException("Corrupt graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
                 if (extra_args.async_vector_candidate_policy == "graph_block_all") submit_candidate(id);
             }
             if (stats)
@@ -3005,12 +3005,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             {
                 char *record = record_for(*retained, node.id);
                 uint32_t *nhood = offset_to_node_nhood(record);
-                if (nhood[0] > _max_degree)
-                    throw ANNException("Corrupt combined graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
                 if (stats) ++stats->n_cache_hits;
                 deferred_cached.push_back(DeferredCached{
-                    node.id, reinterpret_cast<const uint8_t *>(record), nhood + 1, nhood[0]});
+                    node.id, reinterpret_cast<const uint8_t *>(record), nhood, node_nhood_size(nhood)});
                 continue;
             }
 
@@ -3126,10 +3123,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             {
                 char *record = record_for(completed, id);
                 uint32_t *nhood = offset_to_node_nhood(record);
-                if (nhood[0] > _max_degree)
-                    throw ANNException("Corrupt combined graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
-                process_approximate_neighborhood(nhood + 1, nhood[0]);
+                process_approximate_neighborhood(nhood, node_nhood_size(nhood));
                 if (extra_args.calc_dist_from_block_points) expanded_neighborhoods.insert(id);
             }
 
@@ -3174,12 +3168,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     const uint32_t id = completed.block_ids[slot];
                     char *record = record_at(completed, slot, id);
                     uint32_t *nhood = offset_to_node_nhood(record);
-                    const uint32_t count = nhood[0];
-                    if (count > _max_degree)
-                        throw ANNException("Corrupt combined graph record degree", -1,
-                                           __FUNCSIG__, __FILE__, __LINE__);
+                    const uint32_t count = node_nhood_size(nhood);
                     cache.insert_payload(id, reinterpret_cast<const uint8_t *>(record),
-                                         _disk_bytes_per_point, nhood + 1, count);
+                                         _disk_bytes_per_point, nhood, count);
                 }
             }
 
@@ -3211,11 +3202,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                         continue;
                     char *record = record_at(completed, slot, id);
                     uint32_t *nhood = offset_to_node_nhood(record);
-                    const uint32_t count = nhood[0];
-                    if (count > _max_degree)
-                        throw ANNException("Corrupt combined graph record degree", -1,
-                                           __FUNCSIG__, __FILE__, __LINE__);
-                    
+                    const uint32_t count = node_nhood_size(nhood);
+
                     if (!extra_args.block_point_matches_query_center(id)) {
                         if (stats) stats->block_neighbor_entries_pruned += count;
                         continue;
@@ -3230,8 +3218,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                     expanded_neighborhoods.insert(id);
                     visited.insert(id);
                     for (uint32_t i = 0; i < count; ++i)
-                        if (visited.insert(nhood[i + 1]).second)
-                            block_neighbors.push_back(nhood[i + 1]);
+                        if (visited.insert(nhood[i]).second)
+                            block_neighbors.push_back(nhood[i]);
                     expanded_block_point = true;
                 }
             }
@@ -3653,21 +3641,18 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
             }
 
             for (auto bidx : block_idxs){
-                uint32_t nns = *(uint32_t*)(block + _disk_bytes_per_point);
-                if (nns > _max_degree)
-                    throw ANNException("Corrupt combined graph record degree", -1,
-                                       __FUNCSIG__, __FILE__, __LINE__);
+                uint32_t *block_nhood = offset_to_node_nhood(block);
+                const uint32_t nns = node_nhood_size(block_nhood);
                 if (bidx == cur_idx){
                     node_disk_buf = block;
-                    node_buf = offset_to_node_nhood(node_disk_buf);
-                    nnbrs = (uint64_t)(*node_buf);
+                    node_buf = block_nhood;
+                    nnbrs = nns;
                     node_fp_coords = offset_to_node_coords(node_disk_buf);
                 }else{
                     if (extra_args.cache_block_points and not extra_args.calc_dist_from_block_points) {
                         cache.insert_payload(
                             bidx, reinterpret_cast<const uint8_t *>(block), _disk_bytes_per_point,
-                            reinterpret_cast<const uint32_t *>(block + _disk_bytes_per_point + sizeof(uint32_t)),
-                            nns);
+                            block_nhood, nns);
                     }else if (extra_args.calc_dist_from_block_points) {
                         // `visited` only records that a point has been added to
                         // retset. It must not prevent an as-yet-unexpanded block
@@ -3690,8 +3675,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                                 {
                                     expanded_neighborhoods.insert(bidx);
                                     visited.insert(bidx);
-                                    const uint32_t *nntemp =
-                                        (const uint32_t *)(block + _disk_bytes_per_point + sizeof(uint32_t));
+                                    const uint32_t *nntemp = block_nhood;
                                     // Update discovery in the original point order so reranking
                                     // candidate selection is unchanged, and scan only rows
                                     // whose distances can actually enter the queue.
@@ -3726,7 +3710,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
                 //one node does not fit into the block
                 node_disk_buf = offset_to_node(block, cur_idx);
                 node_buf = offset_to_node_nhood(node_disk_buf);
-                nnbrs = (uint64_t)(*node_buf);
+                nnbrs = node_nhood_size(node_buf);
                 node_fp_coords = offset_to_node_coords(node_disk_buf);
             }
 
@@ -3740,7 +3724,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
 
             const float cur_expanded_dist = timed_disk_payload_distance(node_fp_coords);
             full_retset.push_back(Neighbor(frontier_nhood.first, cur_expanded_dist));
-            uint32_t *node_nbrs = (node_buf + 1);
+            uint32_t *node_nbrs = node_buf;
             // compute node_nbrs <-> query dist in PQ space
             cpu_timer.reset();
             timed_compute_dists(node_nbrs, nnbrs, dist_scratch);

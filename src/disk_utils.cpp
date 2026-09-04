@@ -33,7 +33,7 @@ namespace diskann
 
 template <typename T>
 uint32_t calc_nodes_per_block(uint32_t RDegree, size_t dim){
-    auto max_node_len = (((uint64_t)RDegree + 1) * sizeof(uint32_t)) + (dim * sizeof(T));
+    auto max_node_len = ((uint64_t)RDegree * sizeof(uint32_t)) + (dim * sizeof(T));
     return defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
 }
 
@@ -1138,6 +1138,17 @@ uint64_t checked_add(uint64_t a, uint64_t b, const char *what)
     return a + b;
 }
 
+void write_fixed_width_neighborhood(char *destination, uint64_t max_degree,
+                                    std::span<const location_t> neighbors)
+{
+    if (neighbors.size() > max_degree)
+        throw std::logic_error("Graph degree exceeds fixed-width disk record");
+    // UINT32_MAX has all bits set, so one fill initializes every unused slot.
+    std::memset(destination, 0xff, max_degree * sizeof(uint32_t));
+    if (!neighbors.empty())
+        std::memcpy(destination, neighbors.data(), neighbors.size() * sizeof(uint32_t));
+}
+
 template <typename T> class disk_layout_vector_source
 {
   public:
@@ -1266,7 +1277,7 @@ separate_layout_geometry_t make_separate_layout_geometry(const fbin_file_t &data
     separate_layout_geometry_t result{};
     result.point_count = data_file.num_points;
     result.max_degree = graph.max_observed_degree();
-    result.graph_record_bytes = checked_mul(result.max_degree + 1, sizeof(uint32_t), "graph record size");
+    result.graph_record_bytes = checked_mul(result.max_degree, sizeof(uint32_t), "graph record size");
     if (result.graph_record_bytes > graph_block_size)
         throw std::invalid_argument("A graph record does not fit in one graph block");
     if (graph.max_range_of_graph() > result.max_degree)
@@ -1388,9 +1399,7 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
                     break;
                 const auto neighbors = graph.get_neighbours(static_cast<uint32_t>(id));
                 char *record = graph_block.data() + slot * geometry.graph_record_bytes;
-                const uint32_t count = static_cast<uint32_t>(neighbors.size());
-                std::memcpy(record, &count, sizeof(count));
-                std::memcpy(record + sizeof(count), neighbors.data(), neighbors.size() * sizeof(uint32_t));
+                write_fixed_width_neighborhood(record, geometry.max_degree, neighbors);
             }
             graph_writer->write(graph_block.data(), graph_block.size());
         }
@@ -1549,9 +1558,7 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
                 const layout_node_task_t &task = graph_tasks[static_cast<size_t>(task_number)];
                 const auto neighbors = graph.get_neighbours(task.id);
                 char *record = graph_chunk.data() + task.destination;
-                const uint32_t count = static_cast<uint32_t>(neighbors.size());
-                std::memcpy(record, &count, sizeof(count));
-                std::memcpy(record + sizeof(count), neighbors.data(), neighbors.size() * sizeof(uint32_t));
+                write_fixed_width_neighborhood(record, geometry.max_degree, neighbors);
             }
             const float populate_seconds = chunk_timer.elapsed_seconds();
             chunk_timer.reset();
@@ -1761,7 +1768,7 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     uint64_t medoid, max_node_len, nnodes_per_sector;
     medoid = graph.start();
     auto vamana_frozen_loc = medoid;
-    max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + payload_bytes;
+    max_node_len = ((uint64_t)width_u32 * sizeof(uint32_t)) + payload_bytes;
     nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
     if (nnodes_per_sector == 0) {
         throw ANNException("nnodes_per_sector == 0 unsupported for now", -1, __FUNCSIG__, __FILE__, __LINE__);
@@ -1795,18 +1802,19 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     auto append_reorder_data=false;
     output_file_meta.push_back((uint64_t)append_reorder_data);
     output_file_meta.push_back(disk_index_file_size);
-    if (codec_metadata)
-    {
-        output_file_meta.push_back(DISK_VECTOR_LAYOUT_EXTENSION_MAGIC);
-        output_file_meta.push_back(DISK_VECTOR_LAYOUT_EXTENSION_VERSION);
-        output_file_meta.push_back(static_cast<uint64_t>(disk_vector_storage_kind::faiss_flat_code));
-        output_file_meta.push_back(ndims_64);
-        output_file_meta.push_back(static_cast<uint64_t>(codec_metadata->element_type));
-        output_file_meta.push_back(codec_metadata->element_width);
-        output_file_meta.push_back(payload_bytes);
-        output_file_meta.push_back(codec_metadata->codec_identity);
-        output_file_meta.push_back(codec_metadata->build_id);
-    }
+    // The extension is mandatory: its version distinguishes sentinel-terminated
+    // graph records from the obsolete leading-degree format.
+    output_file_meta.push_back(DISK_VECTOR_LAYOUT_EXTENSION_MAGIC);
+    output_file_meta.push_back(DISK_VECTOR_LAYOUT_EXTENSION_VERSION);
+    output_file_meta.push_back(static_cast<uint64_t>(codec_metadata ? disk_vector_storage_kind::faiss_flat_code
+                                                                    : disk_vector_storage_kind::raw));
+    output_file_meta.push_back(ndims_64);
+    output_file_meta.push_back(static_cast<uint64_t>(codec_metadata ? codec_metadata->element_type
+                                                                    : disk_vector_element_type_for<T>()));
+    output_file_meta.push_back(codec_metadata ? codec_metadata->element_width : sizeof(T));
+    output_file_meta.push_back(payload_bytes);
+    output_file_meta.push_back(codec_metadata ? codec_metadata->codec_identity : 0);
+    output_file_meta.push_back(codec_metadata ? codec_metadata->build_id : 0);
 
     auto diskann_writer = diskann::open_writer(output_file, disk_index_file_size);
     write_disk_index_meta_sector(*diskann_writer, output_file_meta);
@@ -1873,9 +1881,7 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
             const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
             char *node_buf = chunk_buf.data() + task.destination;
             const auto &nns = graph.get_neighbours(task.id);
-            const uint32_t nns_num = (std::min)(static_cast<uint32_t>(nns.size()), width_u32);
-            memcpy(node_buf + payload_bytes, &nns_num, sizeof(uint32_t));
-            memcpy(node_buf + payload_bytes + sizeof(uint32_t), nns.data(), nns_num * sizeof(uint32_t));
+            write_fixed_width_neighborhood(node_buf + payload_bytes, width_u32, nns);
         }
         const float graph_seconds = stage_timer.elapsed_seconds();
         stage_timer.reset();
@@ -1917,6 +1923,16 @@ template <typename T>
 void create_disk_layout(const fbin_file_t& data_file, const std::string mem_index_file, const std::string output_file,
                         const std::string reorder_data_file)
 {
+    // Reorder data belonged to the removed legacy disk-PQ layout. Route the
+    // supported raw writer through the same versioned sentinel format used by
+    // the build pipeline.
+    if (!reorder_data_file.empty())
+        throw ANNException("External reorder data is unsupported by the current disk layout", -1,
+                           __FUNCSIG__, __FILE__, __LINE__);
+    disk_layout_vector_source<T> vector_source(data_file, disk_layout_vector_source<T>::mode_t::raw);
+    create_disk_layout_with_source<T>(data_file, mem_index_file, output_file, nullptr, vector_source, nullptr);
+    return;
+
     uint32_t npts, ndims;
 
     diskann::mmaped_fbin_file_t mmaped_data_file{data_file};
@@ -1963,7 +1979,7 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
     if (vamana_frozen_num == 1)
         vamana_frozen_loc = medoid;
     uint64_t max_node_len, nnodes_per_sector;
-    max_node_len = (((uint64_t)width_u32 + 1) * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
+    max_node_len = ((uint64_t)width_u32 * sizeof(uint32_t)) + (ndims_64 * sizeof(T));
     nnodes_per_sector = defaults::SECTOR_LEN / max_node_len; // 0 if max_node_len > SECTOR_LEN
 
     diskann::cout << "medoid: " << medoid << "B" << std::endl;
@@ -2041,12 +2057,9 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
                 T *node_coords = base_vecs + ((uint64_t)ndims_64 * cur_node_id);
                 memcpy(node_buf.get(), node_coords, ndims_64 * sizeof(T));
 
-                // write nnbrs
-                *(uint32_t *)(node_buf.get() + ndims_64 * sizeof(T)) = nns_num;
-
-                // write nhood next
-                memcpy(node_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
-                       nns_num * sizeof(uint32_t));
+                // write fixed-width sentinel-terminated neighborhood
+                write_fixed_width_neighborhood(node_buf.get() + ndims_64 * sizeof(T), width_u32,
+                                               nns.first(nns_num));
 
                 // get offset into sector_buf
                 char *sector_node_buf = sector_buf.get() + (sector_node_id * max_node_len);
@@ -2083,12 +2096,9 @@ void create_disk_layout(const fbin_file_t& data_file, const std::string mem_inde
             T *node_coords = base_vecs + ((uint64_t)ndims_64 * i);
             memcpy(multisector_buf.get(), node_coords, ndims_64 * sizeof(T));
 
-            // write nnbrs
-            *(uint32_t *)(multisector_buf.get() + ndims_64 * sizeof(T)) = nns_num;
-
-            // write nhood next
-            memcpy(multisector_buf.get() + ndims_64 * sizeof(T) + sizeof(uint32_t), nns.data(),
-                   nns_num * sizeof(uint32_t));
+            // write fixed-width sentinel-terminated neighborhood
+            write_fixed_width_neighborhood(multisector_buf.get() + ndims_64 * sizeof(T), width_u32,
+                                           nns.first(nns_num));
 
             // flush sector to disk
             diskann_writer->write(multisector_buf.get(), nsectors_per_node * defaults::SECTOR_LEN);
@@ -2415,7 +2425,7 @@ size_t graph_points_per_layout_block(const disk_index_build_context_t<T, LabelT>
 {
     mmaped_graph_t layout_graph(context.mem_index_path, context.data_file.num_points);
     const uint64_t graph_bytes =
-        (static_cast<uint64_t>(layout_graph.max_observed_degree()) + 1) * sizeof(uint32_t);
+        static_cast<uint64_t>(layout_graph.max_observed_degree()) * sizeof(uint32_t);
     if (!context.extra_opts.separate_graph_vector_data)
     {
         const uint64_t payload_bytes = context.compress_disk_vectors ? context.disk_vector_codec->code_size()

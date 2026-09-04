@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 
+#include "abstract_graph_store.h"
 #include "distance.h"
 #include "diskann_extra_opts.h"
 #include "fbin_file.h"
@@ -19,7 +20,7 @@ namespace diskann
 // construction atomic_ref is used over idx2block_ to arbitrate ownership.
 struct blocks_mapping_t
 {
-    static constexpr uint32_t EMPTY = std::numeric_limits<uint32_t>::max();
+    static constexpr uint32_t EMPTY = GRAPH_NEIGHBOR_SENTINEL;
 
     blocks_mapping_t(size_t vecs_num, size_t points_per_block) : points_per_block_(points_per_block)
     {

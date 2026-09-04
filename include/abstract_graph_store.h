@@ -3,12 +3,18 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 #include <vector>
 #include "types.h"
 
 namespace diskann
 {
+
+// Terminates a variable-length neighborhood in fixed-width disk graph records.
+// Point IDs are uint32_t, and a dataset can contain at most UINT32_MAX points,
+// so this value can never name a live point.
+inline constexpr location_t GRAPH_NEIGHBOR_SENTINEL = std::numeric_limits<location_t>::max();
 
 class AbstractGraphStore
 {
