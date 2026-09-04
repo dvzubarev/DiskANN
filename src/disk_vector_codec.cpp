@@ -137,6 +137,33 @@ std::string sq_rangestat_name(faiss::ScalarQuantizer::RangeStat value)
     throw std::runtime_error("Loaded SQ codec has an unknown range statistic");
 }
 
+void inverse_hadamard_rotation(const faiss::HadamardRotation &rotation, const float *input, float *output)
+{
+    const size_t p = static_cast<size_t>(rotation.d_out);
+    std::vector<float> work(input, input + p);
+    auto fwht = [p](float *values)
+    {
+        for (size_t length = 1; length < p; length *= 2)
+            for (size_t first = 0; first < p; first += 2 * length)
+                for (size_t j = 0; j < length; ++j)
+                {
+                    const float a = values[first + j];
+                    const float b = values[first + j + length];
+                    values[first + j] = a + b;
+                    values[first + j + length] = a - b;
+                }
+    };
+
+    fwht(work.data());
+    for (size_t j = 0; j < p; ++j) work[j] *= rotation.signs3[j];
+    fwht(work.data());
+    for (size_t j = 0; j < p; ++j) work[j] *= rotation.signs2[j];
+    fwht(work.data());
+    const float scale = 1.0f / (p * std::sqrt(static_cast<float>(p)));
+    for (size_t j = 0; j < static_cast<size_t>(rotation.d_in); ++j)
+        output[j] = work[j] * rotation.signs1[j] * scale;
+}
+
 void configure_index(faiss::Index *index, const disk_vector_codec_options_t &options)
 {
     auto *flat = flat_codec(index);
@@ -354,7 +381,27 @@ void disk_vector_codec_t::decode(size_t count, const uint8_t *codes, float *vect
 {
     if (!is_trained() || (count != 0 && (!vectors || !codes)))
         throw std::invalid_argument("Invalid disk-vector decode request");
-    impl_->index->sa_decode(static_cast<faiss::idx_t>(count), codes, vectors);
+    const auto *pre = dynamic_cast<const faiss::IndexPreTransform *>(impl_->index.get());
+    if (!pre)
+    {
+        impl_->index->sa_decode(static_cast<faiss::idx_t>(count), codes, vectors);
+        return;
+    }
+
+    std::vector<float> current(count * static_cast<size_t>(pre->index->d));
+    pre->index->sa_decode(static_cast<faiss::idx_t>(count), codes, current.data());
+    for (auto transform = pre->chain.rbegin(); transform != pre->chain.rend(); ++transform)
+    {
+        std::vector<float> previous(count * static_cast<size_t>((*transform)->d_in));
+        if (const auto *hr = dynamic_cast<const faiss::HadamardRotation *>(*transform))
+            for (size_t row = 0; row < count; ++row)
+                inverse_hadamard_rotation(*hr, current.data() + row * hr->d_out,
+                                          previous.data() + row * hr->d_in);
+        else
+            (*transform)->reverse_transform(static_cast<faiss::idx_t>(count), current.data(), previous.data());
+        current.swap(previous);
+    }
+    std::copy(current.begin(), current.end(), vectors);
 }
 
 std::unique_ptr<disk_vector_distance_t> disk_vector_codec_t::make_distance_computer() const
