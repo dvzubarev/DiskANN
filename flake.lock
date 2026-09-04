@@ -5,11 +5,11 @@
         "nixpkgs": "nixpkgs"
       },
       "locked": {
-        "lastModified": 1784413698,
-        "narHash": "sha256-eR0QdvBfXqMK5HOo3aDPdwoTeWL3QVhamt9njycnfvg=",
+        "lastModified": 1788532017,
+        "narHash": "sha256-pQ6yPu51Kdx5cASn3xbwcSEx6ZjSxk+TN3YFSS/bhQY=",
         "owner": "dvzubarev",
         "repo": "faiss",
-        "rev": "faf64de9b62355bde1e7d47626a9f5f51a57db3c",
+        "rev": "b6c5a5123cce054f34d8fd0b1500e43f726c8757",
         "type": "github"
       },
       "original": {
