@@ -1500,6 +1500,9 @@ BOOST_FIXTURE_TEST_CASE(test_search_faiss_compressed_disk_vectors, DiskIndexE2EF
         bcfg.create_n_starters = 50;
         bcfg.disk_vector_faiss_index = "SQ4";
         bcfg.disk_vector_trainset_size = dcfg.base_num;
+        // Force multiple fused gather/encode batches so the double-buffered
+        // overlap path is covered by the end-to-end output/recall checks.
+        bcfg.disk_vector_encode_batch_bytes = 8 * 1024;
         bcfg.separate_graph_vector_data = separate;
         build_disk_pipeline(paths, prefix, bcfg);
 

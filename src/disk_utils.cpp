@@ -28,6 +28,11 @@
 #include "layout_vector_reader.h"
 #include "disk_vector_codec.h"
 
+#include <future>
+#ifndef _WINDOWS
+#include <unistd.h>
+#endif
+
 namespace diskann
 {
 
@@ -1149,6 +1154,12 @@ void write_fixed_width_neighborhood(char *destination, uint64_t max_degree,
         std::memcpy(destination, neighbors.data(), neighbors.size() * sizeof(uint32_t));
 }
 
+struct disk_layout_vector_gather_times_t
+{
+    float gather_seconds = 0;
+    float encode_seconds = 0;
+};
+
 template <typename T> class disk_layout_vector_source
 {
   public:
@@ -1159,7 +1170,7 @@ template <typename T> class disk_layout_vector_source
                               const std::string &encoded_path = {}, size_t working_set_bytes = 0)
         : data_file_(data_file), mode_(mode), codec_(codec),
           payload_bytes_(mode == mode_t::raw ? data_file.dim * sizeof(T) : codec ? codec->code_size() : 0),
-          working_set_bytes_(working_set_bytes == 0 ? 64ULL * 1024 * 1024 : working_set_bytes)
+          working_set_bytes_(working_set_bytes == 0 ? 256ULL * 1024 * 1024 : working_set_bytes)
     {
         if (payload_bytes_ == 0)
             throw std::invalid_argument("Disk layout vector payload size is zero");
@@ -1179,47 +1190,110 @@ template <typename T> class disk_layout_vector_source
     uint64_t payload_bytes() const { return payload_bytes_; }
     bool compressed() const { return mode_ != mode_t::raw; }
 
-    void gather(std::span<const layout_node_task_t> tasks, char *destinations)
+    disk_layout_vector_gather_times_t gather(std::span<const layout_node_task_t> tasks, char *destinations)
     {
+        disk_layout_vector_gather_times_t times;
 #ifndef _WINDOWS
+        Timer timer;
         if (mode_ == mode_t::raw)
         {
             gather_layout_vectors(*reader_, payload_bytes_, tasks, destinations, 8);
-            return;
+            times.gather_seconds = timer.elapsed_seconds();
+            return times;
         }
         if (mode_ == mode_t::pre_encoded)
         {
             gather_layout_vectors(*reader_, payload_bytes_, tasks, destinations,
                                   disk_encoded_vector_header_t::SIZE);
-            return;
+            times.gather_seconds = timer.elapsed_seconds();
+            return times;
         }
 
+        if (tasks.empty())
+            return times;
+
         const uint64_t raw_bytes = static_cast<uint64_t>(data_file_.dim) * sizeof(T);
-        const uint64_t per_row = raw_bytes + static_cast<uint64_t>(data_file_.dim) * sizeof(float) + payload_bytes_;
-        const size_t batch_capacity = static_cast<size_t>((std::max)(uint64_t{1}, working_set_bytes_ / per_row));
-        std::vector<T> typed(batch_capacity * data_file_.dim);
+        // Two raw buffers are needed to gather batch N+1 while batch N is being
+        // converted and encoded. Keep the complete pipeline inside the caller's
+        // working-set budget.
+        const uint64_t per_row = 2 * raw_bytes + static_cast<uint64_t>(data_file_.dim) * sizeof(float) +
+                                 payload_bytes_;
+        const uint64_t destination_space = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) + 1;
+        const uint64_t max_rows_by_destination = destination_space / raw_bytes;
+        if (max_rows_by_destination == 0)
+            throw std::overflow_error("A raw vector exceeds the gather destination range");
+        const size_t batch_capacity = static_cast<size_t>((std::min)(
+            static_cast<uint64_t>(tasks.size()),
+            (std::min)((std::max)(uint64_t{1}, working_set_bytes_ / per_row), max_rows_by_destination)));
+
+        struct gather_batch_t
+        {
+            std::vector<T> typed;
+            std::vector<layout_node_task_t> tasks;
+            size_t first = 0;
+            size_t count = 0;
+        };
+        std::array<gather_batch_t, 2> batches;
+        for (auto &batch : batches)
+        {
+            batch.typed.resize(batch_capacity * data_file_.dim);
+            batch.tasks.reserve(batch_capacity);
+        }
         std::vector<float> converted(batch_capacity * data_file_.dim);
         std::vector<uint8_t> encoded(batch_capacity * payload_bytes_);
-        std::vector<layout_node_task_t> gather_tasks;
-        gather_tasks.reserve(batch_capacity);
-        for (size_t first = 0; first < tasks.size(); first += batch_capacity)
+
+        auto prepare_batch = [&](gather_batch_t &batch, size_t first) {
+            batch.first = first;
+            batch.count = (std::min)(batch_capacity, tasks.size() - first);
+            batch.tasks.resize(batch.count);
+            for (size_t i = 0; i < batch.count; ++i)
+                batch.tasks[i] = {tasks[first + i].id, static_cast<uint32_t>(i * raw_bytes)};
+        };
+        auto gather_batch = [&](gather_batch_t &batch) {
+            Timer gather_timer;
+            gather_layout_vectors(*reader_, raw_bytes, batch.tasks,
+                                  reinterpret_cast<char *>(batch.typed.data()), 8);
+            return gather_timer.elapsed_seconds();
+        };
+
+        size_t current = 0;
+        prepare_batch(batches[current], 0);
+        times.gather_seconds += gather_batch(batches[current]);
+        for (;;)
         {
-            const size_t count = (std::min)(batch_capacity, tasks.size() - first);
-            gather_tasks.resize(count);
-            for (size_t i = 0; i < count; ++i)
-                gather_tasks[i] = {tasks[first + i].id, static_cast<uint32_t>(i * raw_bytes)};
-            gather_layout_vectors(*reader_, raw_bytes, gather_tasks,
-                                  reinterpret_cast<char *>(typed.data()), 8);
-            convert_types<T, float>(typed.data(), converted.data(), count, data_file_.dim);
-            codec_->encode(count, converted.data(), encoded.data());
-            for (size_t i = 0; i < count; ++i)
-                std::memcpy(destinations + tasks[first + i].destination,
+            gather_batch_t &batch = batches[current];
+            const size_t next_first = batch.first + batch.count;
+            const bool has_next = next_first < tasks.size();
+            std::future<float> pending_gather;
+            if (has_next)
+            {
+                gather_batch_t *next = &batches[1 - current];
+                prepare_batch(*next, next_first);
+                pending_gather = std::async(std::launch::async, [&gather_batch, next]() {
+                    return gather_batch(*next);
+                });
+            }
+
+            timer.reset();
+            convert_types<T, float>(batch.typed.data(), converted.data(), batch.count, data_file_.dim);
+            codec_->encode(batch.count, converted.data(), encoded.data());
+            times.encode_seconds += timer.elapsed_seconds();
+            timer.reset();
+            for (size_t i = 0; i < batch.count; ++i)
+                std::memcpy(destinations + tasks[batch.first + i].destination,
                             encoded.data() + i * payload_bytes_, payload_bytes_);
+            times.gather_seconds += timer.elapsed_seconds();
+
+            if (!has_next)
+                break;
+            times.gather_seconds += pending_gather.get();
+            current = 1 - current;
         }
 #else
         (void)tasks;
         (void)destinations;
 #endif
+        return times;
     }
 
   private:
@@ -1231,6 +1305,258 @@ template <typename T> class disk_layout_vector_source
 #ifndef _WINDOWS
     std::unique_ptr<layout_vector_reader_t> reader_;
 #endif
+};
+
+// Uses mmap when a useful part of the graph fits in available RAM, otherwise
+// reads graph records through the bounded asynchronous page reader used for
+// vectors.
+class disk_layout_graph_source_t
+{
+  public:
+    disk_layout_graph_source_t(const std::string &path, size_t expected_num_points)
+    {
+#ifndef _WINDOWS
+        auto resolved = resolve_storage(path);
+        local_path_ = resolved.backend.ensure_local(resolved.path);
+        file_size_ = get_file_size(local_path_);
+        const uint64_t available_bytes = available_memory_bytes();
+        const bool use_mmap = should_mmap_graph(file_size_, available_bytes);
+        diskann::cout << "Graph gather source: " << (use_mmap ? "mmap" : "asynchronous reads")
+                      << " (graph=" << file_size_ << "B, available memory=" << available_bytes << "B)"
+                      << std::endl;
+        if (use_mmap)
+        {
+            mmaped_graph_ = std::make_unique<mmaped_graph_t>(local_path_, expected_num_points);
+            return;
+        }
+
+        constexpr uint64_t header_size = sizeof(size_t) + 2 * sizeof(uint32_t) + sizeof(size_t);
+        if (file_size_ < header_size)
+            throw std::runtime_error("Disk layout graph is smaller than its header");
+        if (expected_num_points > std::numeric_limits<uint32_t>::max())
+            throw std::overflow_error("Disk layout graph node ids do not fit in uint32_t");
+
+        cached_ifstream input(local_path_, 64ULL * 1024 * 1024);
+        size_t ignored_file_size = 0;
+        input.read(reinterpret_cast<char *>(&ignored_file_size), sizeof(ignored_file_size));
+        input.read(reinterpret_cast<char *>(&max_degree_), sizeof(max_degree_));
+        input.read(reinterpret_cast<char *>(&start_), sizeof(start_));
+        input.read(reinterpret_cast<char *>(&frozen_points_), sizeof(frozen_points_));
+        if (max_degree_ == std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("Disk layout graph has an invalid maximum degree");
+
+        const uint64_t fixed_stride = (static_cast<uint64_t>(max_degree_) + 1) * sizeof(uint32_t);
+        const bool fixed_size_fits = expected_num_points <= std::numeric_limits<uint64_t>::max() / fixed_stride;
+        fixed_degree_ = max_degree_ != 0 && expected_num_points != 0 && fixed_size_fits &&
+                        file_size_ - header_size == expected_num_points * fixed_stride;
+        if (!fixed_degree_)
+        {
+            record_offsets_.reserve(expected_num_points + 1);
+            uint64_t offset = header_size;
+            std::array<char, 1024 * 1024> scratch{};
+            for (size_t id = 0; id < expected_num_points; ++id)
+            {
+                if (file_size_ - offset < sizeof(uint32_t))
+                    throw std::runtime_error("Disk layout graph has a truncated node degree");
+                record_offsets_.push_back(offset);
+                uint32_t degree = 0;
+                input.read(reinterpret_cast<char *>(&degree), sizeof(degree));
+                offset += sizeof(degree);
+                const uint64_t neighbor_bytes = static_cast<uint64_t>(degree) * sizeof(uint32_t);
+                if (degree > max_degree_ || neighbor_bytes > file_size_ - offset)
+                    throw std::runtime_error("Disk layout graph has an invalid neighbor list");
+                uint64_t remaining = neighbor_bytes;
+                while (remaining != 0)
+                {
+                    const uint64_t bytes = (std::min)(remaining, static_cast<uint64_t>(scratch.size()));
+                    input.read(scratch.data(), bytes);
+                    remaining -= bytes;
+                }
+                offset += neighbor_bytes;
+            }
+            record_offsets_.push_back(offset);
+            if (offset != file_size_)
+                throw std::runtime_error("Disk layout graph node count does not match the data set");
+        }
+        num_nodes_ = static_cast<uint32_t>(expected_num_points);
+        reader_ = std::make_unique<layout_vector_reader_t>(local_path_, file_size_);
+#else
+        mmaped_graph_ = std::make_unique<mmaped_graph_t>(path, expected_num_points);
+#endif
+    }
+
+    size_t num_nodes() const { return mmaped_graph_ ? mmaped_graph_->num_nodes() : num_nodes_; }
+    uint32_t start() const { return mmaped_graph_ ? mmaped_graph_->start() : start_; }
+    size_t num_frozen_points() const
+    {
+        return mmaped_graph_ ? mmaped_graph_->num_frozen_points() : frozen_points_;
+    }
+    uint32_t max_observed_degree() const
+    {
+        return mmaped_graph_ ? mmaped_graph_->max_observed_degree() : max_degree_;
+    }
+
+    void gather(std::span<const layout_node_task_t> tasks, char *destinations, uint32_t destination_offset)
+    {
+        if (mmaped_graph_)
+        {
+            for (const auto &task : tasks)
+            {
+                if (task.id >= mmaped_graph_->num_nodes())
+                    throw std::out_of_range("Mmaped disk layout graph task id is out of range");
+                if (static_cast<uint64_t>(task.destination) + destination_offset >
+                    std::numeric_limits<uint32_t>::max())
+                    throw std::overflow_error("Mmaped disk layout graph destination exceeds the chunk limit");
+            }
+            const int gather_threads = gather_thread_count(tasks.size());
+#pragma omp parallel for schedule(static) num_threads(gather_threads)
+            for (int64_t task_number = 0; task_number < static_cast<int64_t>(tasks.size()); ++task_number)
+            {
+                const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
+                char *node_buf = destinations + task.destination;
+                const auto neighbors = mmaped_graph_->get_neighbours(task.id);
+                write_fixed_width_neighborhood(node_buf + destination_offset,
+                                                mmaped_graph_->max_observed_degree(), neighbors);
+            }
+            return;
+        }
+
+#ifndef _WINDOWS
+        struct scatter_t
+        {
+            uint16_t page_offset;
+            uint16_t length;
+            uint32_t destination;
+        };
+        for (size_t index = 1; index < tasks.size(); ++index)
+            if (tasks[index].id < tasks[index - 1].id)
+                throw std::invalid_argument("Disk layout graph tasks must be sorted by id");
+
+        std::vector<uint64_t> pages;
+        std::vector<std::vector<scatter_t>> scatters;
+        pages.reserve(reader_->queue_depth());
+        scatters.reserve(reader_->queue_depth());
+        auto flush = [&]() {
+            reader_->read_pages(pages);
+            for (size_t slot = 0; slot < pages.size(); ++slot)
+            {
+                const char *page = reader_->pages() + slot * layout_vector_reader_t::read_alignment;
+                for (const auto &scatter : scatters[slot])
+                    std::memcpy(destinations + scatter.destination, page + scatter.page_offset, scatter.length);
+            }
+            pages.clear();
+            scatters.clear();
+        };
+
+        const uint64_t header_size = sizeof(size_t) + 2 * sizeof(uint32_t) + sizeof(size_t);
+        const uint64_t fixed_stride = (static_cast<uint64_t>(max_degree_) + 1) * sizeof(uint32_t);
+        for (const auto &task : tasks)
+        {
+            if (task.id >= num_nodes_)
+                throw std::out_of_range("Disk layout graph task id is out of range");
+            const uint64_t task_destination = static_cast<uint64_t>(task.destination) + destination_offset;
+            if (task_destination > std::numeric_limits<uint32_t>::max())
+                throw std::overflow_error("Disk layout graph destination exceeds the chunk limit");
+            std::memset(destinations + task_destination, 0xff,
+                        static_cast<size_t>(max_degree_) * sizeof(uint32_t));
+            uint64_t source;
+            uint64_t remaining;
+            if (fixed_degree_)
+            {
+                source = header_size + static_cast<uint64_t>(task.id) * fixed_stride + sizeof(uint32_t);
+                remaining = static_cast<uint64_t>(max_degree_) * sizeof(uint32_t);
+            }
+            else
+            {
+                source = record_offsets_[task.id] + sizeof(uint32_t);
+                remaining = record_offsets_[task.id + 1] - source;
+            }
+            uint64_t destination = task_destination;
+            while (remaining != 0)
+            {
+                const uint64_t page = source & ~(static_cast<uint64_t>(layout_vector_reader_t::read_alignment) - 1);
+                if (pages.empty() || pages.back() != page)
+                {
+                    if (pages.size() == reader_->queue_depth())
+                        flush();
+                    pages.push_back(page);
+                    scatters.emplace_back();
+                }
+                const uint16_t page_offset = static_cast<uint16_t>(source - page);
+                const uint16_t length = static_cast<uint16_t>((std::min)(
+                    remaining, static_cast<uint64_t>(layout_vector_reader_t::read_alignment - page_offset)));
+                scatters.back().push_back({page_offset, length, static_cast<uint32_t>(destination)});
+                source += length;
+                destination += length;
+                remaining -= length;
+            }
+        }
+        if (!pages.empty())
+            flush();
+#else
+        throw std::logic_error("Windows graph source was not initialized for mmap gathering");
+#endif
+    }
+
+  private:
+    static int gather_thread_count(size_t task_count)
+    {
+        constexpr size_t io_threads_per_compute_thread = 4;
+        const size_t compute_threads = static_cast<size_t>((std::max)(1, omp_get_max_threads()));
+        const size_t requested = compute_threads > static_cast<size_t>(INT_MAX) / io_threads_per_compute_thread
+                                     ? static_cast<size_t>(INT_MAX)
+                                     : compute_threads * io_threads_per_compute_thread;
+        return static_cast<int>((std::max)(size_t{1}, (std::min)(task_count, requested)));
+    }
+
+#ifndef _WINDOWS
+    static uint64_t available_memory_bytes()
+    {
+        // MemAvailable includes reclaimable page cache and is a better estimate
+        // for an mmap working set than MemFree. Fall back to the currently
+        // available physical-page count on systems without procfs.
+        std::ifstream meminfo("/proc/meminfo");
+        std::string key;
+        uint64_t kib = 0;
+        std::string unit;
+        while (meminfo >> key >> kib >> unit)
+        {
+            if (key == "MemAvailable:")
+                return kib > std::numeric_limits<uint64_t>::max() / 1024
+                           ? std::numeric_limits<uint64_t>::max()
+                           : kib * 1024;
+        }
+
+        const long pages = sysconf(_SC_AVPHYS_PAGES);
+        const long page_size = sysconf(_SC_PAGESIZE);
+        if (pages <= 0 || page_size <= 0)
+            return 0;
+        const uint64_t available_pages = static_cast<uint64_t>(pages);
+        return available_pages > std::numeric_limits<uint64_t>::max() / static_cast<uint64_t>(page_size)
+                   ? std::numeric_limits<uint64_t>::max()
+                   : available_pages * static_cast<uint64_t>(page_size);
+    }
+
+    static bool should_mmap_graph(uint64_t graph_bytes, uint64_t available_bytes)
+    {
+        // mmap remains useful when the kernel can retain at least half of the
+        // graph; unlike an eager load it can evict the other pages as needed.
+        return graph_bytes != 0 && available_bytes >= graph_bytes / 2 + graph_bytes % 2;
+    }
+#endif
+
+    std::string local_path_;
+    uint64_t file_size_ = 0;
+    uint32_t num_nodes_ = 0;
+    uint32_t max_degree_ = 0;
+    uint32_t start_ = 0;
+    size_t frozen_points_ = 0;
+    bool fixed_degree_ = false;
+    std::vector<uint64_t> record_offsets_;
+#ifndef _WINDOWS
+    std::unique_ptr<layout_vector_reader_t> reader_;
+#endif
+    std::unique_ptr<mmaped_graph_t> mmaped_graph_;
 };
 
 void write_separate_metadata_block(std::ostream &writer, const SeparateDiskLayoutMetadata &metadata,
@@ -1406,6 +1732,7 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
         diskann::cout << graph_layout_timer.elapsed_seconds_for_step("creating separate graph layout") << std::endl;
 
         Timer vector_layout_timer;
+        disk_layout_vector_gather_times_t vector_times;
         std::vector<char> vector_block(vector_block_size, 0);
         if (geometry.vectors_per_block != 0)
         {
@@ -1419,7 +1746,9 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
                 for (size_t slot = 0; slot < count; ++slot)
                     tasks[slot] = {static_cast<uint32_t>(first_id + slot),
                                    static_cast<uint32_t>(slot * geometry.vector_bytes)};
-                vector_source.gather(tasks, vector_block.data());
+                const auto block_times = vector_source.gather(tasks, vector_block.data());
+                vector_times.gather_seconds += block_times.gather_seconds;
+                vector_times.encode_seconds += block_times.encode_seconds;
                 vector_writer->write(vector_block.data(), vector_block.size());
             }
         }
@@ -1431,11 +1760,16 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
             {
                 std::fill(padded_vector.begin(), padded_vector.end(), 0);
                 const layout_node_task_t task{static_cast<uint32_t>(id), 0};
-                vector_source.gather(std::span<const layout_node_task_t>(&task, 1), padded_vector.data());
+                const auto block_times = vector_source.gather(
+                    std::span<const layout_node_task_t>(&task, 1), padded_vector.data());
+                vector_times.gather_seconds += block_times.gather_seconds;
+                vector_times.encode_seconds += block_times.encode_seconds;
                 vector_writer->write(padded_vector.data(), padded_vector.size());
             }
         }
-        diskann::cout << vector_layout_timer.elapsed_seconds_for_step("creating separate vector layout") << std::endl;
+        diskann::cout << vector_layout_timer.elapsed_seconds_for_step("creating separate vector layout")
+                      << " (gather=" << vector_times.gather_seconds
+                      << ", encode=" << vector_times.encode_seconds << ")" << std::endl;
 
         finalize_writer(graph_file, graph_writer);
         finalize_writer(vector_file, vector_writer);
@@ -1622,15 +1956,17 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
                           });
                 const float sort_seconds = chunk_timer.elapsed_seconds();
                 chunk_timer.reset();
-                vector_source.gather(vector_tasks, vector_chunk.data());
-                const float gather_seconds = chunk_timer.elapsed_seconds();
+                const auto vector_times = vector_source.gather(vector_tasks, vector_chunk.data());
+                const float vector_seconds = chunk_timer.elapsed_seconds();
                 chunk_timer.reset();
                 vector_writer->write(vector_chunk.data(), chunk_size);
                 const float write_seconds = chunk_timer.elapsed_seconds();
                 diskann::cout << "Separate vector blocks #" << first_block + chunk_blocks
                               << " written; chunk seconds: prepare=" << prepare_seconds
-                              << ", sort=" << sort_seconds << ", vectors=" << gather_seconds
-                              << ", write=" << write_seconds << std::endl;
+                              << ", sort=" << sort_seconds << ", vectors=" << vector_seconds
+                              << " (gather=" << vector_times.gather_seconds
+                              << ", encode=" << vector_times.encode_seconds << "), write=" << write_seconds
+                              << std::endl;
             }
         }
         else
@@ -1671,15 +2007,17 @@ void create_separate_disk_layout_with_source(const fbin_file_t &data_file, const
                           });
                 const float sort_seconds = chunk_timer.elapsed_seconds();
                 chunk_timer.reset();
-                vector_source.gather(vector_tasks, vector_chunk.data());
-                const float gather_seconds = chunk_timer.elapsed_seconds();
+                const auto vector_times = vector_source.gather(vector_tasks, vector_chunk.data());
+                const float vector_seconds = chunk_timer.elapsed_seconds();
                 chunk_timer.reset();
                 vector_writer->write(vector_chunk.data(), chunk_size);
                 const float write_seconds = chunk_timer.elapsed_seconds();
                 diskann::cout << "Separate vectors #" << first_position + chunk_points
                               << " written; chunk seconds: prepare=" << prepare_seconds
-                              << ", sort=" << sort_seconds << ", vectors=" << gather_seconds
-                              << ", write=" << write_seconds << std::endl;
+                              << ", sort=" << sort_seconds << ", vectors=" << vector_seconds
+                              << " (gather=" << vector_times.gather_seconds
+                              << ", encode=" << vector_times.encode_seconds << "), write=" << write_seconds
+                              << std::endl;
             }
         }
 #else
@@ -1757,12 +2095,8 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     size_t npts_64 = data_file.num_points, ndims_64 = data_file.dim;
     const uint64_t payload_bytes = vector_source.payload_bytes();
 
-    mmaped_graph_t graph(mem_index_file, data_file.num_points);
+    disk_layout_graph_source_t graph(mem_index_file, data_file.num_points);
     assert (graph.num_nodes() == data_file.num_points);
-    // A 4 GiB output chunk contains only a sparse subset of a graph much
-    // larger than RAM. Default mmap readahead otherwise pulls most of the
-    // graph from storage again for every chunk.
-    graph.advise_random_access();
 
     uint32_t width_u32 = graph.max_observed_degree();
     uint64_t medoid, max_node_len, nnodes_per_sector;
@@ -1874,19 +2208,13 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
         const float sort_seconds = stage_timer.elapsed_seconds();
         stage_timer.reset();
 
-        // Sorted ids also turn graph access into ascending source-file access.
-#pragma omp parallel for schedule(static)
-        for (int64_t task_number = 0; task_number < static_cast<int64_t>(tasks.size()); ++task_number)
-        {
-            const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
-            char *node_buf = chunk_buf.data() + task.destination;
-            const auto &nns = graph.get_neighbours(task.id);
-            write_fixed_width_neighborhood(node_buf + payload_bytes, width_u32, nns);
-        }
+        // Sorted ids produce ascending graph reads for either the asynchronous
+        // reader or mmap page faults.
+        graph.gather(tasks, chunk_buf.data(), static_cast<uint32_t>(payload_bytes));
         const float graph_seconds = stage_timer.elapsed_seconds();
         stage_timer.reset();
 
-        vector_source.gather(tasks, chunk_buf.data());
+        const auto vector_times = vector_source.gather(tasks, chunk_buf.data());
         const float vector_seconds = stage_timer.elapsed_seconds();
         stage_timer.reset();
 
@@ -1896,7 +2224,8 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
         {
             diskann::cout << "Sector #" << first_sector + chunk_sectors << " written; chunk seconds: prepare="
                           << prepare_seconds << ", sort=" << sort_seconds << ", graph=" << graph_seconds
-                          << ", vectors=" << vector_seconds << ", write=" << write_seconds << std::endl;
+                          << ", vectors=" << vector_seconds << " (gather=" << vector_times.gather_seconds
+                          << ", encode=" << vector_times.encode_seconds << "), write=" << write_seconds << std::endl;
             next_progress_sector = first_sector + 100000;
         }
     }

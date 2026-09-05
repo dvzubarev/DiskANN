@@ -641,7 +641,7 @@ disk_vector_codec_metadata_t encode_disk_vector_base(const fbin_file_t &data_fil
     if (per_row == 0)
         throw std::overflow_error("Invalid disk-vector encoding row size");
     if (working_set_bytes == 0)
-        working_set_bytes = 512ULL * 1024 * 1024;
+        throw std::runtime_error("Working_set_bytes is zero!");
     const size_t batch = static_cast<size_t>((std::max)(uint64_t{1}, working_set_bytes / per_row));
     const size_t bounded_batch = (std::min)(batch, data_file.num_points);
 

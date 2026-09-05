@@ -58,8 +58,8 @@ struct disk_builder_extra_opts_t{
     std::string disk_vector_sq_rangestat = "minmax";
     float disk_vector_sq_rangestat_arg = 0;
     // Maximum temporary typed + float + encoded memory used by disk-vector
-    // streaming encoding. Zero selects the conservative 512 MiB default.
-    size_t disk_vector_encode_batch_bytes = 2048ULL * 1024 * 1024;
+    // streaming encoding.
+    size_t disk_vector_encode_batch_bytes = 1024ULL * 1024 * 1024;
     //clusterize training dataset and store centroids n for using as starters at search time.
     //If create_n_starters is zero do nothing.
     uint32_t create_n_starters = 0;
