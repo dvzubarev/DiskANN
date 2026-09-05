@@ -273,12 +273,20 @@ int main(int argc, char **argv)
                                        po::bool_switch(&extra_opts.separate_graph_vector_data)->default_value(false),
                                        "Experimental graph-only _disk.index plus mandatory .vectors file.");
         optional_configs.add_options()("partition_shard_data_reader",
-                                       po::value<std::string>(&partition_shard_data_reader)->default_value("mmap"),
-                                       "Partition-shard base-vector reader: async (io_uring) or mmap.")
+                                       po::value<std::string>(&partition_shard_data_reader)->default_value("pread"),
+                                       "Partition-shard base-vector reader: async (io_uring), pread, or mmap.")
                                       ("partition_shard_data_reader_parallelism",
                                        po::value<uint32_t>(&extra_opts.partition_shard_data_reader_parallelism)
                                            ->default_value(extra_opts.partition_shard_data_reader_parallelism),
-                                       "Maximum in-flight reads for the async reader, or thread count for mmap.");
+                                       "Maximum in-flight async reads, or pread/mmap thread count.")
+                                      ("partition_shard_data_reader_max_gap_bytes",
+                                       po::value<uint64_t>(&extra_opts.partition_shard_data_reader_max_gap_bytes)
+                                           ->default_value(extra_opts.partition_shard_data_reader_max_gap_bytes),
+                                       "Largest unselected gap merged into a partition-shard pread.")
+                                      ("partition_shard_data_reader_max_read_bytes",
+                                       po::value<uint64_t>(&extra_opts.partition_shard_data_reader_max_read_bytes)
+                                           ->default_value(extra_opts.partition_shard_data_reader_max_read_bytes),
+                                       "Maximum coalesced partition-shard pread size.");
 
         // Storage configuration (shared S3 options with env-var fallback)
         program_options_utils::add_s3_options(optional_configs, s3_opts);
@@ -337,13 +345,17 @@ int main(int argc, char **argv)
         po::notify(vm);
         if (partition_shard_data_reader == "async")
             extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::async;
+        else if (partition_shard_data_reader == "pread")
+            extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::pread;
         else if (partition_shard_data_reader == "mmap")
             extra_opts.partition_shard_data_reader = diskann::partition_shard_data_reader_t::mmap;
         else
-            throw std::runtime_error("--partition_shard_data_reader must be async or mmap");
+            throw std::runtime_error("--partition_shard_data_reader must be async, pread, or mmap");
         if (extra_opts.partition_shard_data_reader_parallelism == 0 ||
             extra_opts.partition_shard_data_reader_parallelism > std::numeric_limits<uint16_t>::max())
             throw std::runtime_error("--partition_shard_data_reader_parallelism must be in [1, 65535]");
+        if (extra_opts.partition_shard_data_reader_max_read_bytes == 0)
+            throw std::runtime_error("--partition_shard_data_reader_max_read_bytes must be positive");
         if (extra_opts.graph == "cagra")
         {
             if (extra_opts.graph_cagra_num_devices == 0)

@@ -1206,10 +1206,13 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_part
     bcfg.train_limit = dcfg.base_num; // train on the full synthetic base
     bcfg.M = 0.1f;        // tiny indexing RAM budget -> partitioned build
     bcfg.partitioned = true;
-    // Exercise the retained mmap reader locally and the asynchronous reader
+    // Exercise the threaded pread reader locally and the asynchronous reader
     // against remote-backed inputs in the same end-to-end test.
     if (bk == BackendKind::Local)
-        bcfg.partition_shard_data_reader = diskann::partition_shard_data_reader_t::mmap;
+    {
+        bcfg.partition_shard_data_reader = diskann::partition_shard_data_reader_t::pread;
+        bcfg.partition_shard_data_reader_parallelism = 2;
+    }
     BOOST_TEST_MESSAGE("Using scratch dir: " << scratch_dir);
     BOOST_TEST_MESSAGE("Partitioned build with indexing RAM budget M=" << bcfg.M << " GB");
 

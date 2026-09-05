@@ -40,6 +40,7 @@ enum class partition_shard_data_reader_t : uint8_t
 {
     mmap,
     async,
+    pread,
 };
 
 struct disk_builder_extra_opts_t{
@@ -155,11 +156,17 @@ struct disk_builder_extra_opts_t{
     // unlimited for backwards compatibility.
     uint32_t max_partitions_count = std::numeric_limits<uint32_t>::max();
     // Sparse base-vector retrieval while building partition shards. async
-    // issues bounded io_uring reads; mmap retains the page-faulting
+    // issues bounded io_uring reads; pread uses bounded synchronous worker
+    // threads and coalesces nearby vectors; mmap retains the page-faulting
     // implementation for filesystems where it performs better. Parallelism is
-    // the async queue depth or the number of mmap reader threads, respectively.
+    // the async queue depth or the number of pread/mmap reader threads.
     partition_shard_data_reader_t partition_shard_data_reader = partition_shard_data_reader_t::async;
-    uint32_t partition_shard_data_reader_parallelism = 256;
+    uint32_t partition_shard_data_reader_parallelism = 64;
+    // The pread reader merges selected vectors separated by no more than this
+    // many unselected bytes, up to the maximum read size. These defaults favor
+    // fewer, larger NFS requests while bounding read amplification and memory.
+    uint64_t partition_shard_data_reader_max_gap_bytes = 64ULL * 1024;
+    uint64_t partition_shard_data_reader_max_read_bytes = 1ULL * 1024 * 1024;
 
     // Storage configuration
     std::vector<std::string> roots;      // mount specs: [^<prefix>=]<uri>, e.g. s3://bucket, ^data/=s3://bucket, ^work_dir/=file:///tmp/work

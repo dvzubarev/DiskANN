@@ -2,14 +2,25 @@
 // Licensed under the MIT license.
 
 #include <algorithm>
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <iostream>
+#include <mutex>
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
+#include <vector>
+
+#ifndef _WINDOWS
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <omp.h>
 #include "tsl/robin_map.h"
@@ -720,6 +731,131 @@ uint32_t retrieve_shard_data_from_ids_mmap_impl(const diskann::fbin_file_t &data
 }
 
 #ifndef _WINDOWS
+// Bounded synchronous gather intended for buffered network filesystems. The
+// sorted ID map lets each worker merge nearby vectors into larger pread calls
+// without materializing a potentially enormous list of read tasks.
+template <typename T, typename Consumer>
+uint32_t retrieve_shard_data_from_ids_pread_impl(const diskann::fbin_file_t &data_file,
+                                                 const std::string &idmap_filename, Consumer &&consume,
+                                                 uint32_t thread_count, uint64_t max_gap_bytes,
+                                                 uint64_t max_read_bytes)
+{
+    diskann::Timer timer;
+    const uint64_t vector_bytes = static_cast<uint64_t>(sizeof(T)) * data_file.dim;
+    if (vector_bytes == 0 || vector_bytes > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+        throw diskann::ANNException("Shard vectors are too large for pread gather", -1, __FUNCSIG__, __FILE__,
+                                    __LINE__);
+    if (thread_count == 0 || max_read_bytes == 0)
+        throw std::invalid_argument("pread shard reader requires positive parallelism and maximum read size");
+
+    auto shard_ids = load_shard_id_map(data_file, idmap_filename);
+    const std::string local_data_path = diskann::ensure_local_fbin(data_file.path, data_file.num_points);
+    const int fd = ::open(local_data_path.c_str(), O_RDONLY | O_LARGEFILE);
+    if (fd < 0)
+        throw std::system_error(errno, std::generic_category(), "open " + local_data_path);
+    // Coalescing below is the only intentional read-ahead. Avoid having the
+    // buffered-read heuristics amplify these independent worker streams.
+    (void)::posix_fadvise(fd, 0, 0, POSIX_FADV_RANDOM);
+
+    // Several chunks per worker provide load balancing without storing one
+    // task per selected vector. Chunk boundaries only prevent an occasional
+    // otherwise-mergeable read and do not change the result.
+    const uint64_t target_chunks = static_cast<uint64_t>(thread_count) * 8;
+    const uint64_t ids_per_chunk = (std::min)(
+        uint64_t{4096}, (std::max)(uint64_t{1}, (shard_ids.size + target_chunks - 1) / target_chunks));
+    const uint64_t read_capacity = (std::max)(max_read_bytes, vector_bytes);
+    if (read_capacity > static_cast<uint64_t>(std::numeric_limits<size_t>::max()))
+    {
+        ::close(fd);
+        throw std::invalid_argument("pread shard reader maximum read size exceeds addressable memory");
+    }
+
+    std::atomic<uint64_t> next_id{0};
+    std::atomic<uint64_t> read_calls{0};
+    std::atomic<uint64_t> bytes_read{0};
+    std::atomic<bool> failed{false};
+    std::exception_ptr worker_error;
+    std::mutex worker_error_mutex;
+    const int reader_threads = static_cast<int>((std::min)(static_cast<uint64_t>(thread_count), shard_ids.size));
+
+#pragma omp parallel num_threads(reader_threads)
+    {
+        try
+        {
+            std::vector<T> buffer(static_cast<size_t>((read_capacity + sizeof(T) - 1) / sizeof(T)));
+            while (!failed.load(std::memory_order_relaxed))
+            {
+                const uint64_t chunk_begin = next_id.fetch_add(ids_per_chunk, std::memory_order_relaxed);
+                if (chunk_begin >= shard_ids.size)
+                    break;
+                const uint64_t chunk_end = (std::min)(shard_ids.size, chunk_begin + ids_per_chunk);
+
+                for (uint64_t first = chunk_begin; first < chunk_end && !failed.load(std::memory_order_relaxed);)
+                {
+                    const uint64_t first_id = shard_ids.ids[first];
+                    const uint64_t read_offset = 8 + first_id * vector_bytes;
+                    uint64_t after_last = read_offset + vector_bytes;
+                    uint64_t last = first + 1;
+                    while (last < chunk_end)
+                    {
+                        const uint64_t next_offset = 8 + static_cast<uint64_t>(shard_ids.ids[last]) * vector_bytes;
+                        const uint64_t candidate_end = next_offset + vector_bytes;
+                        if (next_offset - after_last > max_gap_bytes || candidate_end - read_offset > read_capacity)
+                            break;
+                        after_last = candidate_end;
+                        ++last;
+                    }
+
+                    const size_t wanted = static_cast<size_t>(after_last - read_offset);
+                    size_t done = 0;
+                    while (done < wanted)
+                    {
+                        const ssize_t result = ::pread(fd, reinterpret_cast<char *>(buffer.data()) + done,
+                                                       wanted - done, static_cast<off_t>(read_offset + done));
+                        if (result < 0 && errno == EINTR)
+                            continue;
+                        if (result <= 0)
+                            throw std::system_error(result < 0 ? errno : EIO, std::generic_category(),
+                                                    "pread shard vectors from " + local_data_path);
+                        read_calls.fetch_add(1, std::memory_order_relaxed);
+                        bytes_read.fetch_add(static_cast<uint64_t>(result), std::memory_order_relaxed);
+                        done += static_cast<size_t>(result);
+                    }
+
+                    for (uint64_t current = first; current < last; ++current)
+                    {
+                        const uint64_t byte_offset =
+                            (static_cast<uint64_t>(shard_ids.ids[current]) - first_id) * vector_bytes;
+                        consume(static_cast<uint32_t>(current),
+                                reinterpret_cast<const T *>(reinterpret_cast<const char *>(buffer.data()) + byte_offset));
+                    }
+                    first = last;
+                }
+            }
+        }
+        catch (...)
+        {
+            failed.store(true, std::memory_order_relaxed);
+            std::lock_guard<std::mutex> lock(worker_error_mutex);
+            if (!worker_error)
+                worker_error = std::current_exception();
+        }
+    }
+
+    const int close_result = ::close(fd);
+    if (worker_error)
+        std::rethrow_exception(worker_error);
+    if (close_result != 0)
+        throw std::system_error(errno, std::generic_category(), "close " + local_data_path);
+
+    const uint64_t useful_bytes = shard_ids.size * vector_bytes;
+    const double amplification = useful_bytes == 0 ? 0.0 : static_cast<double>(bytes_read) / useful_bytes;
+    diskann::cout << timer.elapsed_seconds_for_step("retrieving shard data with threaded pread")
+                  << "; pread calls: " << read_calls << ", bytes: " << bytes_read
+                  << ", read amplification: " << amplification << 'x' << std::endl;
+    return static_cast<uint32_t>(shard_ids.size);
+}
+
 // Sparse, bounded asynchronous gather for base files much larger than RAM.
 template <typename T, typename Consumer>
 uint32_t retrieve_shard_data_from_ids_async_impl(const diskann::fbin_file_t &data_file,
@@ -768,6 +904,12 @@ uint32_t retrieve_shard_data_from_ids_sparse_impl(const diskann::fbin_file_t &da
         return retrieve_shard_data_from_ids_async_impl<T>(
             data_file, idmap_filename, std::forward<Consumer>(consume),
             extra_opts.partition_shard_data_reader_parallelism);
+    if (extra_opts.partition_shard_data_reader == diskann::partition_shard_data_reader_t::pread)
+        return retrieve_shard_data_from_ids_pread_impl<T>(
+            data_file, idmap_filename, std::forward<Consumer>(consume),
+            extra_opts.partition_shard_data_reader_parallelism,
+            extra_opts.partition_shard_data_reader_max_gap_bytes,
+            extra_opts.partition_shard_data_reader_max_read_bytes);
 #else
     (void)extra_opts;
 #endif
