@@ -2263,8 +2263,7 @@ void prepare_disk_vectors_stage(disk_index_build_context_t<T, LabelT> &context)
             train_disk_vector_codec<T>(
                                        context.data_file, extra_opts.disk_vector_faiss_index,
                                        extra_opts.disk_vector_trainset_size, codec_options,
-                                       context.trained_disk_codec_path, context.trained_disk_codec_meta_path,
-                                       context.disk_base_identity_file->path);
+                                       context.trained_disk_codec_path, context.trained_disk_codec_meta_path);
         diskann::cout << context.timer.elapsed_seconds_for_step("training disk vectors") << std::endl;
         context.timer.reset();
     }

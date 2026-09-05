@@ -199,7 +199,7 @@ void publish_bytes(const std::string &path, const std::vector<uint8_t> &bytes)
 std::vector<uint8_t> metadata_bytes(const disk_vector_codec_metadata_t &m)
 {
     std::vector<uint8_t> bytes;
-    bytes.reserve(256 + m.factory.size() + m.faiss_version.size() + m.source_path.size());
+    bytes.reserve(256 + m.factory.size() + m.faiss_version.size());
     append(bytes, disk_vector_codec_metadata_t::MAGIC);
     append(bytes, disk_vector_codec_metadata_t::VERSION);
     append(bytes, static_cast<uint32_t>(m.kind));
@@ -220,7 +220,6 @@ std::vector<uint8_t> metadata_bytes(const disk_vector_codec_metadata_t &m)
     append_string(bytes, m.factory);
     append_string(bytes, m.sq_rangestat);
     append_string(bytes, m.faiss_version);
-    append_string(bytes, m.source_path);
     return bytes;
 }
 
@@ -431,7 +430,7 @@ disk_vector_identity_t disk_vector_base_identity(const fbin_file_t &data_file,
                                                   disk_vector_element_type element_type,
                                                   uint32_t element_width)
 {
-    std::vector<uint8_t> bytes(data_file.path.begin(), data_file.path.end());
+    std::vector<uint8_t> bytes;
     append(bytes, static_cast<uint64_t>(data_file.num_points));
     append(bytes, static_cast<uint64_t>(data_file.dim));
     append(bytes, static_cast<uint64_t>(element_type));
@@ -480,7 +479,6 @@ disk_vector_codec_metadata_t read_disk_vector_metadata(const std::string &path)
     m.factory = take_string(bytes, offset);
     m.sq_rangestat = take_string(bytes, offset);
     m.faiss_version = take_string(bytes, offset);
-    m.source_path = take_string(bytes, offset);
     if (offset != bytes.size())
         throw std::runtime_error("Unexpected trailing bytes in disk-vector metadata");
     return m;
@@ -575,8 +573,7 @@ disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_fil
                                                      size_t requested_training_count,
                                                      const disk_vector_codec_options_t &options,
                                                      const std::string &codec_path,
-                                                     const std::string &metadata_path,
-                                                     const std::string &source_identity_path)
+                                                     const std::string &metadata_path)
 {
     const size_t requested = (std::min)(data_file.num_points,
                                         requested_training_count == 0 ? static_cast<size_t>(MAX_PQ_TRAINING_SET_SIZE)
@@ -610,7 +607,6 @@ disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_fil
     metadata.sq_rangestat_arg = codec.sq_rangestat_arg();
     metadata.factory = factory;
     metadata.faiss_version = VERSION_STRING;
-    metadata.source_path = source_identity_path.empty() ? data_file.path : source_identity_path;
 
     // The metadata is the publication marker: publish the codec first.
     codec.save(codec_path);
@@ -683,7 +679,6 @@ disk_vector_codec_metadata_t encode_disk_vector_base(const fbin_file_t &data_fil
     metadata.source_point_count = data_file.num_points;
     const fbin_file_t &identity_source = identity_file ? *identity_file : data_file;
     metadata.base_identity = disk_vector_base_identity(identity_source, disk_vector_element_type_for<T>(), sizeof(T));
-    metadata.source_path = identity_source.path;
     try {
         write_disk_vector_metadata(metadata_path, metadata);
     }
@@ -697,7 +692,7 @@ disk_vector_codec_metadata_t encode_disk_vector_base(const fbin_file_t &data_fil
 #define INSTANTIATE_DISK_VECTOR_STAGES(T) \
     template disk_vector_codec_metadata_t train_disk_vector_codec<T>( \
         const fbin_file_t &, const std::string &, size_t, const disk_vector_codec_options_t &, \
-        const std::string &, const std::string &, const std::string &); \
+        const std::string &, const std::string &); \
     template disk_vector_codec_metadata_t encode_disk_vector_base<T>( \
         const fbin_file_t &, const disk_vector_codec_t &, const disk_vector_codec_metadata_t &, size_t, \
         const std::string &, const std::string &, const fbin_file_t *)

@@ -78,7 +78,7 @@ using disk_vector_identity_t = uint64_t;
 struct disk_vector_codec_metadata_t
 {
     static constexpr uint64_t MAGIC = 0x4456434D45544131ULL; // "DVCMETA1"
-    static constexpr uint32_t VERSION = 2;
+    static constexpr uint32_t VERSION = 3;
 
     disk_vector_metadata_kind kind = disk_vector_metadata_kind::trained_codec;
     disk_vector_codec_family family = disk_vector_codec_family::scalar_quantizer;
@@ -98,7 +98,6 @@ struct disk_vector_codec_metadata_t
     std::string factory;
     std::string sq_rangestat = "minmax";
     std::string faiss_version;
-    std::string source_path;
 };
 
 struct disk_encoded_vector_header_t
@@ -204,8 +203,7 @@ disk_vector_codec_metadata_t train_disk_vector_codec(const fbin_file_t &data_fil
                                                       size_t requested_training_count,
                                                       const disk_vector_codec_options_t &options,
                                                       const std::string &codec_path,
-                                                      const std::string &metadata_path,
-                                                      const std::string &source_identity_path = {});
+                                                      const std::string &metadata_path);
 
 template <typename T>
 disk_vector_codec_metadata_t encode_disk_vector_base(const fbin_file_t &data_file,
