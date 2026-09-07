@@ -353,6 +353,11 @@ if (UNIT_TEST)
     add_subdirectory(tests)
 endif()
 
+option(HASH_SET_MICROBENCHMARK "Build the single-thread visited-set microbenchmark" OFF)
+if (HASH_SET_MICROBENCHMARK)
+    add_subdirectory(benchmarks)
+endif()
+
 if (MSVC)
     message(STATUS "The ${PROJECT_NAME}.sln has been created, opened it from VisualStudio to build Release or Debug configurations.\n"
                    "Alternatively, use MSBuild to build:\n\n"
