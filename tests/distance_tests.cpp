@@ -22,6 +22,21 @@
 
 BOOST_AUTO_TEST_SUITE(distance_tests)
 
+BOOST_AUTO_TEST_CASE(avx2_l2_handles_unaligned_vectors_and_non_multiple_dimensions)
+{
+    constexpr uint32_t dim = 201;
+    // Offset both pointers differently to model packed disk records whose raw
+    // vector payloads are not guaranteed to start at a 32-byte boundary.
+    std::vector<float> left_storage(dim + 8, 0.0f);
+    std::vector<float> right_storage(dim + 8, 0.0f);
+    float *left = left_storage.data() + 1;
+    float *right = right_storage.data() + 2;
+    left[dim - 1] = 2.0f;
+    right[dim - 1] = -3.0f;
+
+    BOOST_CHECK_CLOSE(diskann::l2_float_avx2(left, right, dim), 25.0f, 1e-5f);
+}
+
 BOOST_AUTO_TEST_CASE(normalized_cosine_preprocesses_arbitrary_length_query)
 {
     std::vector<float> query(19);

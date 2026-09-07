@@ -56,9 +56,6 @@
             pkgs.perf
 
             #temp
-            pkgs.nodejs_22
-            pkgs.typescript-language-server
-            pkgs.typescript
           ];
 
           shellHook = ''
