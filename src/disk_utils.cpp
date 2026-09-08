@@ -1408,8 +1408,7 @@ class disk_layout_graph_source_t
                     std::numeric_limits<uint32_t>::max())
                     throw std::overflow_error("Mmaped disk layout graph destination exceeds the chunk limit");
             }
-            const int gather_threads = gather_thread_count(tasks.size());
-#pragma omp parallel for schedule(static) num_threads(gather_threads)
+#pragma omp parallel for schedule(static)
             for (int64_t task_number = 0; task_number < static_cast<int64_t>(tasks.size()); ++task_number)
             {
                 const layout_node_task_t &task = tasks[static_cast<size_t>(task_number)];
@@ -1499,16 +1498,6 @@ class disk_layout_graph_source_t
     }
 
   private:
-    static int gather_thread_count(size_t task_count)
-    {
-        constexpr size_t io_threads_per_compute_thread = 4;
-        const size_t compute_threads = static_cast<size_t>((std::max)(1, omp_get_max_threads()));
-        const size_t requested = compute_threads > static_cast<size_t>(INT_MAX) / io_threads_per_compute_thread
-                                     ? static_cast<size_t>(INT_MAX)
-                                     : compute_threads * io_threads_per_compute_thread;
-        return static_cast<int>((std::max)(size_t{1}, (std::min)(task_count, requested)));
-    }
-
 #ifndef _WINDOWS
     static uint64_t available_memory_bytes()
     {
@@ -1539,9 +1528,7 @@ class disk_layout_graph_source_t
 
     static bool should_mmap_graph(uint64_t graph_bytes, uint64_t available_bytes)
     {
-        // mmap remains useful when the kernel can retain at least half of the
-        // graph; unlike an eager load it can evict the other pages as needed.
-        return graph_bytes != 0 && available_bytes >= graph_bytes / 2 + graph_bytes % 2;
+        return graph_bytes != 0 && available_bytes >= graph_bytes;
     }
 #endif
 
