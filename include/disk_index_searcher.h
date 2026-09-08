@@ -164,6 +164,12 @@ struct stage_stats_t
     double query_prepare_work_us = 0;
     double distance_compute_work_us = 0;
     double graph_io_wait_work_us = 0;
+    // Not part of the stage partition: wall time outside wait_any() while an
+    // asynchronous graph request was known to be in flight. The derived
+    // observed-overlap percentage is capped by construction at 100%. Near 100%
+    // means the worker had no observed slack; it may be over-saturated by an
+    // unknown margin because completions are timestamped only when CQEs are reaped.
+    double graph_io_observed_overlap_work_us = 0;
     double full_vector_distance_work_us = 0;
     // Remaining query work, including stages too small to instrument separately.
     double other_work_us = 0;
@@ -273,6 +279,10 @@ struct async_scheduler_stats_t
     double vector_final_wait_us_total = 0;
     double graph_service_us_total = 0;
     double vector_service_us_total = 0;
+    // Number of graph completion rounds, and rounds that had to enter a
+    // blocking kernel wait because the initial nonblocking CQE reap was empty.
+    uint64_t graph_completion_rounds = 0;
+    uint64_t graph_blocking_completion_rounds = 0;
     distribution_stats_t graph_service_us;
     distribution_stats_t vector_service_us;
 };
@@ -301,6 +311,8 @@ struct run_variation_t
     metric_variation_t distance_compute_work_us;
     metric_variation_t distance_comparisons_per_query;
     metric_variation_t graph_io_wait_work_us;
+    metric_variation_t graph_io_observed_overlap_work_us;
+    metric_variation_t graph_io_observed_overlap_percent;
     metric_variation_t full_vector_distance_work_us;
     metric_variation_t other_work_us;
     metric_variation_t logical_read_kib_per_query;

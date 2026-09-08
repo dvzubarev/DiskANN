@@ -500,9 +500,13 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.async_scheduler.vector_final_wait_us_total += res.async_scheduler.vector_final_wait_us_total;
         result.async_scheduler.graph_service_us_total += res.async_scheduler.graph_service_us_total;
         result.async_scheduler.vector_service_us_total += res.async_scheduler.vector_service_us_total;
+        result.async_scheduler.graph_completion_rounds += res.async_scheduler.graph_completion_rounds;
+        result.async_scheduler.graph_blocking_completion_rounds +=
+            res.async_scheduler.graph_blocking_completion_rounds;
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
         result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
         result.stages.graph_io_wait_work_us += res.stages.graph_io_wait_work_us;
+        result.stages.graph_io_observed_overlap_work_us += res.stages.graph_io_observed_overlap_work_us;
         result.stages.full_vector_distance_work_us += res.stages.full_vector_distance_work_us;
         result.stages.other_work_us += res.stages.other_work_us;
         result.logical_read_kib_per_query += res.logical_read_kib_per_query / count;
@@ -604,6 +608,12 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     });
     v.graph_io_wait_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.graph_io_wait_work_us; });
+    v.graph_io_observed_overlap_work_us = summarize_metric(
+        selected, [](const search_result_t &r) { return r.stages.graph_io_observed_overlap_work_us; });
+    v.graph_io_observed_overlap_percent = summarize_metric(selected, [](const search_result_t &r) {
+        const double active = r.stages.graph_io_observed_overlap_work_us + r.stages.graph_io_wait_work_us;
+        return active > 0 ? 100.0 * r.stages.graph_io_observed_overlap_work_us / active : 0.0;
+    });
     v.full_vector_distance_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.full_vector_distance_work_us; });
     v.other_work_us =
@@ -1502,6 +1512,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.stages.query_prepare_work_us += stats[i].query_prepare_us;
         result.stages.distance_compute_work_us += stats[i].distance_compute_us;
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
+        result.stages.graph_io_observed_overlap_work_us += stats[i].graph_io_observed_overlap_us;
         result.stages.full_vector_distance_work_us += stats[i].full_vector_distance_us;
         result.max_vector_inflight = std::max(result.max_vector_inflight, stats[i].max_vector_inflight);
         result.graph_ios += stats[i].graph_ios;
@@ -1516,6 +1527,8 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.async_scheduler.vector_final_wait_us_total += stats[i].vector_final_wait_us;
         result.async_scheduler.graph_service_us_total += stats[i].graph_service_us;
         result.async_scheduler.vector_service_us_total += stats[i].vector_service_us;
+        result.async_scheduler.graph_completion_rounds += stats[i].graph_completion_rounds;
+        result.async_scheduler.graph_blocking_completion_rounds += stats[i].graph_blocking_completion_rounds;
     }
     const double measured_stage_work_us = result.stages.query_prepare_work_us +
                                           result.stages.distance_compute_work_us +

@@ -167,7 +167,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 };
 
                 const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[level];
-                add("schema_version", 3);
+                add("schema_version", 4);
                 add_text("run_tag", extra_opts.run_tag);
                 add("run_index", run_index + 1); // one-based within this invocation
                 add("l", Lvec[level]);
@@ -250,6 +250,12 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("async_vector_final_wait_us_total", scheduler.vector_final_wait_us_total);
                 add("async_graph_service_us_total", scheduler.graph_service_us_total);
                 add("async_vector_service_us_total", scheduler.vector_service_us_total);
+                add("graph_io_completion_round_count", scheduler.graph_completion_rounds);
+                add("graph_io_blocking_completion_round_count", scheduler.graph_blocking_completion_rounds);
+                add("graph_io_blocking_completion_round_percent",
+                    scheduler.graph_completion_rounds > 0
+                        ? 100.0 * scheduler.graph_blocking_completion_rounds / scheduler.graph_completion_rounds
+                        : 0.0);
                 add_distribution("async_graph_request_service_us", scheduler.graph_service_us);
                 add_distribution("async_vector_request_service_us", scheduler.vector_service_us);
 
@@ -257,6 +263,29 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("query_prepare_worker_us_total", s.query_prepare_work_us);
                 add("pq_distance_worker_us_total", s.distance_compute_work_us);
                 add("graph_io_wait_worker_us_total", s.graph_io_wait_work_us);
+                add("graph_io_observed_overlap_worker_us_total", s.graph_io_observed_overlap_work_us);
+                add("graph_io_observed_overlap_worker_us_per_query",
+                    s.graph_io_observed_overlap_work_us / r.query_count);
+                const double graph_io_active_us =
+                    s.graph_io_wait_work_us + s.graph_io_observed_overlap_work_us;
+                add("graph_io_observed_overlap_percent",
+                    graph_io_active_us > 0 ? 100.0 * s.graph_io_observed_overlap_work_us / graph_io_active_us : 0.0);
+                // Request service time ends when the CQE is reaped, whereas device await
+                // ends at device completion. Their ratio estimates the worker load beyond
+                // the observed-overlap ceiling. It is meaningful near 100% observed overlap
+                // and remains approximate because the block counters are device-wide.
+                const bool graph_io_saturation_available =
+                    r.block_io.available && scheduler.graph_requests > 0 && r.block_io.read_await_ms > 0;
+                const double graph_service_mean_us = scheduler.graph_requests > 0
+                                                         ? scheduler.graph_service_us_total / scheduler.graph_requests
+                                                         : 0.0;
+                const double device_await_us = r.block_io.read_await_ms * 1000.0;
+                const double graph_io_estimated_saturation_percent =
+                    graph_io_saturation_available ? 100.0 * graph_service_mean_us / device_await_us : 0.0;
+                add_optional("graph_io_estimated_saturation_percent", graph_io_saturation_available,
+                             graph_io_estimated_saturation_percent);
+                add_optional("graph_io_estimated_reap_delay_us", graph_io_saturation_available,
+                             std::max(0.0, graph_service_mean_us - device_await_us));
                 add("full_vector_distance_worker_us_total", s.full_vector_distance_work_us);
                 add("other_worker_us_total", s.other_work_us);
                 add("graph_io_wait_worker_us_per_query", s.graph_io_wait_work_us / r.query_count);
@@ -397,6 +426,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             print_variation(Lvec[level], "Distance work (ms)", v.distance_compute_work_us, 1000.0);
             print_variation(Lvec[level], "PQ comparisons/query", v.distance_comparisons_per_query);
             print_variation(Lvec[level], "Graph IO wait work(ms)", v.graph_io_wait_work_us, 1000.0);
+            print_variation(Lvec[level], "Graph IO observed overlap work(ms)",
+                            v.graph_io_observed_overlap_work_us, 1000.0);
+            print_variation(Lvec[level], "Graph IO observed overlap (%)", v.graph_io_observed_overlap_percent);
             print_variation(Lvec[level], "Disk rerank dist (ms)", v.full_vector_distance_work_us, 1000.0);
             print_variation(Lvec[level], "Other work(ms)", v.other_work_us, 1000.0);
             print_variation(Lvec[level], "Logical KiB/query", v.logical_read_kib_per_query);
@@ -438,12 +470,14 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
         }
     }
 
-    diskann::cout << "\nCoarse search stages (accumulated worker wall time across selected runs; stages add up to Query work):\n";
+    diskann::cout << "\nCoarse search stages (accumulated worker wall time across selected runs; stages add up to Query work; "
+                     "observed IO overlap is additional and 100% means no observed worker slack):\n";
     diskann::cout << std::setw(6) << "L" << std::setw(16) << "Query work s"
                   << std::setw(14) << "Prepare s" << std::setw(11) << "Prepare %"
                   << std::setw(15) << "PQ distance s" << std::setw(10) << "PQ dist %"
                   << std::setw(16) << "PQ cmps/q" << std::setw(18) << "Block nbrs cut/q"
                   << std::setw(15) << "Graph IO s" << std::setw(11) << "Graph IO %"
+                  << std::setw(16) << "Obs overlap s" << std::setw(13) << "Obs overlap %"
                   << std::setw(16) << "Disk rerank s" << std::setw(11) << "Rerank %"
                   << std::setw(12) << "Other s" << std::setw(10) << "Other %"
                   << std::setw(16) << "Work/run wall" << std::endl;
@@ -457,6 +491,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                                      s.graph_io_wait_work_us + s.full_vector_distance_work_us +
                                      s.other_work_us;
         const double wall_us = ar.elapsed_seconds * 1e6;
+        const double graph_io_active_us = s.graph_io_wait_work_us + s.graph_io_observed_overlap_work_us;
+        const double graph_io_observed_overlap_percent =
+            graph_io_active_us > 0 ? 100.0 * s.graph_io_observed_overlap_work_us / graph_io_active_us : 0.0;
         const auto percent = [query_work_us](double stage_us)
         { return query_work_us > 0 ? 100.0 * stage_us / query_work_us : 0.0; };
         diskann::cout << std::setw(6) << Lvec[level] << std::setw(16) << query_work_us / 1e6
@@ -468,6 +505,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                       << std::setw(18) << static_cast<double>(ar.block_point_neighbor_entries_pruned) / ar.query_count
                       << std::setw(15) << s.graph_io_wait_work_us / 1e6
                       << std::setw(11) << percent(s.graph_io_wait_work_us)
+                      << std::setw(16) << s.graph_io_observed_overlap_work_us / 1e6
+                      << std::setw(13) << graph_io_observed_overlap_percent
                       << std::setw(16) << s.full_vector_distance_work_us / 1e6
                       << std::setw(11) << percent(s.full_vector_distance_work_us)
                       << std::setw(12) << s.other_work_us / 1e6
@@ -572,25 +611,37 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     {
         diskann::cout << "\nAsync I/O diagnostics (means in microseconds):\n";
         diskann::cout << std::setw(6) << "L" << std::setw(18) << "Graph latency" << std::setw(18)
-                      << "Vector latency" << std::setw(18) << "Final wait/q" << std::setw(15)
-                      << "Vector IOs/q" << std::setw(17) << "Candidates/q" << std::setw(16)
-                      << "Coalesced/q" << std::setw(17) << "Max vec/query" << std::endl;
+                      << "Vector latency" << std::setw(18) << "Final wait/q" << std::setw(17)
+                      << "Est saturation %" << std::setw(16) << "Est reap delay" << std::setw(17)
+                      << "Blocking rounds %" << std::setw(15) << "Vector IOs/q" << std::setw(17)
+                      << "Candidates/q" << std::setw(16) << "Coalesced/q" << std::setw(17) << "Max vec/query" << std::endl;
         for (size_t level = 0; level < Lvec.size(); ++level)
         {
-            const auto &scheduler = aggregated_results[level].async_scheduler;
+            const auto &ar = aggregated_results[level];
+            const auto &scheduler = ar.async_scheduler;
             if (scheduler.graph_requests == 0)
                 continue;
             const auto mean = [](double total, uint64_t count) { return count ? total / count : 0.0; };
-            diskann::cout << std::setw(6) << Lvec[level]
-                          << std::setw(18) << mean(scheduler.graph_service_us_total, scheduler.graph_requests)
+            const double graph_service_us = mean(scheduler.graph_service_us_total, scheduler.graph_requests);
+            const bool saturation_available = ar.block_io.available && ar.block_io.read_await_ms > 0;
+            diskann::cout << std::setw(6) << Lvec[level] << std::setw(18) << graph_service_us
                           << std::setw(18) << mean(scheduler.vector_service_us_total, scheduler.vector_requests)
-                          << std::setw(18) << mean(scheduler.vector_final_wait_us_total,
-                                                  aggregated_results[level].query_count)
-                          << std::setw(15) << mean(scheduler.vector_requests, aggregated_results[level].query_count)
-                          << std::setw(17) << mean(scheduler.vector_candidates, aggregated_results[level].query_count)
-                          << std::setw(16) << mean(scheduler.vector_blocks_coalesced,
-                                                  aggregated_results[level].query_count)
-                          << std::setw(17) << aggregated_results[level].max_vector_inflight << std::endl;
+                          << std::setw(18) << mean(scheduler.vector_final_wait_us_total, ar.query_count);
+            if (saturation_available)
+            {
+                const double device_await_us = ar.block_io.read_await_ms * 1000.0;
+                diskann::cout << std::setw(17) << 100.0 * graph_service_us / device_await_us
+                              << std::setw(16) << std::max(0.0, graph_service_us - device_await_us);
+            }
+            else
+                diskann::cout << std::setw(17) << "n/a" << std::setw(16) << "n/a";
+            diskann::cout << std::setw(17)
+                          << mean(100.0 * scheduler.graph_blocking_completion_rounds,
+                                  scheduler.graph_completion_rounds)
+                          << std::setw(15) << mean(scheduler.vector_requests, ar.query_count)
+                          << std::setw(17) << mean(scheduler.vector_candidates, ar.query_count)
+                          << std::setw(16) << mean(scheduler.vector_blocks_coalesced, ar.query_count)
+                          << std::setw(17) << ar.max_vector_inflight << std::endl;
         }
     }
 
@@ -645,6 +696,12 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                  s.distance_compute_work_us, &v.distance_compute_work_us);
             emit(Lvec[level], ar, "graph_io_wait_worker_wall_time_total", "microseconds",
                  s.graph_io_wait_work_us, &v.graph_io_wait_work_us);
+            emit(Lvec[level], ar, "graph_io_observed_overlap_worker_wall_time_total", "microseconds",
+                 s.graph_io_observed_overlap_work_us, &v.graph_io_observed_overlap_work_us);
+            const double graph_io_active_us = s.graph_io_wait_work_us + s.graph_io_observed_overlap_work_us;
+            emit(Lvec[level], ar, "graph_io_observed_overlap", "percent",
+                 graph_io_active_us > 0 ? 100.0 * s.graph_io_observed_overlap_work_us / graph_io_active_us : 0.0,
+                 &v.graph_io_observed_overlap_percent);
             emit(Lvec[level], ar, "full_vector_distance_worker_wall_time_total", "microseconds",
                  s.full_vector_distance_work_us, &v.full_vector_distance_work_us);
             emit(Lvec[level], ar, "other_worker_wall_time_total", "microseconds",
@@ -678,8 +735,28 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             emit(Lvec[level], ar, "async_vector_max_inflight_per_query", "requests",
                  ar.max_vector_inflight);
             if (scheduler.graph_requests)
+            {
+                const double graph_service_us = scheduler.graph_service_us_total / scheduler.graph_requests;
                 emit(Lvec[level], ar, "async_graph_service_time_mean", "microseconds_per_request",
-                     scheduler.graph_service_us_total / scheduler.graph_requests);
+                     graph_service_us);
+                emit(Lvec[level], ar, "graph_io_completion_round_count", "rounds",
+                     scheduler.graph_completion_rounds);
+                emit(Lvec[level], ar, "graph_io_blocking_completion_round_count", "rounds",
+                     scheduler.graph_blocking_completion_rounds);
+                emit(Lvec[level], ar, "graph_io_blocking_completion_rounds", "percent",
+                     scheduler.graph_completion_rounds > 0
+                         ? 100.0 * scheduler.graph_blocking_completion_rounds /
+                               scheduler.graph_completion_rounds
+                         : 0.0);
+                if (ar.block_io.available && ar.block_io.read_await_ms > 0)
+                {
+                    const double device_await_us = ar.block_io.read_await_ms * 1000.0;
+                    emit(Lvec[level], ar, "graph_io_estimated_saturation", "percent",
+                         100.0 * graph_service_us / device_await_us);
+                    emit(Lvec[level], ar, "graph_io_estimated_reap_delay", "microseconds_per_request",
+                         std::max(0.0, graph_service_us - device_await_us));
+                }
+            }
             if (scheduler.vector_requests)
                 emit(Lvec[level], ar, "async_vector_service_time_mean", "microseconds_per_request",
                      scheduler.vector_service_us_total / scheduler.vector_requests);

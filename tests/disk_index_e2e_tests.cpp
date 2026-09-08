@@ -927,6 +927,7 @@ struct SearchMeasurement
     uint64_t vector_ios = 0;
     uint64_t graph_hops = 0;
     uint64_t distance_comparisons = 0;
+    stage_stats_t stages;
     async_scheduler_stats_t async_scheduler;
     std::vector<uint64_t> ids;
     std::vector<float> dists;
@@ -1008,6 +1009,7 @@ SearchResult run_search(const diskann::index_artifacts_t &artifacts, const Searc
         m.vector_ios = sr.vector_ios;
         m.graph_hops = sr.graph_hops;
         m.distance_comparisons = sr.distance_comparisons;
+        m.stages = sr.stages;
         m.async_scheduler = sr.async_scheduler;
         m.ids = std::move(res_ids_64);
         m.dists = std::move(res_dists);
@@ -1446,6 +1448,10 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
         const SearchResult async_legacy = run_search(legacy_artifacts, async_legacy_cfg);
         BOOST_REQUIRE_EQUAL(async_legacy.measurements.size(), 1u);
         BOOST_TEST(async_legacy.measurements.front().graph_ios > 0u);
+        BOOST_TEST(async_legacy.measurements.front().stages.graph_io_observed_overlap_work_us > 0.0);
+        const auto &async_scheduler = async_legacy.measurements.front().async_scheduler;
+        BOOST_TEST(async_scheduler.graph_completion_rounds > 0u);
+        BOOST_TEST(async_scheduler.graph_blocking_completion_rounds <= async_scheduler.graph_completion_rounds);
         BOOST_TEST(async_legacy.measurements.front().ids == legacy.measurements.front().ids,
                    "completion-driven combined traversal changed exact results");
         BOOST_REQUIRE_EQUAL(async_legacy.measurements.front().dists.size(), legacy.measurements.front().dists.size());

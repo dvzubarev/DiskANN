@@ -2896,6 +2896,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
 
     [[maybe_unused]] auto io_query = io.begin_query();
     uint32_t graph_ios = 0;
+    double graph_io_overlap_us = 0;
+    std::chrono::steady_clock::time_point graph_io_overlap_started;
+    bool graph_io_overlap_timing = false;
 
     struct DeferredCached
     {
@@ -2945,6 +2948,40 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     // reads are submitted. Reserve both sets so refilling does not allocate on
     // the completion-to-submission path.
     scratch->reserve_graph_io_buffers(graph_buffer_count * 2, read_bytes, defaults::SECTOR_LEN);
+
+    // This measures the part of the worker timeline during which graph I/O can
+    // be hidden by useful work. Request readiness changes are observed when
+    // wait_any() reaps completions, so this is a scheduler-level overlap metric,
+    // not a device-level completion timestamp.
+    auto refresh_graph_io_overlap = [&]
+    {
+        if (!stats) return;
+        const bool has_inflight = std::any_of(pending.begin(), pending.end(), [](const PendingBlock *block) {
+            return !block->request.ready();
+        });
+        if (has_inflight && !graph_io_overlap_timing)
+        {
+            graph_io_overlap_started = std::chrono::steady_clock::now();
+            graph_io_overlap_timing = true;
+        }
+        else if (!has_inflight && graph_io_overlap_timing)
+        {
+            graph_io_overlap_us += std::chrono::duration<double, std::micro>(
+                                       std::chrono::steady_clock::now() - graph_io_overlap_started)
+                                       .count();
+            graph_io_overlap_timing = false;
+        }
+    };
+    auto pause_graph_io_overlap = [&]
+    {
+        if (stats && graph_io_overlap_timing)
+        {
+            graph_io_overlap_us += std::chrono::duration<double, std::micro>(
+                                       std::chrono::steady_clock::now() - graph_io_overlap_started)
+                                       .count();
+            graph_io_overlap_timing = false;
+        }
+    };
 
     auto fill_pipeline = [&]
     {
@@ -3032,6 +3069,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
                       sector * defaults::SECTOR_LEN, read_bytes, block->buffer.data);
             block->active = true;
             pending.push_back(block);
+            refresh_graph_io_overlap();
             ++graph_ios;
             if (stats)
             {
@@ -3068,9 +3106,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         requests.clear();
         for (PendingBlock *block : pending) requests.push_back(&block->request);
 
+        // Time in wait_any() is exposed I/O latency. Time with an in-flight
+        // request outside this call is counted separately as hidden/overlapped.
+        pause_graph_io_overlap();
         Timer wait_timer;
-        io.wait_any(requests);
+        bool blocked_for_completion = false;
+        io.wait_any(requests, &blocked_for_completion);
         const float wait_us = static_cast<float>(wait_timer.elapsed());
+        refresh_graph_io_overlap();
 
         // pending is kept in submission order, so this also preserves the old
         // completion-batch processing order without rebuilding and sorting it.
@@ -3081,6 +3124,8 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
         if (stats)
         {
             stats->graph_io_us += wait_us;
+            ++stats->graph_completion_rounds;
+            if (blocked_for_completion) ++stats->graph_blocking_completion_rounds;
             if (stats->read_call_metrics)
             {
                 stats->read_call_metrics->request_counts.push_back(static_cast<uint32_t>(ready_blocks.size()));
@@ -3133,6 +3178,7 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             block->active = false;
             auto found = std::find(pending.begin(), pending.end(), block);
             pending.erase(found);
+            refresh_graph_io_overlap();
             fill_pipeline();
         }
 
@@ -3260,6 +3306,9 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
             drain_deferred_cached();
         }
     }
+
+    pause_graph_io_overlap();
+    if (stats) stats->graph_io_observed_overlap_us += static_cast<float>(graph_io_overlap_us);
 
     if (extra_args.use_all_cached_orig_vecs)
     {

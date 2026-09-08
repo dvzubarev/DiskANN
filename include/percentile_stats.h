@@ -44,6 +44,10 @@ struct QueryStats
     float query_prepare_us = 0;
     float distance_compute_us = 0;
     float graph_io_us = 0;
+    // Worker wall time spent outside wait_any() while at least one asynchronous
+    // graph request was known to be in flight. This overlaps the other stages
+    // and measures observed scheduler occupancy, not exact device overlap.
+    float graph_io_observed_overlap_us = 0;
     // Exact distance calculations against full-dimensional original vectors.
     // For a non-disk-PQ index these happen as graph nodes are read/expanded,
     // rather than in a separate final reranking pass.
@@ -57,6 +61,10 @@ struct QueryStats
     unsigned max_vector_inflight = 0;
     float graph_service_us = 0;
     float vector_service_us = 0;
+    // Completion rounds are wait_any() calls. A blocking round had no requested
+    // CQE available after the initial nonblocking reap and entered wait_one().
+    unsigned graph_completion_rounds = 0;
+    unsigned graph_blocking_completion_rounds = 0;
 
     unsigned n_4k = 0;         // # of 4kB reads
     unsigned n_8k = 0;         // # of 8kB reads
