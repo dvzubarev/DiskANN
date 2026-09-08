@@ -1277,6 +1277,123 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_blocks_mapping, DiskInde
 }
 
 // ---------------------------------------------------------------------------
+// Raw combined records that span more than one disk block.
+//
+// Layout creation is shared with the optional disk-vector encoding path. Keep
+// the uncompressed high-dimensional case covered so adding a codec cannot
+// regress the established multi-sector record format.
+// ---------------------------------------------------------------------------
+BOOST_FIXTURE_TEST_CASE(test_build_and_search_raw_vectors_larger_than_block, DiskIndexE2EFixture)
+{
+    setup(BackendKind::Local);
+
+    SyntheticDatasetConfig dcfg;
+    dcfg.base_num = 300;
+    dcfg.query_num = 8;
+    dcfg.dim = 4200; // A raw uint8 vector alone is larger than the 4 KiB block.
+    dcfg.gt_k = 10;
+    dcfg.num_clusters = 20;
+    generate_synthetic_dataset(data_dir(), dcfg);
+
+    const auto paths = resolve_synthetic_dataset(data_dir());
+    const std::string index_prefix = index_path_prefix();
+    BuildConfig bcfg;
+    bcfg.base_limit = dcfg.base_num;
+    bcfg.train_limit = dcfg.base_num;
+    bcfg.T = 2;
+    bcfg.graph_R = 8;
+    bcfg.graph_L = 16;
+    bcfg.disk_layout_L = 16;
+    bcfg.block_size = 4096;
+
+    // Only the traversal-codec, graph, and layout stages are relevant here.
+    // Omitting starter training also makes the test exercise the medoid entry
+    // point used by a minimal production pipeline.
+    {
+        diskann::index_artifacts_t artifacts;
+        artifacts.output_prefix = index_prefix + "/train_codec";
+        artifacts.base_path = paths.train_file;
+        BOOST_REQUIRE(run_train_codec(artifacts, bcfg) == 0);
+    }
+    {
+        diskann::index_artifacts_t artifacts;
+        artifacts.output_prefix = index_prefix + "/encode_base";
+        artifacts.base_path = paths.base_file;
+        artifacts.set_input(diskann::Artifact::train_codec, index_prefix + "/train_codec");
+        BOOST_REQUIRE(run_encode_base(artifacts, bcfg) == 0);
+    }
+    {
+        diskann::index_artifacts_t artifacts;
+        artifacts.output_prefix = index_prefix + "/build_graph";
+        artifacts.base_path = paths.base_file;
+        BOOST_REQUIRE(run_build_graph(artifacts, bcfg) == 0);
+    }
+    {
+        diskann::index_artifacts_t artifacts;
+        artifacts.output_prefix = index_prefix + "/create_disc_layout";
+        artifacts.base_path = paths.base_file;
+        artifacts.set_input(diskann::Artifact::build_graph, index_prefix + "/build_graph");
+        BOOST_REQUIRE(run_create_disc_layout(artifacts, bcfg) == 0);
+    }
+
+    const std::string disk_index = index_prefix + "/create_disc_layout_disk.index";
+    std::unique_ptr<uint64_t[]> metadata;
+    size_t metadata_fields = 0;
+    size_t metadata_columns = 0;
+    diskann::load_bin<uint64_t>(disk_index, metadata, metadata_fields, metadata_columns);
+    BOOST_REQUIRE(metadata_fields >= 11u);
+    BOOST_REQUIRE_EQUAL(metadata_columns, 1u);
+    const uint64_t max_node_len = metadata[4];
+    const uint64_t nodes_per_sector = metadata[5];
+    BOOST_TEST(max_node_len > bcfg.block_size);
+    BOOST_TEST(nodes_per_sector == 0u);
+    const uint64_t sectors_per_node = DIV_ROUND_UP(max_node_len, bcfg.block_size);
+    BOOST_TEST(get_file_size(disk_index) ==
+               (1 + dcfg.base_num * sectors_per_node) * bcfg.block_size);
+
+    SearchConfig scfg;
+    scfg.K = 5;
+    scfg.Lvec = {16};
+    scfg.beamwidth = 2;
+    scfg.num_threads = bcfg.T;
+    const SearchResult result = run_search(search_artifacts(index_prefix, paths), scfg);
+    BOOST_REQUIRE_EQUAL(result.measurements.size(), 1u);
+    const SearchMeasurement &measurement = result.measurements.front();
+    BOOST_REQUIRE_EQUAL(measurement.ids.size(), dcfg.query_num * scfg.K);
+    BOOST_REQUIRE_EQUAL(measurement.dists.size(), measurement.ids.size());
+
+    // Raw disk reranking must still read the complete multi-sector vector and
+    // return its exact L2 distance, not bytes from the following record.
+    std::unique_ptr<uint8_t[]> base;
+    std::unique_ptr<uint8_t[]> queries;
+    size_t base_num = 0, base_dim = 0, query_num = 0, query_dim = 0;
+    diskann::load_bin<uint8_t>(paths.base_file, base, base_num, base_dim);
+    diskann::load_bin<uint8_t>(paths.query_file, queries, query_num, query_dim);
+    BOOST_REQUIRE_EQUAL(base_num, dcfg.base_num);
+    BOOST_REQUIRE_EQUAL(base_dim, dcfg.dim);
+    BOOST_REQUIRE_EQUAL(query_num, dcfg.query_num);
+    BOOST_REQUIRE_EQUAL(query_dim, dcfg.dim);
+    for (size_t query = 0; query < query_num; ++query)
+    {
+        for (size_t rank = 0; rank < scfg.K; ++rank)
+        {
+            const size_t result_offset = query * scfg.K + rank;
+            const uint64_t id = measurement.ids[result_offset];
+            BOOST_REQUIRE(id < base_num);
+            float expected = 0.0f;
+            for (size_t dim = 0; dim < base_dim; ++dim)
+            {
+                const float delta = static_cast<float>(queries[query * query_dim + dim]) -
+                                    static_cast<float>(base[id * base_dim + dim]);
+                expected += delta * delta;
+            }
+            BOOST_TEST(measurement.dists[result_offset] == expected,
+                       boost::test_tools::tolerance(1e-5f));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Experimental separate graph/vector layout.
 //
 // Keep this local-only: the test targets the Linux O_DIRECT/io_uring runtime,

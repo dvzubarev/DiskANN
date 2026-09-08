@@ -2102,11 +2102,13 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     uint64_t medoid, max_node_len, nnodes_per_sector;
     medoid = graph.start();
     auto vamana_frozen_loc = medoid;
-    max_node_len = ((uint64_t)width_u32 * sizeof(uint32_t)) + payload_bytes;
+    const uint64_t graph_bytes = static_cast<uint64_t>(width_u32) * sizeof(uint32_t);
+    max_node_len = payload_bytes + graph_bytes;
+    if (max_node_len > std::numeric_limits<uint32_t>::max())
+        throw ANNException("Combined node record exceeds the layout gather limit", -1);
     nnodes_per_sector = defaults::SECTOR_LEN / max_node_len;
-    if (nnodes_per_sector == 0) {
-        throw ANNException("nnodes_per_sector == 0 unsupported for now", -1, __FUNCSIG__, __FILE__, __LINE__);
-    }
+    if (block_mapping && nnodes_per_sector == 0)
+        throw ANNException("Block assignment is unsupported when a combined node spans multiple blocks", -1);
     if (block_mapping &&
         (block_mapping->idx2block_.size() != npts_64 || block_mapping->points_per_block_ != nnodes_per_sector))
         throw ANNException("Block assignment capacity does not match combined layout geometry", -1);
@@ -2116,10 +2118,17 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     diskann::cout << "nnodes_per_sector: " << nnodes_per_sector << "B" << std::endl;
 
 
-    // number of sectors (1 for meta data)
-    uint64_t n_sectors = ROUND_UP(npts_64, nnodes_per_sector) / nnodes_per_sector;
-
-    uint64_t disk_index_file_size = (n_sectors +  1) * defaults::SECTOR_LEN;
+    // Number of data sectors (the metadata occupies one additional sector).
+    // Records larger than a sector are padded to a whole number of sectors and
+    // stored one record at a time, matching the geometry used by the reader.
+    const uint64_t sectors_per_node =
+        nnodes_per_sector == 0 ? DIV_ROUND_UP(max_node_len, defaults::SECTOR_LEN) : 1;
+    const uint64_t n_sectors = nnodes_per_sector == 0
+                                   ? checked_mul(npts_64, sectors_per_node, "combined layout sector count")
+                                   : npts_64 / nnodes_per_sector + (npts_64 % nnodes_per_sector != 0);
+    const uint64_t disk_index_file_size = checked_mul(
+        checked_add(n_sectors, 1, "combined layout metadata sector"), defaults::SECTOR_LEN,
+        "combined disk index file size");
 
     std::vector<uint64_t> output_file_meta;
     output_file_meta.push_back(defaults::SECTOR_LEN);
@@ -2161,72 +2170,129 @@ void create_disk_layout_with_source(const fbin_file_t& data_file, const std::str
     constexpr uint64_t layout_chunk_bytes = 4ULL * 1024 * 1024 * 1024;
     const uint64_t sectors_per_chunk =
         (std::max)(uint64_t{1}, layout_chunk_bytes / defaults::SECTOR_LEN);
-    const uint64_t max_chunk_sectors = (std::min)(n_sectors, sectors_per_chunk);
-    std::vector<char> chunk_buf(max_chunk_sectors * defaults::SECTOR_LEN);
+
     std::vector<layout_node_task_t> tasks;
-    tasks.reserve(static_cast<size_t>(max_chunk_sectors * nnodes_per_sector));
     uint64_t next_progress_sector = 0;
-
-    for (uint64_t first_sector = 0; first_sector < n_sectors; first_sector += sectors_per_chunk)
+    if (nnodes_per_sector == 0)
     {
-        Timer stage_timer;
-        const uint64_t chunk_sectors = (std::min)(sectors_per_chunk, n_sectors - first_sector);
-        const size_t chunk_size = chunk_sectors * defaults::SECTOR_LEN;
-        memset(chunk_buf.data(), 0, chunk_size);
-        const uint64_t first_node = first_sector * nnodes_per_sector;
-        const size_t chunk_nodes = static_cast<size_t>(
-            (std::min)(npts_64 - first_node, chunk_sectors * nnodes_per_sector));
-        tasks.resize(chunk_nodes);
+        const uint64_t padded_node_len = checked_mul(sectors_per_node, defaults::SECTOR_LEN,
+                                                     "padded combined node size");
+        // task.destination is uint32_t, so keep every destination within its
+        // representable 4 GiB window. A single unusually large record remains
+        // valid because its destination is zero.
+        const uint64_t nodes_per_chunk = padded_node_len >= layout_chunk_bytes
+                                             ? 1
+                                             : (std::max)(uint64_t{1}, layout_chunk_bytes / padded_node_len);
+        const uint64_t max_chunk_nodes = (std::min)(npts_64, nodes_per_chunk);
+        std::vector<char> chunk_buf(checked_mul(max_chunk_nodes, padded_node_len,
+                                                "multi-sector layout chunk size"));
+        tasks.reserve(static_cast<size_t>(max_chunk_nodes));
 
-#pragma omp parallel for schedule(static)
-        for (int64_t chunk_sector = 0; chunk_sector < static_cast<int64_t>(chunk_sectors); ++chunk_sector)
+        for (uint64_t first_node = 0; first_node < npts_64; first_node += nodes_per_chunk)
         {
-            const uint64_t sector = first_sector + static_cast<uint64_t>(chunk_sector);
-            const uint64_t first_id = sector * nnodes_per_sector;
-            const size_t nodes_in_sector = static_cast<size_t>((std::min)(
-                nnodes_per_sector, npts_64 - first_id));
-            const std::span<const uint32_t> block_idxs = block_mapping
-                ? block_mapping->block_idxs(static_cast<uint32_t>(sector))
-                : std::span<const uint32_t>();
-            for (size_t node_num = 0; node_num < nodes_in_sector; ++node_num)
+            Timer stage_timer;
+            const uint64_t chunk_nodes = (std::min)(nodes_per_chunk, npts_64 - first_node);
+            const size_t chunk_size = static_cast<size_t>(checked_mul(
+                chunk_nodes, padded_node_len, "multi-sector layout write size"));
+            std::memset(chunk_buf.data(), 0, chunk_size);
+            tasks.resize(static_cast<size_t>(chunk_nodes));
+            for (uint64_t node = 0; node < chunk_nodes; ++node)
+                tasks[static_cast<size_t>(node)] = {
+                    static_cast<uint32_t>(first_node + node),
+                    static_cast<uint32_t>(node * padded_node_len)};
+            const float prepare_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+
+            // IDs are already ascending in the identity multi-sector layout.
+            graph.gather(tasks, chunk_buf.data(), static_cast<uint32_t>(payload_bytes));
+            const float graph_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+            const auto vector_times = vector_source.gather(tasks, chunk_buf.data());
+            const float vector_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+            diskann_writer->write(chunk_buf.data(), chunk_size);
+            const float write_seconds = stage_timer.elapsed_seconds();
+
+            const uint64_t first_sector = first_node * sectors_per_node;
+            if (first_sector >= next_progress_sector)
             {
-                const uint32_t idx = block_mapping ? block_idxs[node_num]
-                                                   : static_cast<uint32_t>(first_id + node_num);
-                assert(idx != blocks_mapping_t::EMPTY);
-                const size_t task_number = static_cast<size_t>(chunk_sector) * nnodes_per_sector + node_num;
-                tasks[task_number] = {
-                    idx, static_cast<uint32_t>(static_cast<size_t>(chunk_sector) * defaults::SECTOR_LEN +
-                                               node_num * max_node_len)};
+                diskann::cout << "Sector #" << first_sector + chunk_nodes * sectors_per_node
+                              << " written; chunk seconds: prepare=" << prepare_seconds
+                              << ", sort=0, graph=" << graph_seconds << ", vectors=" << vector_seconds
+                              << " (gather=" << vector_times.gather_seconds
+                              << ", encode=" << vector_times.encode_seconds << "), write="
+                              << write_seconds << std::endl;
+                next_progress_sector = first_sector + 100000;
             }
         }
-        const float prepare_seconds = stage_timer.elapsed_seconds();
-        stage_timer.reset();
+    }
+    else
+    {
+        const uint64_t max_chunk_sectors = (std::min)(n_sectors, sectors_per_chunk);
+        std::vector<char> chunk_buf(max_chunk_sectors * defaults::SECTOR_LEN);
+        tasks.reserve(static_cast<size_t>(max_chunk_sectors * nnodes_per_sector));
 
-        std::sort(tasks.begin(), tasks.end(), [](const layout_node_task_t &left, const layout_node_task_t &right) {
-            return left.id < right.id;
-        });
-        const float sort_seconds = stage_timer.elapsed_seconds();
-        stage_timer.reset();
-
-        // Sorted ids produce ascending graph reads for either the asynchronous
-        // reader or mmap page faults.
-        graph.gather(tasks, chunk_buf.data(), static_cast<uint32_t>(payload_bytes));
-        const float graph_seconds = stage_timer.elapsed_seconds();
-        stage_timer.reset();
-
-        const auto vector_times = vector_source.gather(tasks, chunk_buf.data());
-        const float vector_seconds = stage_timer.elapsed_seconds();
-        stage_timer.reset();
-
-        diskann_writer->write(chunk_buf.data(), chunk_size);
-        const float write_seconds = stage_timer.elapsed_seconds();
-        if (first_sector >= next_progress_sector)
+        for (uint64_t first_sector = 0; first_sector < n_sectors; first_sector += sectors_per_chunk)
         {
-            diskann::cout << "Sector #" << first_sector + chunk_sectors << " written; chunk seconds: prepare="
-                          << prepare_seconds << ", sort=" << sort_seconds << ", graph=" << graph_seconds
-                          << ", vectors=" << vector_seconds << " (gather=" << vector_times.gather_seconds
-                          << ", encode=" << vector_times.encode_seconds << "), write=" << write_seconds << std::endl;
-            next_progress_sector = first_sector + 100000;
+            Timer stage_timer;
+            const uint64_t chunk_sectors = (std::min)(sectors_per_chunk, n_sectors - first_sector);
+            const size_t chunk_size = chunk_sectors * defaults::SECTOR_LEN;
+            memset(chunk_buf.data(), 0, chunk_size);
+            const uint64_t first_node = first_sector * nnodes_per_sector;
+            const size_t chunk_nodes = static_cast<size_t>(
+                (std::min)(npts_64 - first_node, chunk_sectors * nnodes_per_sector));
+            tasks.resize(chunk_nodes);
+
+#pragma omp parallel for schedule(static)
+            for (int64_t chunk_sector = 0; chunk_sector < static_cast<int64_t>(chunk_sectors); ++chunk_sector)
+            {
+                const uint64_t sector = first_sector + static_cast<uint64_t>(chunk_sector);
+                const uint64_t first_id = sector * nnodes_per_sector;
+                const size_t nodes_in_sector = static_cast<size_t>((std::min)(
+                    nnodes_per_sector, npts_64 - first_id));
+                const std::span<const uint32_t> block_idxs = block_mapping
+                    ? block_mapping->block_idxs(static_cast<uint32_t>(sector))
+                    : std::span<const uint32_t>();
+                for (size_t node_num = 0; node_num < nodes_in_sector; ++node_num)
+                {
+                    const uint32_t idx = block_mapping ? block_idxs[node_num]
+                                                       : static_cast<uint32_t>(first_id + node_num);
+                    assert(idx != blocks_mapping_t::EMPTY);
+                    const size_t task_number = static_cast<size_t>(chunk_sector) * nnodes_per_sector + node_num;
+                    tasks[task_number] = {
+                        idx, static_cast<uint32_t>(static_cast<size_t>(chunk_sector) * defaults::SECTOR_LEN +
+                                                   node_num * max_node_len)};
+                }
+            }
+            const float prepare_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+
+            std::sort(tasks.begin(), tasks.end(), [](const layout_node_task_t &left, const layout_node_task_t &right) {
+                return left.id < right.id;
+            });
+            const float sort_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+
+            // Sorted ids produce ascending graph reads for either the asynchronous
+            // reader or mmap page faults.
+            graph.gather(tasks, chunk_buf.data(), static_cast<uint32_t>(payload_bytes));
+            const float graph_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+
+            const auto vector_times = vector_source.gather(tasks, chunk_buf.data());
+            const float vector_seconds = stage_timer.elapsed_seconds();
+            stage_timer.reset();
+
+            diskann_writer->write(chunk_buf.data(), chunk_size);
+            const float write_seconds = stage_timer.elapsed_seconds();
+            if (first_sector >= next_progress_sector)
+            {
+                diskann::cout << "Sector #" << first_sector + chunk_sectors << " written; chunk seconds: prepare="
+                              << prepare_seconds << ", sort=" << sort_seconds << ", graph=" << graph_seconds
+                              << ", vectors=" << vector_seconds << " (gather=" << vector_times.gather_seconds
+                              << ", encode=" << vector_times.encode_seconds << "), write=" << write_seconds << std::endl;
+                next_progress_sector = first_sector + 100000;
+            }
         }
     }
 
