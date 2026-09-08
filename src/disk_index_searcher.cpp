@@ -272,10 +272,11 @@ block_counters_t read_block_counters(const std::string &configured_device)
     return counters;
 }
 
-uint64_t counter_delta(uint64_t after, uint64_t before)
+uint64_t counter_delta(const char *name, uint64_t after, uint64_t before)
 {
     if (after < before)
-        throw std::runtime_error("Block-device counter decreased during benchmark");
+        throw std::runtime_error("Block-device counter decreased during benchmark: " + std::string(name) + " before=" +
+                                 std::to_string(before) + " after=" + std::to_string(after));
     return after - before;
 }
 
@@ -288,17 +289,17 @@ block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const 
     stats.available = true;
     stats.device = after.device;
     stats.sampling_seconds = elapsed_seconds;
-    stats.reads = counter_delta(after.reads, before.reads);
-    stats.sectors_read = counter_delta(after.sectors_read, before.sectors_read);
-    stats.read_ms = counter_delta(after.read_ms, before.read_ms);
-    stats.writes = counter_delta(after.writes, before.writes);
-    stats.sectors_written = counter_delta(after.sectors_written, before.sectors_written);
-    stats.write_ms = counter_delta(after.write_ms, before.write_ms);
-    stats.discards = counter_delta(after.discards, before.discards);
-    stats.sectors_discarded = counter_delta(after.sectors_discarded, before.sectors_discarded);
-    stats.discard_ms = counter_delta(after.discard_ms, before.discard_ms);
-    stats.io_ms = counter_delta(after.io_ms, before.io_ms);
-    stats.weighted_io_ms = counter_delta(after.weighted_io_ms, before.weighted_io_ms);
+    stats.reads = counter_delta("reads", after.reads, before.reads);
+    stats.sectors_read = counter_delta("sectors_read", after.sectors_read, before.sectors_read);
+    stats.read_ms = counter_delta("read_ms", after.read_ms, before.read_ms);
+    stats.writes = counter_delta("writes", after.writes, before.writes);
+    stats.sectors_written = counter_delta("sectors_written", after.sectors_written, before.sectors_written);
+    stats.write_ms = counter_delta("write_ms", after.write_ms, before.write_ms);
+    stats.discards = counter_delta("discards", after.discards, before.discards);
+    stats.sectors_discarded = counter_delta("sectors_discarded", after.sectors_discarded, before.sectors_discarded);
+    stats.discard_ms = counter_delta("discard_ms", after.discard_ms, before.discard_ms);
+    stats.io_ms = counter_delta("io_ms", after.io_ms, before.io_ms);
+    stats.weighted_io_ms = counter_delta("weighted_io_ms", after.weighted_io_ms, before.weighted_io_ms);
 
     constexpr double sector_bytes = 512.0; // Linux block-stat sectors are always 512 bytes.
     const double physical_read_bytes = stats.sectors_read * sector_bytes;
@@ -1693,8 +1694,10 @@ void DiskIndexSearcher<T, CT, LabelT>::warmup_zfs_metadata()
     if (before.available && after.available)
     {
         diskann::cout << "; demand-metadata delta: hits="
-                      << counter_delta(after.demand_metadata_hits, before.demand_metadata_hits)
-                      << ", misses=" << counter_delta(after.demand_metadata_misses, before.demand_metadata_misses);
+                      << counter_delta("demand_metadata_hits", after.demand_metadata_hits, before.demand_metadata_hits)
+                      << ", misses="
+                      << counter_delta("demand_metadata_misses", after.demand_metadata_misses,
+                                       before.demand_metadata_misses);
     }
     diskann::cout << std::endl;
 #else
