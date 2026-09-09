@@ -359,7 +359,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
     diskann::cout.precision(2);
 
     std::string recall_string = "Recall@" + std::to_string(recall_at);
-    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits/q" << std::setw(14) << "Pooled QPS"
+    const char *qps_heading = extra_opts.runs_cnt > 1 ? "Mean QPS" : "QPS";
+    diskann::cout << std::setw(6) << "L" << std::setw(12) << "Cache hits/q" << std::setw(14) << qps_heading
                   << std::setw(8) << "Runs" << std::setw(22) << "Mean query wall (μs)" << std::setw(22)
                   << "Logical read reqs/q" << std::setw(18) << "Logical KiB/q" << std::setw(26)
                   << "Traversal wall (μs/q)";
@@ -514,7 +515,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                       << std::setw(16) << (wall_us > 0 ? query_work_us / wall_us : 0) << std::endl;
     }
 
-    diskann::cout << "\nCPU diagnostics (totals/pooled values across selected runs):\n";
+    diskann::cout << "\nCPU diagnostics (selected-run totals and derived values):\n";
     diskann::cout << std::setw(6) << "L" << std::setw(20) << "Process CPU (s)" << std::setw(22)
                   << "Process CPU (us/q)" << std::setw(18) << "Average cores" << std::endl;
     for (size_t level = 0; level < Lvec.size(); ++level)
@@ -674,7 +675,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
             const double query_work_us = s.query_prepare_work_us + s.distance_compute_work_us +
                                          s.graph_io_wait_work_us + s.full_vector_distance_work_us +
                                          s.other_work_us;
-            emit(Lvec[level], ar, "pooled_qps", "queries_per_second", ar.qps, &v.qps);
+            emit(Lvec[level], ar, "qps", "queries_per_second", ar.qps, &v.qps);
             if (searcher.has_ground_truth())
                 emit(Lvec[level], ar, "recall", "percent", ar.recall, &v.recall);
             emit(Lvec[level], ar, "query_count_total", "queries", ar.query_count);
@@ -909,7 +910,7 @@ int main(int argc, char **argv)
                                        "If runs_cnt > 1 launch specified number of runs and aggregate results according to --runs_aggregate_strategy.");
         optional_configs.add_options()("runs_aggregate_strategy", po::value<std::string>(&extra_opts.runs_aggregate_strategy)->default_value(extra_opts.runs_aggregate_strategy),
                                        "Runs aggregation strategy (avg by default). "
-                                       "QPS is always pooled as total queries / total elapsed time over selected runs. "
+                                       "Reported QPS is the arithmetic mean of selected run QPS values. "
                                        "Possible values: avg - use all runs; drop_minmax_avg_rest - drop runs with min/max QPS; "
                                        "min - select the run with minimal QPS.");
         optional_configs.add_options()("query_num", po::value<uint32_t>(&extra_opts.query_num)->default_value(extra_opts.query_num),

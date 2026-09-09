@@ -481,6 +481,7 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     {
         result.query_count += res.query_count;
         result.elapsed_seconds += res.elapsed_seconds;
+        result.qps += res.qps / count;
         result.recall += res.recall / count;
         result.mean_latency += res.mean_latency / count;
         result.mean_ios += res.mean_ios / count;
@@ -548,9 +549,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.pipeline.queries += res.pipeline.queries;
     }
 
-    // Pooled throughput is total work divided by total elapsed time, rather
-    // than the arithmetic mean of per-run QPS values.
-    result.qps = result.elapsed_seconds > 0 ? result.query_count / result.elapsed_seconds : 0;
     result.cpu.cpu_us_per_query =
         result.query_count > 0 ? result.cpu.process_cpu_seconds * 1e6 / result.query_count : 0;
     result.cpu.average_cores =
