@@ -18,15 +18,13 @@
 
 namespace diskann
 {
-// One collector is assigned to each search worker, so recording a read call
-// requires no synchronization on the timed path.
+// One collector is assigned to each search worker, so recording asynchronous
+// request service latency requires no synchronization on the timed path.
 struct ReadCallMetrics
 {
-    std::vector<uint32_t> request_counts;
-    std::vector<float> completion_us;
-
     // Request-level io_uring timing for the asynchronous paths. These vectors
-    // are populated only when per-run CSV instrumentation is enabled.
+    // are populated only when per-run CSV instrumentation is enabled. The
+    // legacy type name is retained to avoid an unnecessary API break.
     std::vector<float> async_graph_service_us;
     std::vector<float> async_vector_service_us;
 };
@@ -39,15 +37,14 @@ struct QueryStats
     float precompute_wait_us = 0; //Time that spent on waiting free slots for precomputing LUT
     float search_wait_us = 0; //Time that spent waiting on new query range with precomputed LUT
 
-    // Coarse accumulated-worker wall-time stages. They partition total_us
-    // (apart from small timer-boundary error); they are not critical-path time.
+    // Disjoint accumulated-worker wall-time stages. Together with the
+    // residual "other" bucket calculated by DiskIndexSearcher they partition
+    // total_us (apart from small timer-boundary error). They are not process
+    // CPU time, and the request-service counters below are not stages.
     float query_prepare_us = 0;
     float distance_compute_us = 0;
+    // Worker wall time spent waiting for graph-I/O completions.
     float graph_io_us = 0;
-    // Worker wall time spent outside wait_any() while at least one asynchronous
-    // graph request was known to be in flight. This overlaps the other stages
-    // and measures observed scheduler occupancy, not exact device overlap.
-    float graph_io_observed_overlap_us = 0;
     // Exact distance calculations against full-dimensional original vectors.
     // For a non-disk-PQ index these happen as graph nodes are read/expanded,
     // rather than in a separate final reranking pass.
@@ -61,10 +58,11 @@ struct QueryStats
     unsigned max_vector_inflight = 0;
     float graph_service_us = 0;
     float vector_service_us = 0;
-    // Completion rounds are wait_any() calls. A blocking round had no requested
-    // CQE available after the initial nonblocking reap and entered wait_one().
+    // Completion rounds are wait_any() calls. graph_completions_reaped counts
+    // ready graph requests consumed by those rounds and supports the average
+    // completion-batch size metric.
     unsigned graph_completion_rounds = 0;
-    unsigned graph_blocking_completion_rounds = 0;
+    unsigned graph_completions_reaped = 0;
 
     unsigned n_4k = 0;         // # of 4kB reads
     unsigned n_8k = 0;         // # of 8kB reads
@@ -75,7 +73,7 @@ struct QueryStats
     unsigned n_cmps = 0;       // # cmps
     unsigned n_cache_hits = 0; // # cache_hits
     unsigned n_hops = 0;       // # search hops / reader->read() calls
-    ReadCallMetrics *read_call_metrics = nullptr; // non-owning, worker-local
+    ReadCallMetrics *read_call_metrics = nullptr; // legacy name; non-owning, worker-local
 
     unsigned n_unique_starters = 0;
     unsigned n_total_starters = 0;

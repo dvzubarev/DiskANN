@@ -411,31 +411,6 @@ distribution_stats_t summarize_queries(const diskann::QueryStats *stats, size_t 
     return summarize_distribution(std::move(values));
 }
 
-double reads_io_wait_correlation(const diskann::QueryStats *stats, size_t count)
-{
-    if (count < 2)
-        return 0;
-    double reads_mean = 0, io_mean = 0;
-    for (size_t i = 0; i < count; ++i)
-    {
-        reads_mean += stats[i].n_ios;
-        io_mean += stats[i].graph_io_us;
-    }
-    reads_mean /= count;
-    io_mean /= count;
-
-    double covariance = 0, reads_variance = 0, io_variance = 0;
-    for (size_t i = 0; i < count; ++i)
-    {
-        const double reads_delta = stats[i].n_ios - reads_mean;
-        const double io_delta = stats[i].graph_io_us - io_mean;
-        covariance += reads_delta * io_delta;
-        reads_variance += reads_delta * reads_delta;
-        io_variance += io_delta * io_delta;
-    }
-    const double denominator = std::sqrt(reads_variance * io_variance);
-    return denominator > 0 ? covariance / denominator : 0;
-}
 } // namespace
 
 search_result_t aggregate_run_results(const std::string &aggr, std::list<search_result_t> &run_results)
@@ -485,7 +460,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.recall += res.recall / count;
         result.mean_latency += res.mean_latency / count;
         result.mean_ios += res.mean_ios / count;
-        result.mean_read_calls += res.mean_read_calls / count;
         result.mean_cpu_us += res.mean_cpu_us / count;
         result.mean_cache_hits += res.mean_cache_hits / count;
         result.max_vector_inflight = std::max(result.max_vector_inflight, res.max_vector_inflight);
@@ -502,12 +476,10 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.async_scheduler.graph_service_us_total += res.async_scheduler.graph_service_us_total;
         result.async_scheduler.vector_service_us_total += res.async_scheduler.vector_service_us_total;
         result.async_scheduler.graph_completion_rounds += res.async_scheduler.graph_completion_rounds;
-        result.async_scheduler.graph_blocking_completion_rounds +=
-            res.async_scheduler.graph_blocking_completion_rounds;
+        result.async_scheduler.graph_completions_reaped += res.async_scheduler.graph_completions_reaped;
         result.stages.query_prepare_work_us += res.stages.query_prepare_work_us;
         result.stages.distance_compute_work_us += res.stages.distance_compute_work_us;
         result.stages.graph_io_wait_work_us += res.stages.graph_io_wait_work_us;
-        result.stages.graph_io_observed_overlap_work_us += res.stages.graph_io_observed_overlap_work_us;
         result.stages.full_vector_distance_work_us += res.stages.full_vector_distance_work_us;
         result.stages.other_work_us += res.stages.other_work_us;
         result.logical_read_kib_per_query += res.logical_read_kib_per_query / count;
@@ -594,7 +566,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     v.recall = summarize_metric(selected, [](const search_result_t &r) { return r.recall; });
     v.mean_latency = summarize_metric(selected, [](const search_result_t &r) { return r.mean_latency; });
     v.mean_ios = summarize_metric(selected, [](const search_result_t &r) { return r.mean_ios; });
-    v.mean_read_calls = summarize_metric(selected, [](const search_result_t &r) { return r.mean_read_calls; });
     v.mean_cpu_us = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cpu_us; });
     v.mean_cache_hits = summarize_metric(selected, [](const search_result_t &r) { return r.mean_cache_hits; });
     v.query_prepare_work_us =
@@ -606,12 +577,6 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
     });
     v.graph_io_wait_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.graph_io_wait_work_us; });
-    v.graph_io_observed_overlap_work_us = summarize_metric(
-        selected, [](const search_result_t &r) { return r.stages.graph_io_observed_overlap_work_us; });
-    v.graph_io_observed_overlap_percent = summarize_metric(selected, [](const search_result_t &r) {
-        const double active = r.stages.graph_io_observed_overlap_work_us + r.stages.graph_io_wait_work_us;
-        return active > 0 ? 100.0 * r.stages.graph_io_observed_overlap_work_us / active : 0.0;
-    });
     v.full_vector_distance_work_us =
         summarize_metric(selected, [](const search_result_t &r) { return r.stages.full_vector_distance_work_us; });
     v.other_work_us =
@@ -1343,15 +1308,13 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
             std::max<uint64_t>(1, (static_cast<uint64_t>(L) + effective_beamwidth - 1) / effective_beamwidth);
         // Avoid reallocations in the timed path without allowing an extreme L
         // to reserve unbounded diagnostic memory.
-        const uint64_t estimated_calls =
+        const uint64_t estimated_requests =
             std::min<uint64_t>(10000000, static_cast<uint64_t>(query_num_) * estimated_hops_per_query);
-        const size_t calls_per_worker = (estimated_calls + worker_count - 1) / worker_count;
+        const size_t requests_per_worker = (estimated_requests + worker_count - 1) / worker_count;
         for (auto &worker : read_call_metrics)
         {
-            worker.request_counts.reserve(calls_per_worker);
-            worker.completion_us.reserve(calls_per_worker);
-            worker.async_graph_service_us.reserve(calls_per_worker);
-            worker.async_vector_service_us.reserve(calls_per_worker);
+            worker.async_graph_service_us.reserve(requests_per_worker);
+            worker.async_vector_service_us.reserve(requests_per_worker);
         }
     }
 
@@ -1492,9 +1455,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     result.mean_ios = diskann::get_mean_stats<uint32_t>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_ios; });
 
-    result.mean_read_calls = diskann::get_mean_stats<uint32_t>(
-        stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.n_hops; });
-
     result.mean_cpu_us = diskann::get_mean_stats<float>(
         stats.get(), query_num_, [](const diskann::QueryStats &stats) { return stats.cpu_us; });
 
@@ -1510,7 +1470,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.stages.query_prepare_work_us += stats[i].query_prepare_us;
         result.stages.distance_compute_work_us += stats[i].distance_compute_us;
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
-        result.stages.graph_io_observed_overlap_work_us += stats[i].graph_io_observed_overlap_us;
         result.stages.full_vector_distance_work_us += stats[i].full_vector_distance_us;
         result.max_vector_inflight = std::max(result.max_vector_inflight, stats[i].max_vector_inflight);
         result.graph_ios += stats[i].graph_ios;
@@ -1526,7 +1485,7 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
         result.async_scheduler.graph_service_us_total += stats[i].graph_service_us;
         result.async_scheduler.vector_service_us_total += stats[i].vector_service_us;
         result.async_scheduler.graph_completion_rounds += stats[i].graph_completion_rounds;
-        result.async_scheduler.graph_blocking_completion_rounds += stats[i].graph_blocking_completion_rounds;
+        result.async_scheduler.graph_completions_reaped += stats[i].graph_completions_reaped;
     }
     const double measured_stage_work_us = result.stages.query_prepare_work_us +
                                           result.stages.distance_compute_work_us +
@@ -1554,42 +1513,6 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
             stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.graph_io_us; });
         result.per_query.logical_reads = summarize_queries(
             stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.n_ios; });
-        result.per_query.read_calls = summarize_queries(
-            stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.n_hops; });
-        result.per_query.logical_reads_graph_io_wait_correlation =
-            reads_io_wait_correlation(stats.get(), query_num_);
-
-        std::vector<uint32_t> requests_per_call;
-        std::vector<float> completion_us;
-        for (auto &worker : read_call_metrics)
-        {
-            requests_per_call.insert(requests_per_call.end(), worker.request_counts.begin(),
-                                     worker.request_counts.end());
-            completion_us.insert(completion_us.end(), worker.completion_us.begin(), worker.completion_us.end());
-        }
-        result.read_calls.calls = requests_per_call.size();
-        for (uint32_t requests : requests_per_call)
-        {
-            if (requests == 1)
-                ++result.read_calls.requests_1;
-            else if (requests == 2)
-                ++result.read_calls.requests_2;
-            else if (requests <= 4)
-                ++result.read_calls.requests_3_4;
-            else if (requests <= 8)
-                ++result.read_calls.requests_5_8;
-            else if (requests <= 16)
-                ++result.read_calls.requests_9_16;
-            else if (requests <= 32)
-                ++result.read_calls.requests_17_32;
-            else if (requests <= 64)
-                ++result.read_calls.requests_33_64;
-            else
-                ++result.read_calls.requests_65_plus;
-        }
-        result.read_calls.requests_per_call = summarize_distribution(std::move(requests_per_call));
-        result.read_calls.completion_us = summarize_distribution(std::move(completion_us));
-
         std::vector<float> graph_service_us, vector_service_us;
         for (auto &worker : read_call_metrics)
         {

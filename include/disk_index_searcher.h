@@ -164,12 +164,6 @@ struct stage_stats_t
     double query_prepare_work_us = 0;
     double distance_compute_work_us = 0;
     double graph_io_wait_work_us = 0;
-    // Not part of the stage partition: wall time outside wait_any() while an
-    // asynchronous graph request was known to be in flight. The derived
-    // observed-overlap percentage is capped by construction at 100%. Near 100%
-    // means the worker had no observed slack; it may be over-saturated by an
-    // unknown margin because completions are timestamped only when CQEs are reaped.
-    double graph_io_observed_overlap_work_us = 0;
     double full_vector_distance_work_us = 0;
     // Remaining query work, including stages too small to instrument separately.
     double other_work_us = 0;
@@ -243,31 +237,11 @@ struct distribution_stats_t
     double max = 0;
 };
 
-struct read_call_stats_t
-{
-    uint64_t calls = 0;
-    distribution_stats_t requests_per_call;
-    distribution_stats_t completion_us;
-
-    // Fixed, merge-friendly histogram of request counts in reader->read().
-    uint64_t requests_1 = 0;
-    uint64_t requests_2 = 0;
-    uint64_t requests_3_4 = 0;
-    uint64_t requests_5_8 = 0;
-    uint64_t requests_9_16 = 0;
-    uint64_t requests_17_32 = 0;
-    uint64_t requests_33_64 = 0;
-    uint64_t requests_65_plus = 0;
-};
-
 struct per_query_stats_t
 {
     distribution_stats_t total_latency_us;
     distribution_stats_t graph_io_wait_us;
     distribution_stats_t logical_reads;
-    distribution_stats_t read_calls;
-    // Pearson correlation over queries. Zero when either input has no variance.
-    double logical_reads_graph_io_wait_correlation = 0;
 };
 
 struct async_scheduler_stats_t
@@ -279,10 +253,9 @@ struct async_scheduler_stats_t
     double vector_final_wait_us_total = 0;
     double graph_service_us_total = 0;
     double vector_service_us_total = 0;
-    // Number of graph completion rounds, and rounds that had to enter a
-    // blocking kernel wait because the initial nonblocking CQE reap was empty.
+    // Number of graph completion rounds and graph requests consumed by them.
     uint64_t graph_completion_rounds = 0;
-    uint64_t graph_blocking_completion_rounds = 0;
+    uint64_t graph_completions_reaped = 0;
     distribution_stats_t graph_service_us;
     distribution_stats_t vector_service_us;
 };
@@ -304,15 +277,12 @@ struct run_variation_t
     metric_variation_t recall;
     metric_variation_t mean_latency;
     metric_variation_t mean_ios;
-    metric_variation_t mean_read_calls;
     metric_variation_t mean_cpu_us;
     metric_variation_t mean_cache_hits;
     metric_variation_t query_prepare_work_us;
     metric_variation_t distance_compute_work_us;
     metric_variation_t distance_comparisons_per_query;
     metric_variation_t graph_io_wait_work_us;
-    metric_variation_t graph_io_observed_overlap_work_us;
-    metric_variation_t graph_io_observed_overlap_percent;
     metric_variation_t full_vector_distance_work_us;
     metric_variation_t other_work_us;
     metric_variation_t logical_read_kib_per_query;
@@ -354,7 +324,6 @@ struct search_result_t
 
     double mean_latency = 0;
     double mean_ios = 0; // mean logical read requests issued per query
-    double mean_read_calls = 0; // reader->read() calls per query (legacy n_hops)
     double mean_cpu_us = 0; // legacy traversal wall-time accumulator per query
     double mean_cache_hits = 0;
     double logical_read_kib_per_query = 0;
@@ -371,7 +340,6 @@ struct search_result_t
     block_io_stats_t block_io;
     filesystem_cache_stats_t filesystem_cache;
     pipeline_stats_t pipeline;
-    read_call_stats_t read_calls;
     per_query_stats_t per_query;
     async_scheduler_stats_t async_scheduler;
     run_variation_t variation; // populated by aggregate_run_results()

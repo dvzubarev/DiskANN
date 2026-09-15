@@ -212,13 +212,12 @@ void WorkerIoContext::submit(Request &request, FileClass file_class, uint64_t of
     }
 }
 
-size_t WorkerIoContext::wait_any(std::span<Request *const> requests, bool *blocked)
+size_t WorkerIoContext::wait_any(std::span<Request *const> requests)
 {
     if (requests.empty())
         throw std::invalid_argument("wait_any requires at least one request");
     for (Request *request : requests)
         _impl->check_request(*request);
-    if (blocked) *blocked = false;
 
     for (;;)
     {
@@ -226,7 +225,6 @@ size_t WorkerIoContext::wait_any(std::span<Request *const> requests, bool *block
         for (size_t i = 0; i < requests.size(); ++i)
             if (requests[i]->_complete)
                 return i;
-        if (blocked) *blocked = true;
         _impl->wait_one();
     }
 }

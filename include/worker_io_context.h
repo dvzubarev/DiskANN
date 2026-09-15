@@ -94,9 +94,7 @@ class WorkerIoContext
 
     // The caller owns the aligned buffer and Request until completion.
     void submit(Request &request, FileClass file_class, uint64_t offset, size_t size, void *buffer);
-    // Sets blocked to true when no requested completion was available after the
-    // initial nonblocking reap and the caller had to enter a blocking wait.
-    size_t wait_any(std::span<Request *const> requests, bool *blocked = nullptr);
+    size_t wait_any(std::span<Request *const> requests);
     void wait_all(std::span<Request *const> requests);
     void drain();
 
