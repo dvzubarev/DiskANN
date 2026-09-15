@@ -2406,8 +2406,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_separate_impl(
     // are destroyed if traversal exits through an exception.
     auto io_query = io.begin_query();
     const float *query_float = scratch->pq_scratch()->aligned_query_float;
-    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
-    if (disk_distance) disk_distance->set_query(query_float);
+    std::unique_ptr<disk_vector_distance_t> disk_distance;
+    if (_disk_vector_codec)
+    {
+        Timer timer;
+        disk_distance = _disk_vector_codec->make_distance_computer();
+        disk_distance->set_query(query_float);
+        if (stats) stats->query_prepare_us += static_cast<float>(timer.elapsed());
+    }
     std::vector<Neighbor> reranked;
     reranked.reserve(l_search);
     std::unordered_set<uint32_t> reranked_ids;
@@ -2835,8 +2841,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_monolithic_async_impl(
     float *dist_scratch = scratch->pq_scratch()->aligned_dist_scratch;
     T *aligned_query = scratch->aligned_query_T();
     const float *query_float = scratch->pq_scratch()->aligned_query_float;
-    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
-    if (disk_distance) disk_distance->set_query(query_float);
+    std::unique_ptr<disk_vector_distance_t> disk_distance;
+    if (_disk_vector_codec)
+    {
+        Timer timer;
+        disk_distance = _disk_vector_codec->make_distance_computer();
+        disk_distance->set_query(query_float);
+        if (stats) stats->query_prepare_us += static_cast<float>(timer.elapsed());
+    }
 
     auto compute_block_dists = [&](const uint32_t *ids, uint64_t count, float *out)
     {
@@ -3399,8 +3411,14 @@ void PQFlashIndex<T, CT, LabelT>::cached_beam_search_impl(const T *query1,
         if (stats)
             stats->distance_compute_us += (float)timer.elapsed();
     };
-    auto disk_distance = _disk_vector_codec ? _disk_vector_codec->make_distance_computer() : nullptr;
-    if (disk_distance) disk_distance->set_query(query_float);
+    std::unique_ptr<disk_vector_distance_t> disk_distance;
+    if (_disk_vector_codec)
+    {
+        Timer timer;
+        disk_distance = _disk_vector_codec->make_distance_computer();
+        disk_distance->set_query(query_float);
+        if (stats) stats->query_prepare_us += static_cast<float>(timer.elapsed());
+    }
     auto timed_disk_payload_distance = [this, aligned_query_T,
                                         codec_distance = disk_distance.get(), stats](const void *payload)
     {
