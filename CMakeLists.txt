@@ -22,9 +22,9 @@ project(diskann LANGUAGES CXX CUDA)
 set(CMAKE_STANDARD 23)
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
-# CUDA is used only by small kernel translation units; keeping their language
-# level at C++17 avoids imposing the host project's C++23 requirement on nvcc.
-set(CMAKE_CUDA_STANDARD 17)
+# CUDA is used only by small kernel translation units. C++20 provides the
+# atomic wait/notify operations used by the batched GPU worker.
+set(CMAKE_CUDA_STANDARD 20)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 # Emit native cubins for the GPU generations used by the search deployment.
 # Keeping the newest entry virtual as well lets a newer driver JIT it forward.

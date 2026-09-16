@@ -6,14 +6,13 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <iostream>
 #include <limits>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -290,13 +289,19 @@ class RqGpuDistanceDirect final : public RqGpuDistance
 
 class RqGpuDistanceBatched final : public RqGpuDistance
 {
+    enum class SlotStatus : uint8_t
+    {
+        available,
+        preparing,
+        queued,
+        processing,
+        done
+    };
+
     struct SlotState
     {
-        bool queued = false;
-        bool done = false;
+        std::atomic<SlotStatus> status{SlotStatus::available};
         std::exception_ptr error;
-        std::mutex mutex;
-        std::condition_variable finished;
     };
 
   public:
@@ -381,11 +386,9 @@ class RqGpuDistanceBatched final : public RqGpuDistance
 
     ~RqGpuDistanceBatched() override
     {
-        {
-            std::lock_guard lock(mutex_);
-            stopping_ = true;
-        }
-        queue_changed_.notify_one();
+        stopping_.store(true, std::memory_order_release);
+        queue_epoch_.fetch_add(1, std::memory_order_release);
+        std::atomic_notify_one(&queue_epoch_);
         if (gpu_worker_.joinable())
             gpu_worker_.join();
         if (metrics_enabled_)
@@ -405,6 +408,14 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     {
         if (worker >= worker_count_)
             throw std::out_of_range("RQ GPU distance worker index is out of range");
+        if (count == 0)
+            return true;
+
+        SlotState &state = states_[worker];
+        SlotStatus expected = SlotStatus::available;
+        if (!state.status.compare_exchange_strong(expected, SlotStatus::preparing,
+                                                  std::memory_order_acquire))
+            throw std::logic_error("RQ GPU slot submitted twice by one search worker");
 
         size_t consumed = 0;
         while (consumed < count)
@@ -424,28 +435,28 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             host_metadata_[worker].lut = device_lut;
             host_metadata_[worker].query_norm = query_norm;
 
+            state.error = nullptr;
+            state.status.store(SlotStatus::queued, std::memory_order_release);
+            queue_epoch_.fetch_add(1, std::memory_order_release);
+            std::atomic_notify_one(&queue_epoch_);
+
+            SlotStatus status = state.status.load(std::memory_order_acquire);
+            while (status != SlotStatus::done)
             {
-                std::lock_guard lock(mutex_);
-                SlotState &state = states_[worker];
-                if (state.queued)
-                    throw std::logic_error("RQ GPU slot submitted twice by one search worker");
-                state.queued = true;
-                state.done = false;
-                state.error = nullptr;
-                ready_slots_.push_back(worker);
-                queue_changed_.notify_one();
+                std::atomic_wait_explicit(&state.status, status, std::memory_order_acquire);
+                status = state.status.load(std::memory_order_acquire);
             }
-            SlotState &state = states_[worker];
-            {
-                std::unique_lock lock(state.mutex);
-                state.finished.wait(lock, [&] { return state.done; });
-            }
-            state.queued = false;
             if (state.error)
-                std::rethrow_exception(state.error);
+            {
+                const std::exception_ptr error = state.error;
+                state.status.store(SlotStatus::available, std::memory_order_release);
+                std::rethrow_exception(error);
+            }
 
             std::memcpy(out + consumed, host_distances_ + row_offset, chunk * sizeof(float));
             consumed += chunk;
+            state.status.store(consumed < count ? SlotStatus::preparing : SlotStatus::available,
+                               std::memory_order_release);
         }
         return true;
     }
@@ -454,19 +465,30 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     void run() noexcept
     {
         cudaSetDevice(device_);
+        uint64_t observed_epoch = queue_epoch_.load(std::memory_order_acquire);
         while (true)
         {
             std::vector<uint32_t> batch;
+            for (uint32_t slot = 0; slot < worker_count_; ++slot)
             {
-                std::unique_lock lock(mutex_);
-                queue_changed_.wait(lock, [&] { return stopping_ || !ready_slots_.empty(); });
-                if (stopping_ && ready_slots_.empty())
-                    break;
-                // Never wait to fill a batch. Requests arriving while this one
-                // is on the GPU naturally form the next batch.
-                batch.swap(ready_slots_);
+                SlotStatus expected = SlotStatus::queued;
+                if (states_[slot].status.compare_exchange_strong(
+                        expected, SlotStatus::processing, std::memory_order_acquire))
+                    batch.push_back(slot);
             }
 
+            if (batch.empty())
+            {
+                if (stopping_.load(std::memory_order_acquire))
+                    break;
+                std::atomic_wait_explicit(&queue_epoch_, observed_epoch,
+                                          std::memory_order_acquire);
+                observed_epoch = queue_epoch_.load(std::memory_order_acquire);
+                continue;
+            }
+
+            // Never wait to fill a batch. Requests arriving while this one is
+            // on the GPU naturally form the next batch.
             std::exception_ptr error;
             try
             {
@@ -480,13 +502,11 @@ class RqGpuDistanceBatched final : public RqGpuDistance
             for (uint32_t slot : batch)
             {
                 SlotState &state = states_[slot];
-                {
-                    std::lock_guard lock(state.mutex);
-                    state.error = error;
-                    state.done = true;
-                }
-                state.finished.notify_one();
+                state.error = error;
+                state.status.store(SlotStatus::done, std::memory_order_release);
+                std::atomic_notify_one(&state.status);
             }
+            observed_epoch = queue_epoch_.load(std::memory_order_acquire);
         }
     }
 
@@ -628,10 +648,8 @@ class RqGpuDistanceBatched final : public RqGpuDistance
     BatchTile *device_batch_tiles_ = nullptr;
 
     std::thread gpu_worker_;
-    std::mutex mutex_;
-    std::condition_variable queue_changed_;
-    std::vector<uint32_t> ready_slots_;
-    bool stopping_ = false;
+    std::atomic<uint64_t> queue_epoch_{0};
+    std::atomic<bool> stopping_{false};
 
     uint64_t batch_count_ = 0;
     uint64_t request_count_ = 0;
