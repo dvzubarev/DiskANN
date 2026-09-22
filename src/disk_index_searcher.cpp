@@ -274,10 +274,17 @@ block_counters_t read_block_counters(const std::string &configured_device)
 
 uint64_t counter_delta(const char *name, uint64_t after, uint64_t before)
 {
-    if (after < before)
-        throw std::runtime_error("Block-device counter decreased during benchmark: " + std::string(name) + " before=" +
-                                 std::to_string(before) + " after=" + std::to_string(after));
-    return after - before;
+    if (after >= before)
+        return after - before;
+
+    // Some Linux block-stat counters are 32-bit and wrap during long-running
+    // benchmarks even though we store their sampled values in uint64_t.
+    constexpr uint64_t uint32_modulus = uint64_t{1} << 32;
+    if (before < uint32_modulus && after < uint32_modulus)
+        return uint32_modulus - before + after;
+
+    throw std::runtime_error("Block-device counter decreased during benchmark: " + std::string(name) + " before=" +
+                             std::to_string(before) + " after=" + std::to_string(after));
 }
 
 block_io_stats_t calculate_block_io_stats(const block_counters_t &before, const block_counters_t &after,
