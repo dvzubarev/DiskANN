@@ -46,7 +46,10 @@ struct WorkerIoContext::Impl
         while (outstanding != 0)
         {
             io_uring_cqe *cqe = nullptr;
-            if (io_uring_wait_cqe(&ring, &cqe) < 0)
+            const int result = io_uring_wait_cqe(&ring, &cqe);
+            if (result == -EINTR)
+                continue;
+            if (result < 0)
                 break;
             complete(cqe);
         }
@@ -77,7 +80,11 @@ struct WorkerIoContext::Impl
     void wait_one()
     {
         io_uring_cqe *cqe = nullptr;
-        const int result = io_uring_wait_cqe(&ring, &cqe);
+        int result;
+        do
+        {
+            result = io_uring_wait_cqe(&ring, &cqe);
+        } while (result == -EINTR);
         if (result < 0)
             throw system_failure("io_uring_wait_cqe", -result);
         complete(cqe);

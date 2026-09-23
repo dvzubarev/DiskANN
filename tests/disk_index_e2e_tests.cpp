@@ -911,7 +911,7 @@ struct SearchConfig
     uint32_t starters_topk = 0;     ///< starter vectors top-k
     std::string async_vector_candidate_policy = "expanded_only";
     uint32_t async_io_queue_depth = 32;
-    bool async_monolithic_io = false;
+    bool async_monolithic_io = true;
     bool use_all_cached_orig_vecs = false;
 };
 
@@ -1446,8 +1446,8 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
     BOOST_TEST(diskann::file_exists(
         diskann::separate_vector_path(identity_layout.output_prefix + "_disk.index")));
 
-    // Produce a legacy combined layout from the identical graph so expanded-only
-    // semantics can be checked against the pre-existing exact search path.
+    // Produce a combined layout from the identical graph so expanded-only
+    // semantics can be checked across the two asynchronous search paths.
     BuildConfig legacy_bcfg = bcfg;
     legacy_bcfg.separate_graph_vector_data = false;
     legacy_bcfg.block_assigning_algo = "none";
@@ -1458,7 +1458,7 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
     BOOST_REQUIRE(run_create_disc_layout(legacy_layout, legacy_bcfg) == 0);
 
     auto artifacts = search_artifacts(index_prefix, paths);
-    // base_path is the legacy synchronous full-vector/reorder source and is
+    // base_path is the combined-layout full-vector/reorder source and is
     // intentionally forbidden for the separate layout.
     artifacts.base_path.clear();
 
@@ -1551,30 +1551,19 @@ BOOST_FIXTURE_TEST_CASE(test_build_and_search_synthetic_separate_graph_vectors, 
         const SearchResult legacy = run_search(legacy_artifacts, constrained_cfg);
         BOOST_REQUIRE_EQUAL(legacy.measurements.size(), 1u);
         BOOST_TEST(legacy.measurements.front().ids == expanded.measurements.back().ids,
-                   "expanded_only results differ from legacy exact results");
+                   "expanded_only results differ from combined-layout exact results");
         // Physical graph packing differs, so I/O/cache counters need not be
         // identical; both paths must nevertheless traverse and produce the
         // same exact top-k result.
         BOOST_TEST(legacy.measurements.front().graph_hops > 0u);
+        BOOST_TEST(legacy.measurements.front().graph_ios > 0u);
         BOOST_TEST(legacy.measurements.front().distance_comparisons > 0u);
+        const auto &async_scheduler = legacy.measurements.front().async_scheduler;
+        BOOST_TEST(async_scheduler.graph_completion_rounds > 0u);
+        BOOST_TEST(async_scheduler.graph_completions_reaped == async_scheduler.graph_requests);
         BOOST_REQUIRE_EQUAL(legacy.measurements.front().dists.size(), expanded.measurements.back().dists.size());
         for (size_t i = 0; i < legacy.measurements.front().dists.size(); ++i)
             BOOST_TEST(legacy.measurements.front().dists[i] == expanded.measurements.back().dists[i],
-                       boost::test_tools::tolerance(1e-6f));
-
-        SearchConfig async_legacy_cfg = constrained_cfg;
-        async_legacy_cfg.async_monolithic_io = true;
-        const SearchResult async_legacy = run_search(legacy_artifacts, async_legacy_cfg);
-        BOOST_REQUIRE_EQUAL(async_legacy.measurements.size(), 1u);
-        BOOST_TEST(async_legacy.measurements.front().graph_ios > 0u);
-        const auto &async_scheduler = async_legacy.measurements.front().async_scheduler;
-        BOOST_TEST(async_scheduler.graph_completion_rounds > 0u);
-        BOOST_TEST(async_scheduler.graph_completions_reaped == async_scheduler.graph_requests);
-        BOOST_TEST(async_legacy.measurements.front().ids == legacy.measurements.front().ids,
-                   "completion-driven combined traversal changed exact results");
-        BOOST_REQUIRE_EQUAL(async_legacy.measurements.front().dists.size(), legacy.measurements.front().dists.size());
-        for (size_t i = 0; i < async_legacy.measurements.front().dists.size(); ++i)
-            BOOST_TEST(async_legacy.measurements.front().dists[i] == legacy.measurements.front().dists[i],
                        boost::test_tools::tolerance(1e-6f));
     }
     catch (const std::exception &error)
@@ -1642,7 +1631,6 @@ BOOST_FIXTURE_TEST_CASE(test_search_faiss_compressed_disk_vectors, DiskIndexE2EF
         scfg.num_threads = 2;
         scfg.num_nodes_to_cache = 32;
         scfg.async_io_queue_depth = 16;
-        scfg.async_monolithic_io = !separate;
         const SearchResult result = run_search(artifacts, scfg);
         BOOST_REQUIRE_EQUAL(result.measurements.size(), 1u);
         BOOST_REQUIRE_EQUAL(result.measurements.front().dists.size(), dcfg.query_num * scfg.K);
@@ -1650,18 +1638,6 @@ BOOST_FIXTURE_TEST_CASE(test_search_faiss_compressed_disk_vectors, DiskIndexE2EF
         {
             BOOST_TEST(distance >= 0.0f);
             BOOST_TEST(distance < std::numeric_limits<float>::max());
-        }
-        if (!separate)
-        {
-            scfg.async_monolithic_io = false;
-            const SearchResult synchronous = run_search(artifacts, scfg);
-            BOOST_REQUIRE_EQUAL(synchronous.measurements.size(), 1u);
-            BOOST_TEST(synchronous.measurements.front().ids == result.measurements.front().ids);
-            BOOST_REQUIRE_EQUAL(synchronous.measurements.front().dists.size(),
-                                result.measurements.front().dists.size());
-            for (size_t i = 0; i < synchronous.measurements.front().dists.size(); ++i)
-                BOOST_TEST(synchronous.measurements.front().dists[i] == result.measurements.front().dists[i],
-                           boost::test_tools::tolerance(1e-6f));
         }
     }
 #endif
