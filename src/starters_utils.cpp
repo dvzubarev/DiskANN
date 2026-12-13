@@ -737,7 +737,7 @@ struct batched_assign_finalize_helper_t{
                 //This value will be high if this node is frequent neighbor of the current starters.
                 //So there is high chance to find this node after expanding existing starters.
                 //It has less value for adding it to starters on its own.
-                score = fit->second / assigned_cnt_;
+                score = static_cast<float>(fit->second) / assigned_cnt_;
 
             const auto& nns = graph_.get_neighbours(vid);
             size_t in_common = 0, total = 0;
