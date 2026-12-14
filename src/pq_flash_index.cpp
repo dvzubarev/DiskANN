@@ -1520,7 +1520,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
         size_t map_num_points, map_dim;
         uint32_t* pd;
         diskann::cout<<"Load idx2block and block2idxs mappings."<<std::endl;
-        load_bin<uint32_t>(idx2block_path, pd, map_num_points, map_dim);
+        load_bin<uint32_t>(ensure_local_path(idx2block_path), pd, map_num_points, map_dim);
         _idx2block_map.reset(pd);
         if(map_num_points != this->_num_points)
             throw ANNException("Map num points does not equal to total points",
@@ -1528,7 +1528,7 @@ int PQFlashIndex<T, CT, LabelT>::load_from_separate_paths(uint32_t num_threads, 
 
         size_t temp_blocks_n, nnodes_per_block;
         uint32_t* bd;
-        load_bin<uint32_t>(block2idx_path, bd, temp_blocks_n, nnodes_per_block);
+        load_bin<uint32_t>(ensure_local_path(block2idx_path), bd, temp_blocks_n, nnodes_per_block);
         _block2idx_map.reset(bd);
         if(nnodes_per_block != this->_nnodes_per_sector)
             throw ANNException("Invalid nnodes per block!",
