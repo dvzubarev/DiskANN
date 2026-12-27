@@ -526,6 +526,13 @@ search_result_t aggregate_run_results(const std::string &aggr, std::list<search_
         result.pipeline.precompute_thread_cpu_us += res.pipeline.precompute_thread_cpu_us;
         result.pipeline.batches += res.pipeline.batches;
         result.pipeline.queries += res.pipeline.queries;
+        for (const auto &[size, batches] : res.pipeline.batch_size_histogram)
+            result.pipeline.batch_size_histogram[size] += batches;
+        result.pipeline.peak_occupied_slots =
+            std::max(result.pipeline.peak_occupied_slots, res.pipeline.peak_occupied_slots);
+        result.pipeline.slot_wait_us += res.pipeline.slot_wait_us;
+        result.pipeline.queue_us += res.pipeline.queue_us;
+        result.pipeline.batch_latency_us += res.pipeline.batch_latency_us;
     }
 
     result.cpu.cpu_us_per_query =
@@ -663,7 +670,20 @@ static std::string type_to_ext()
 template <typename T, typename CT = T, typename LabelT = uint32_t>
 class BatchedSearch
 {
-    using starter_idxs_t = std::vector<int64_t>;
+    using Clock = std::chrono::steady_clock;
+    struct AdaptiveSlot
+    {
+        enum State { Free, Filling, Computing, Ready } state = Free;
+        size_t size = 0;
+        Clock::time_point picked_up;
+        double compute_us = 0;
+        std::condition_variable ready;
+    };
+
+    static double micros(Clock::duration duration)
+    {
+        return std::chrono::duration<double, std::micro>(duration).count();
+    }
 
   public:
     BatchedSearch(faiss::IndexFlatCodes *storage, starters_t &&starters, const search_disk_extra_opts &opts,
@@ -672,10 +692,22 @@ class BatchedSearch
                   const diskann::cluster_assignment_view *block_point_centers)
         : opts_(opts), batch_size_(opts.batch_size), query_(query), query_num_(query_num), query_dim_(dim),
           stats_(stats), read_call_metrics_(read_call_metrics), block_point_centers_(block_point_centers),
-          max_lut_slots_(10), lut_slots_(max_lut_slots_), starter_idxs_slots_(max_lut_slots_),
-          starter_dists_slots_(max_lut_slots_), slot_queries_remaining_(max_lut_slots_), cbs_on_dev_ptr_(nullptr)
+          max_lut_slots_(opts.slot_count()), slot_queries_remaining_(max_lut_slots_),
+          adaptive_slots_(opts.batch_mode == "adaptive" ? max_lut_slots_ : 0)
     {
-        if constexpr (std::is_same_v<float, T>)
+        const size_t rows = max_lut_slots_ * batch_size_;
+        const auto elements = [rows](size_t stride) {
+            if (stride > std::numeric_limits<size_t>::max() / rows)
+                throw std::length_error("Batch slot buffer size overflow");
+            return rows * stride;
+        };
+        if (!adaptive_slots_.empty())
+        {
+            // Convert/copy only admitted queries, inside their latency window.
+            query_float_guard_ = std::make_unique<float[]>(elements(dim));
+            query_float_ = query_float_guard_.get();
+        }
+        else if constexpr (std::is_same_v<float, T>)
         {
             query_float_ = query;
         }
@@ -703,8 +735,7 @@ class BatchedSearch
             check_rq_input(iaq);
             precompute_lut_ = true;
             NCb_ = iaq->aq->total_codebook_size;
-            for (auto &lut : lut_slots_)
-                lut.resize(batch_size_ * NCb_);
+            lut_slots_.resize(elements(NCb_));
 
             if (!opts.precompute_on_gpu)
                 precompute_func_ = [this, iaq](size_t i0, size_t i1, float *lut)
@@ -762,7 +793,7 @@ class BatchedSearch
                     iaq->aq->norm_min, iaq->aq->norm_max,
                     static_cast<uint32_t>(std::max(1, omp_get_max_threads())),
                     /*initial_vectors=*/4096, implementation);
-                const size_t lut_count = static_cast<size_t>(max_lut_slots_) * batch_size_ * NCb_;
+                const size_t lut_count = lut_slots_.size();
                 cudaError_t error = cudaMalloc(reinterpret_cast<void **>(&rq_device_luts_),
                                                lut_count * sizeof(float));
                 if (error != cudaSuccess)
@@ -780,10 +811,8 @@ class BatchedSearch
             centers_topk_ = std::max(starters_topk_, opts.block_points_query_centers_topk);
             if (centers_topk_ > starters.vecs_num)
                 throw diskann::ANNException("Requested center top-k exceeds the number of starter centers", -1);
-            for (auto &st : starter_idxs_slots_)
-                st.resize(batch_size_ * centers_topk_);
-            for (auto &st : starter_dists_slots_)
-                st.resize(batch_size_ * centers_topk_);
+            starter_idxs_slots_.resize(elements(centers_topk_));
+            starter_dists_slots_.resize(elements(centers_topk_));
 
             if (starters.dim != query_dim_)
             {
@@ -859,18 +888,19 @@ class BatchedSearch
 
     void compute_lut_for_range(size_t i0, size_t i1, int precomp_slot)
     {
-        auto &precomp_buf = lut_slots_[precomp_slot];
+        const size_t offset = precomp_slot * batch_size_ * NCb_;
+        float *precomp_buf = lut_slots_.data() + offset;
 
         diskann::Timer wall_timer;
-        precompute_func_(i0, i1, precomp_buf.data());
+        precompute_func_(i0, i1, precomp_buf);
         if (rq_device_luts_)
         {
             const size_t count = (i1 - i0) * NCb_;
-            float *device_lut = rq_device_luts_ + static_cast<size_t>(precomp_slot) * batch_size_ * NCb_;
+            float *device_lut = rq_device_luts_ + offset;
             // Keep LUT publication ordered on FAISS's stream and independent
             // of the per-worker CUDA-graph streams used by RQ accumulation.
             cudaStream_t stream = gpu_res_.getDefaultStream(device_);
-            cudaError_t error = cudaMemcpyAsync(device_lut, precomp_buf.data(), count * sizeof(float),
+            cudaError_t error = cudaMemcpyAsync(device_lut, precomp_buf, count * sizeof(float),
                                                 cudaMemcpyHostToDevice, stream);
             if (error == cudaSuccess)
                 error = cudaStreamSynchronize(stream);
@@ -884,6 +914,9 @@ class BatchedSearch
     void compute_starters_for_range(size_t i0, size_t i1, int precomp_slot)
     {
         diskann::Timer cpu_timer;
+        const size_t offset = precomp_slot * batch_size_ * centers_topk_;
+        auto *dists = starter_dists_slots_.data() + offset;
+        auto *ids = starter_idxs_slots_.data() + offset;
         if (starters_on_dev_ptr_)
         {
             faiss::gpu::GpuDistanceParams args;
@@ -895,8 +928,8 @@ class BatchedSearch
             args.numVectors = starters_num_;
             args.queries = query_float_ + i0 * query_dim_;
             args.numQueries = i1 - i0;
-            args.outDistances = starter_dists_slots_[precomp_slot].data();
-            args.outIndices = starter_idxs_slots_[precomp_slot].data();
+            args.outDistances = dists;
+            args.outIndices = ids;
 
             args.device = device_;
 
@@ -908,23 +941,45 @@ class BatchedSearch
             // starter vectors with faiss::knn_L2sqr.
             faiss::knn_L2sqr(query_float_ + i0 * query_dim_, starters_on_cpu_ptr_.get(), query_dim_,
                             /*nq=*/i1 - i0, /*nb=*/starters_num_, centers_topk_,
-                            starter_dists_slots_[precomp_slot].data(),
-                            starter_idxs_slots_[precomp_slot].data());
+                            dists, ids);
         }
 
         pipeline_stats_.precompute_wall_us += cpu_timer.elapsed();
     }
 
+    // Caller holds free_slots_access_ and has waited for a free buffer.
+    int take_free_slot()
+    {
+        const int id = free_precomp_slots_.front();
+        free_precomp_slots_.pop();
+        pipeline_stats_.peak_occupied_slots = std::max(pipeline_stats_.peak_occupied_slots,
+                                                       max_lut_slots_ - free_precomp_slots_.size());
+        return id;
+    }
+
     int acquire_slot()
     {
         diskann::Timer wait_timer;
-
         std::unique_lock lk(free_slots_access_);
         free_precom_slots_cond_.wait(lk, [this] { return !free_precomp_slots_.empty(); });
-        int precomp_slot = free_precomp_slots_.front();
-        free_precomp_slots_.pop();
         pipeline_stats_.producer_blocked_us += wait_timer.elapsed();
-        return precomp_slot;
+        return take_free_slot();
+    }
+
+    void precompute_batch(size_t i0, size_t i1, int slot)
+    {
+        if (precompute_lut_)
+            compute_lut_for_range(i0, i1, slot);
+        if (compute_starters_)
+            compute_starters_for_range(i0, i1, slot);
+        ++pipeline_stats_.batches;
+        pipeline_stats_.queries += i1 - i0;
+        ++pipeline_stats_.batch_size_histogram[i1 - i0];
+        if (slot >= 0)
+        {
+            assert(slot_queries_remaining_[slot].load(std::memory_order_relaxed) == 0);
+            slot_queries_remaining_[slot].store(i1 - i0, std::memory_order_release);
+        }
     }
 
     void precomp_thread_func()
@@ -934,31 +989,8 @@ class BatchedSearch
         {
             size_t i1 = std::min(i0 + batch_size_, query_num_);
 
-            int precomp_slot = -1;
-
-            if (precompute_lut_)
-            {
-                precomp_slot = acquire_slot();
-                compute_lut_for_range(i0, i1, precomp_slot);
-            }
-
-            starter_idxs_t starter_idxs;
-            if (compute_starters_)
-            {
-                if (precomp_slot == -1)
-                {
-                    precomp_slot = acquire_slot();
-                }
-                compute_starters_for_range(i0, i1, precomp_slot);
-            }
-
-            pipeline_stats_.batches++;
-            pipeline_stats_.queries += i1 - i0;
-            if (precomp_slot >= 0)
-            {
-                assert(slot_queries_remaining_[precomp_slot].load(std::memory_order_relaxed) == 0);
-                slot_queries_remaining_[precomp_slot].store(i1 - i0, std::memory_order_release);
-            }
+            const int precomp_slot = (precompute_lut_ || compute_starters_) ? acquire_slot() : -1;
+            precompute_batch(i0, i1, precomp_slot);
             {
                 std::lock_guard lg(search_queue_access_);
                 search_queue_.push({i0, i1, i0, precomp_slot});
@@ -973,13 +1005,9 @@ class BatchedSearch
         pipeline_stats_.precompute_thread_cpu_us = (thread_cpu_time_ns() - cpu_start_ns) / 1000.0;
     }
 
-    void search(diskann::PQFlashIndex<T, CT, LabelT> *flash_index, uint32_t L, uint32_t SL, const uint32_t recall_at,
-                uint32_t optimized_beamwidth, std::vector<float> &query_result_dists,
-                std::vector<uint64_t> &query_result_ids_64, const bool use_reorder_data)
+    template <typename SearchOne> void search_prefetched(const SearchOne &search_one)
     {
         std::thread precomp_thread(&BatchedSearch::precomp_thread_func, this);
-        float *result_dists = query_result_dists.data();
-        uint64_t *result_ids = query_result_ids_64.data();
 
         // Keep one OpenMP team alive for the whole search. Workers pull
         // individual queries from prepared batches, so they can continue into
@@ -1022,58 +1050,152 @@ class BatchedSearch
                 if (stop)
                     break;
 
-                diskann::search_extra_args args{};
-                if (precompute_lut_)
-                    args.LUT = std::span(lut_slots_[precomp_slot].data() + (i - batch_i0) * NCb_, NCb_);
-                if (rq_gpu_distance_)
-                {
-                    args.rq_gpu_distance = rq_gpu_distance_.get();
-                    args.rq_device_lut = rq_device_luts_ +
-                        (static_cast<size_t>(precomp_slot) * batch_size_ + (i - batch_i0)) * NCb_;
-                }
-                if (compute_starters_)
-                {
-                    const size_t center_row = (i - batch_i0) * centers_topk_;
-                    args.centr_idxs = std::span(
-                        starter_idxs_slots_[precomp_slot].data() + center_row, starters_topk_);
-                    args.centr_dists = std::span(
-                        starter_dists_slots_[precomp_slot].data() + center_row, starters_topk_);
-                    if (block_point_centers_)
-                        args.block_point_centr_idxs = std::span(
-                            starter_idxs_slots_[precomp_slot].data() + center_row,
-                            opts_.block_points_query_centers_topk);
-                    args.starters_max_degree = opts_.starters_degree;
-                }
-                args.local_cache_max_size = opts_.local_cache_max_size;
-                args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
-                args.block_points_distance_threshold_multiplier =
-                    opts_.block_points_distance_threshold_multiplier;
-                args.block_points_distance_threshold_quantile =
-                    opts_.block_points_distance_threshold_quantile;
-                if (block_point_centers_)
-                {
-                    args.block_point_centers = block_point_centers_->data();
-                    args.block_point_centers_stride = block_point_centers_->stored_topk();
-                    args.block_point_centers_topk = opts_.block_points_base_centers_topk;
-                }
-                args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
-                args.cache_block_points = opts_.cache_block_points;
-                args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
-                args.async_io_queue_depth = opts_.async_io_queue_depth;
-                args.async_use_page_cache = opts_.use_os_page_cache;
-                args.async_monolithic_io = opts_.async_monolithic_io;
-                args.SL = SL;
-
-                if (read_call_metrics_ != nullptr)
-                    stats_[i].read_call_metrics = &(*read_call_metrics_)[omp_get_thread_num()];
-                flash_index->faiss_cached_beam_search(
-                    query_ + (i * query_dim_), recall_at, L, result_ids + (i * recall_at),
-                    result_dists + (i * recall_at), optimized_beamwidth, stats_ + i, args);
-
+                search_one(i, precomp_slot < 0 ? 0 : precomp_slot * batch_size_ + (i - batch_i0));
                 release_slot_after_query(precomp_slot);
             }
         }
+        precomp_thread.join();
+        search_queue_.pop(); // discard sentinel before the next warmup pass
+    }
 
+    // The slot mutex serializes appends with pickup. There is at most one
+    // partially filled writable slot; full ones remain eligible for pickup.
+    size_t submit_and_wait(size_t i, Clock::time_point admitted)
+    {
+        std::unique_lock lk(free_slots_access_);
+        free_precom_slots_cond_.wait(lk, [this] { return filling_slot_ >= 0 || !free_precomp_slots_.empty(); });
+        stats_[i].precompute_wait_us = micros(Clock::now() - admitted);
+        if (filling_slot_ < 0)
+        {
+            filling_slot_ = take_free_slot();
+            auto &slot = adaptive_slots_[filling_slot_];
+            assert(slot.state == AdaptiveSlot::Free);
+            slot.state = AdaptiveSlot::Filling;
+            slot.size = 0;
+        }
+        auto &slot = adaptive_slots_[filling_slot_];
+        const size_t row = filling_slot_ * batch_size_ + slot.size++;
+        std::copy_n(query_ + i * query_dim_, query_dim_, query_float_guard_.get() + row * query_dim_);
+        if (slot.size == batch_size_)
+            filling_slot_ = -1;
+        const auto submitted = Clock::now();
+        if (slot.size == 1)
+            pending_cond_.notify_one();
+        slot.ready.wait(lk, [&slot] { return slot.state == AdaptiveSlot::Ready; });
+        // Our outstanding reference keeps the published slot immutable.
+        lk.unlock();
+        stats_[i].search_wait_us = micros(Clock::now() - submitted);
+        stats_[i].precompute_queue_us = micros(slot.picked_up - submitted);
+        stats_[i].batch_precompute_us = slot.compute_us;
+        return row;
+    }
+
+    void adaptive_precomp_thread()
+    {
+        const uint64_t cpu_start_ns = thread_cpu_time_ns();
+        int cursor = 0;
+        for (size_t processed = 0; processed < query_num_;)
+        {
+            const auto waiting = Clock::now();
+            std::unique_lock lk(free_slots_access_);
+            pending_cond_.wait(lk, [&] {
+                for (int n = 0; n < max_lut_slots_; ++n)
+                {
+                    if (adaptive_slots_[cursor].state == AdaptiveSlot::Filling)
+                        return true;
+                    cursor = (cursor + 1) % max_lut_slots_;
+                }
+                return false;
+            });
+            const int id = cursor;
+            cursor = (cursor + 1) % max_lut_slots_;
+            if (filling_slot_ == id)
+                filling_slot_ = -1;
+            auto &slot = adaptive_slots_[id];
+            slot.state = AdaptiveSlot::Computing;
+            slot.picked_up = Clock::now();
+            pipeline_stats_.producer_blocked_us += micros(slot.picked_up - waiting);
+            lk.unlock();
+
+            const size_t first = id * batch_size_;
+            precompute_batch(first, first + slot.size, id);
+            processed += slot.size;
+            const auto computed = Clock::now();
+
+            lk.lock();
+            slot.compute_us = micros(computed - slot.picked_up);
+            slot.state = AdaptiveSlot::Ready;
+            lk.unlock();
+            slot.ready.notify_all();
+        }
+        pipeline_stats_.precompute_thread_cpu_us = (thread_cpu_time_ns() - cpu_start_ns) / 1000.0;
+    }
+
+    void search(diskann::PQFlashIndex<T, CT, LabelT> *flash_index, uint32_t L, uint32_t SL, const uint32_t recall_at,
+                uint32_t optimized_beamwidth, std::vector<float> &query_result_dists,
+                std::vector<uint64_t> &query_result_ids_64, const bool use_reorder_data)
+    {
+        pipeline_stats_ = {};
+        auto search_one = [&](size_t i, size_t row) {
+            diskann::search_extra_args args{};
+            if (precompute_lut_)
+                args.LUT = std::span(lut_slots_.data() + row * NCb_, NCb_);
+            if (rq_gpu_distance_)
+            {
+                args.rq_gpu_distance = rq_gpu_distance_.get();
+                args.rq_device_lut = rq_device_luts_ + row * NCb_;
+            }
+            if (compute_starters_)
+            {
+                const size_t center_row = row * centers_topk_;
+                auto *ids = starter_idxs_slots_.data() + center_row;
+                args.centr_idxs = std::span(ids, starters_topk_);
+                args.centr_dists = std::span(starter_dists_slots_.data() + center_row, starters_topk_);
+                if (block_point_centers_)
+                    args.block_point_centr_idxs = std::span(ids, opts_.block_points_query_centers_topk);
+                args.starters_max_degree = opts_.starters_degree;
+            }
+            args.local_cache_max_size = opts_.local_cache_max_size;
+            args.calc_dist_from_block_points = opts_.calc_dist_from_block_points;
+            args.block_points_distance_threshold_multiplier = opts_.block_points_distance_threshold_multiplier;
+            args.block_points_distance_threshold_quantile = opts_.block_points_distance_threshold_quantile;
+            if (block_point_centers_)
+            {
+                args.block_point_centers = block_point_centers_->data();
+                args.block_point_centers_stride = block_point_centers_->stored_topk();
+                args.block_point_centers_topk = opts_.block_points_base_centers_topk;
+            }
+            args.use_all_cached_orig_vecs = opts_.use_all_cached_orig_vecs;
+            args.cache_block_points = opts_.cache_block_points;
+            args.async_vector_candidate_policy = opts_.async_vector_candidate_policy;
+            args.async_io_queue_depth = opts_.async_io_queue_depth;
+            args.async_use_page_cache = opts_.use_os_page_cache;
+            args.async_monolithic_io = opts_.async_monolithic_io;
+            args.SL = SL;
+
+            if (read_call_metrics_ != nullptr)
+                stats_[i].read_call_metrics = &(*read_call_metrics_)[omp_get_thread_num()];
+            flash_index->faiss_cached_beam_search(
+                query_ + (i * query_dim_), recall_at, L, query_result_ids_64.data() + (i * recall_at),
+                query_result_dists.data() + (i * recall_at), optimized_beamwidth, stats_ + i, args);
+        };
+        if (adaptive_slots_.empty())
+            return search_prefetched(search_one);
+
+        std::thread precomp_thread(&BatchedSearch::adaptive_precomp_thread, this);
+        // Like the baseline, a worker cannot admit another query until its
+        // current search finishes. Include slot pressure and wakeup in latency.
+#pragma omp parallel for schedule(dynamic, 1)
+        for (size_t i = 0; i < query_num_; ++i)
+        {
+            const auto admitted = Clock::now();
+            const size_t row = submit_and_wait(i, admitted);
+            search_one(i, row);
+            stats_[i].total_us = micros(Clock::now() - admitted);
+            // Each worker experiences the full batch compute time. Slot and queue waits stay in Other.
+            stats_[i].query_prepare_us += stats_[i].batch_precompute_us;
+            release_slot_after_query(static_cast<int>(row / batch_size_));
+        }
         precomp_thread.join();
     }
 
@@ -1090,7 +1212,14 @@ class BatchedSearch
 
         std::lock_guard lg(free_slots_access_);
         free_precomp_slots_.push(precomp_slot);
-        free_precom_slots_cond_.notify_one();
+        if (adaptive_slots_.empty())
+            free_precom_slots_cond_.notify_one();
+        else
+        {
+            adaptive_slots_[precomp_slot].state = AdaptiveSlot::Free;
+            // A newly writable slot can admit more than one blocked worker.
+            free_precom_slots_cond_.notify_all();
+        }
     }
 
     const pipeline_stats_t &pipeline_stats() const
@@ -1099,7 +1228,7 @@ class BatchedSearch
     }
 
     search_disk_extra_opts opts_;
-    uint32_t batch_size_;
+    size_t batch_size_;
 
     const T *query_;
     const float *query_float_;
@@ -1130,9 +1259,9 @@ class BatchedSearch
     int device_ = -1;
 
     int max_lut_slots_;
-    std::vector<std::vector<float>> lut_slots_;
-    std::vector<starter_idxs_t> starter_idxs_slots_;
-    std::vector<std::vector<float>> starter_dists_slots_;
+    std::vector<float> lut_slots_;
+    std::vector<int64_t> starter_idxs_slots_;
+    std::vector<float> starter_dists_slots_;
     std::vector<std::atomic<size_t>> slot_queries_remaining_;
 
     // (batch begin, batch end, next unclaimed query, precompute slot)
@@ -1143,6 +1272,9 @@ class BatchedSearch
     std::queue<int> free_precomp_slots_;
     std::mutex free_slots_access_;
     std::condition_variable free_precom_slots_cond_;
+    std::vector<AdaptiveSlot> adaptive_slots_;
+    int filling_slot_ = -1;
+    std::condition_variable pending_cond_;
 
   private:
     static void alloc_on_gpu(void **on_dev_ptr, float *data, size_t sz)
@@ -1169,6 +1301,10 @@ DiskIndexSearcher<T, CT, LabelT>::DiskIndexSearcher(diskann::Metric metric, cons
     : opts_(extra_opts), num_threads_(num_threads), num_nodes_to_cache_(num_nodes_to_cache),
       artifacts_(artifacts)
 {
+    if (opts_.batch_mode != "prefetch" && opts_.batch_mode != "adaptive")
+        throw std::invalid_argument("batch_mode must be prefetch or adaptive");
+    if (opts_.slot_count() > std::numeric_limits<int>::max())
+        throw std::invalid_argument("precomp_slots exceeds the supported slot count");
     log_artifacts(artifacts);
     const std::string &query_file = artifacts.query_path;
     const std::string &gt_file = artifacts.gt_path;
@@ -1474,6 +1610,10 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     {
         logical_read_bytes += stats[i].read_size;
         total_query_work_us += stats[i].total_us;
+        result.pipeline.slot_wait_us += stats[i].precompute_wait_us;
+        result.pipeline.queue_us += stats[i].precompute_queue_us;
+        result.pipeline.batch_latency_us += stats[i].batch_precompute_us;
+        result.pipeline.consumer_idle_us += stats[i].precompute_wait_us + stats[i].search_wait_us;
         result.stages.query_prepare_work_us += stats[i].query_prepare_us;
         result.stages.distance_compute_work_us += stats[i].distance_compute_us;
         result.stages.graph_io_wait_work_us += stats[i].graph_io_us;
@@ -1516,6 +1656,15 @@ search_result_t DiskIndexSearcher<T, CT, LabelT>::search(uint32_t recall_at, uin
     {
         result.per_query.total_latency_us = summarize_queries(
             stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.total_us; });
+        if (opts_.batch_size > 1 && opts_.batch_mode == "adaptive")
+        {
+            result.per_query.slot_wait_us = summarize_queries(
+                stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.precompute_wait_us; });
+            result.per_query.precompute_queue_us = summarize_queries(
+                stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.precompute_queue_us; });
+            result.per_query.batch_precompute_us = summarize_queries(
+                stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.batch_precompute_us; });
+        }
         result.per_query.graph_io_wait_us = summarize_queries(
             stats.get(), query_num_, [](const diskann::QueryStats &query) { return query.graph_io_us; });
         result.per_query.logical_reads = summarize_queries(

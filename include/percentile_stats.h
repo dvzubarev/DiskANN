@@ -33,9 +33,11 @@ struct QueryStats
 {
     float total_us = 0; // total time to process query in micros
     float cpu_us = 0;   // legacy accumulated traversal wall time (not CPU time)
-    float batch_precompute_us = 0;   // total time spent in CPU while precomputing batch
-    float precompute_wait_us = 0; //Time that spent on waiting free slots for precomputing LUT
-    float search_wait_us = 0; //Time that spent waiting on new query range with precomputed LUT
+    // Adaptive batching: wall times experienced by this query, included in total_us.
+    float batch_precompute_us = 0; // full batch compute time, not divided by batch size
+    float precompute_wait_us = 0; // acquisition of a writable slot
+    float precompute_queue_us = 0; // submission to batch pickup
+    float search_wait_us = 0; // submission to worker resumption, including compute
 
     // Disjoint accumulated-worker wall-time stages. Together with the
     // residual "other" bucket calculated by DiskIndexSearcher they partition

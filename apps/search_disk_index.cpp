@@ -11,6 +11,14 @@
 
 namespace po = boost::program_options;
 
+static std::string batch_histogram(const pipeline_stats_t &pipeline)
+{
+    std::ostringstream out;
+    for (const auto &[size, count] : pipeline.batch_size_histogram)
+        out << (out.tellp() == 0 ? "" : ";") << size << ':' << count;
+    return out.str();
+}
+
 // ===========================================================================
 // search_disk_index — thin wrapper around DiskIndexSearcher.
 //
@@ -167,7 +175,7 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 };
 
                 const uint32_t SL = extra_opts.SLvec.empty() ? 0 : extra_opts.SLvec[level];
-                add("schema_version", 5);
+                add("schema_version", 6);
                 add_text("run_tag", extra_opts.run_tag);
                 add("run_index", run_index + 1); // one-based within this invocation
                 add("l", Lvec[level]);
@@ -176,6 +184,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("ended_at_unix_ns", r.ended_at_unix_ns);
                 add("num_threads", num_threads);
                 add("batch_size", extra_opts.batch_size);
+                add_text("batch_mode", extra_opts.batch_size > 1 ? extra_opts.batch_mode : "baseline");
+                add("precomp_slots", extra_opts.batch_size > 1 ? extra_opts.slot_count() : 0);
                 add("beam_width", optimized_beamwidth);
                 add("recall_at", recall_at);
                 add("num_nodes_to_cache", num_nodes_to_cache);
@@ -222,6 +232,9 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                     r.query_count > 0 ? static_cast<double>(r.block_point_neighbor_entries_pruned) / r.query_count : 0.0);
 
                 add_distribution("query_latency_us", r.per_query.total_latency_us);
+                add_distribution("query_slot_wait_us", r.per_query.slot_wait_us);
+                add_distribution("query_precompute_queue_us", r.per_query.precompute_queue_us);
+                add_distribution("query_batch_precompute_us", r.per_query.batch_precompute_us);
                 add_distribution("query_graph_io_wait_us", r.per_query.graph_io_wait_us);
                 add_distribution("query_logical_reads", r.per_query.logical_reads);
 
@@ -314,6 +327,10 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                 add("pipeline_precompute_thread_cpu_us", r.pipeline.precompute_thread_cpu_us);
                 add("pipeline_batches", r.pipeline.batches);
                 add("pipeline_queries", r.pipeline.queries);
+                add("pipeline_batch_size_mean", r.pipeline.mean_batch_size());
+                add("pipeline_batch_size_max", r.pipeline.max_batch_size());
+                add_text("pipeline_batch_size_histogram", batch_histogram(r.pipeline));
+                add("pipeline_peak_occupied_slots", r.pipeline.peak_occupied_slots);
 
                 if (!wrote_header)
                 {
@@ -546,7 +563,8 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
 
     if (extra_opts.batch_size > 1)
     {
-        diskann::cout << "\nBatched pipeline diagnostics (totals across selected runs; waits are pipeline stalls, not latency):\n";
+        diskann::cout << "\nBatched pipeline diagnostics (" << extra_opts.batch_mode << ", " << extra_opts.slot_count()
+                      << " slots, capacity " << extra_opts.batch_size << "; totals across selected runs):\n";
         diskann::cout << std::setw(6) << "L" << std::setw(18) << "Precompute (ms)" << std::setw(22)
                       << "Producer blocked (ms)" << std::setw(20) << "Consumer idle (ms)" << std::setw(14)
                       << "Precomp CPU (ms)" << std::setw(14) << "Batches" << std::setw(14) << "Queries" << std::endl;
@@ -560,6 +578,22 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                           << ar.pipeline.consumer_idle_us / 1000.0 << std::setw(20)
                           << ar.pipeline.precompute_thread_cpu_us / 1000.0 << std::setw(14) << ar.pipeline.batches
                           << std::setw(14) << ar.pipeline.queries << std::endl;
+        }
+        if (extra_opts.batch_mode == "adaptive")
+        {
+            diskann::cout << "Adaptive batching (latency includes submission through search; waits and compute in us/query):\n"
+                          << std::setw(6) << "L" << std::setw(14) << "Mean batch" << std::setw(14) << "Max batch"
+                          << std::setw(14) << "Peak slots" << std::setw(14) << "Slot wait" << std::setw(14) << "Queue"
+                          << std::setw(14) << "Compute" << "  Batch size:count\n";
+            for (size_t level = 0; level < Lvec.size(); ++level)
+            {
+                const auto &p = aggregated_results[level].pipeline;
+                if (p.queries)
+                    diskann::cout << std::setw(6) << Lvec[level] << std::setw(14) << p.mean_batch_size()
+                                  << std::setw(14) << p.max_batch_size() << std::setw(14) << p.peak_occupied_slots
+                                  << std::setw(14) << p.per_query(p.slot_wait_us) << std::setw(14) << p.per_query(p.queue_us)
+                                  << std::setw(14) << p.per_query(p.batch_latency_us) << "  " << batch_histogram(p) << '\n';
+            }
         }
     }
 
@@ -772,6 +806,16 @@ int search_disk_index(diskann::Metric &metric, const diskann::index_artifacts_t 
                      ar.pipeline.precompute_thread_cpu_us, &v.precompute_thread_cpu_us);
                 emit(Lvec[level], ar, "pipeline_batches_total", "batches", ar.pipeline.batches);
                 emit(Lvec[level], ar, "pipeline_queries_total", "queries", ar.pipeline.queries);
+                const auto &p = ar.pipeline;
+                emit(Lvec[level], ar, "pipeline_batch_size_mean", "queries", p.mean_batch_size());
+                emit(Lvec[level], ar, "pipeline_batch_size_max", "queries", p.max_batch_size());
+                if (extra_opts.batch_mode == "adaptive")
+                {
+                    emit(Lvec[level], ar, "pipeline_peak_occupied_slots", "slots", p.peak_occupied_slots);
+                    emit(Lvec[level], ar, "query_slot_wait_mean", "microseconds_per_query", p.per_query(p.slot_wait_us));
+                    emit(Lvec[level], ar, "query_precompute_queue_mean", "microseconds_per_query", p.per_query(p.queue_us));
+                    emit(Lvec[level], ar, "query_batch_precompute_mean", "microseconds_per_query", p.per_query(p.batch_latency_us));
+                }
             }
         }
         diskann::cout << "Wrote structured statistics to " << extra_opts.stats_csv << std::endl;
@@ -881,7 +925,11 @@ int main(int argc, char **argv)
                                        "Fraction of evenly spaced queries in each warm-up pass (0 < fraction <= 1).");
 
         optional_configs.add_options()("batch_size", po::value<uint32_t>(&extra_opts.batch_size)->default_value(extra_opts.batch_size),
-                                       "Process queries in batches. It has effect only when using with faiss indices.");
+                                       "Queries per batch (adaptive: maximum). 1 uses the unbatched baseline; >1 requires FAISS.");
+        optional_configs.add_options()("batch_mode", po::value<std::string>(&extra_opts.batch_mode)->default_value(extra_opts.batch_mode),
+                                       "prefetch: prepare batches ahead; adaptive: one in-flight query per worker, including precompute in latency.");
+        optional_configs.add_options()("precomp_slots", po::value<uint32_t>(&extra_opts.precomp_slots)->default_value(extra_opts.precomp_slots),
+                                       "Number of batch buffers (0: 10 for prefetch, 32 for adaptive).");
         optional_configs.add_options()("precompute_on_gpu", po::bool_switch()->default_value(false),
                                        "Precompute distance for batched queries on gpu (for batch_size > 1).");
         optional_configs.add_options()("unpack_faiss_codes", po::bool_switch()->default_value(false),

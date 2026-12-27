@@ -27,6 +27,7 @@
 #include "pq_flash_index.h"
 #include "index_artifacts.h"
 
+#include <map>
 #include <memory>
 #include <list>
 #include <string>
@@ -68,7 +69,13 @@ struct search_disk_extra_opts
     uint64_t warmup_min_queries = 300;
     double warmup_query_fraction = 0.001;
 
-    uint32_t batch_size = 1;
+    uint32_t batch_size = 1; // 1 keeps the unbatched baseline
+    std::string batch_mode = "prefetch";
+    uint32_t precomp_slots = 0; // 0 selects the mode default
+    uint32_t slot_count() const
+    {
+        return precomp_slots ? precomp_slots : (batch_mode == "adaptive" ? 32 : 10);
+    }
     bool precompute_on_gpu = false;
     bool unpack_faiss_codes = false;
     // RaBitQ reranking query precision. Zero uses the FP32 query.
@@ -146,8 +153,8 @@ struct search_disk_extra_opts
 
 struct pipeline_stats_t
 {
-    // Run-level batched-pipeline diagnostics. These are deliberately not
-    // attributed to individual queries: precompute and search overlap.
+    // Run-level pipeline totals. Adaptive queries also measure their own
+    // full wait for the batch, not an amortized fraction of its cost.
     double precompute_wall_us = 0;
     double producer_blocked_us = 0;
     // Sum of time persistent search workers wait for a prepared query batch.
@@ -155,6 +162,15 @@ struct pipeline_stats_t
     double precompute_thread_cpu_us = 0;
     uint64_t batches = 0;
     uint64_t queries = 0;
+    std::map<size_t, uint64_t> batch_size_histogram;
+    size_t peak_occupied_slots = 0;
+    double slot_wait_us = 0;
+    double queue_us = 0;
+    double batch_latency_us = 0;
+
+    double mean_batch_size() const { return batches ? static_cast<double>(queries) / batches : 0; }
+    size_t max_batch_size() const { return batch_size_histogram.empty() ? 0 : batch_size_histogram.rbegin()->first; }
+    double per_query(double total) const { return queries ? total / queries : 0; }
 };
 
 struct stage_stats_t
@@ -240,6 +256,9 @@ struct distribution_stats_t
 struct per_query_stats_t
 {
     distribution_stats_t total_latency_us;
+    distribution_stats_t slot_wait_us;
+    distribution_stats_t precompute_queue_us;
+    distribution_stats_t batch_precompute_us;
     distribution_stats_t graph_io_wait_us;
     distribution_stats_t logical_reads;
 };

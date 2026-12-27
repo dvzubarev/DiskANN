@@ -1162,6 +1162,61 @@ BOOST_DATA_TEST_CASE_F(DiskIndexE2EFixture, test_build_and_search_synthetic_fais
     // reproducible thanks to the fixed seed; see the default synthetic test
     // above for the rationale on the floors.
     check_recall(res, /*min_first=*/14.0, /*min_last=*/62.0);
+
+    // Compare the schedulers using the same small-batch FAISS kernel and
+    // synchronous traversal, independent of async I/O completion ordering.
+    using Searcher = DiskIndexSearcher<uint8_t, uint8_t, uint32_t>;
+    const auto artifacts = search_artifacts(index_prefix, paths);
+    const auto L = scfg.Lvec.front();
+    search_disk_extra_opts opts;
+    opts.batch_size = 3;
+    opts.query_num = 37;
+    opts.starters_topk = scfg.starters_topk;
+    opts.async_monolithic_io = false;
+    opts.run_stats_csv = "collect"; // enable per-query distributions
+    opts.warmup_seconds = 0;
+    opts.warmup_min_queries = 9; // multiple passes with the same slot pool
+    std::vector<uint64_t> expected_ids;
+    std::vector<float> expected_dists;
+    {
+        Searcher reference(diskann::Metric::L2, artifacts, scfg.num_threads, 0, opts);
+        reference.search(scfg.K, L, 0, scfg.beamwidth, false, expected_ids, expected_dists);
+    }
+
+    // Exercise singleton pickup, contention for one buffer and overlapping
+    // buffers. Compare by original query ID, not by submission order.
+    opts.batch_mode = "adaptive";
+    for (auto [workers, slots] : {std::pair{1u, 1u}, std::pair{4u, 1u}, std::pair{4u, 3u}})
+    {
+        opts.precomp_slots = slots;
+        Searcher searcher(diskann::Metric::L2, artifacts, workers, 0, opts);
+        searcher.warmup(scfg.K, L, 0, scfg.beamwidth, false, {});
+        std::vector<uint64_t> ids;
+        std::vector<float> dists;
+        auto run = searcher.search(scfg.K, L, 0, scfg.beamwidth, false, ids, dists);
+        BOOST_REQUIRE_EQUAL(ids.size(), opts.query_num * scfg.K);
+        BOOST_CHECK_EQUAL_COLLECTIONS(ids.begin(), ids.end(), expected_ids.begin(), expected_ids.end());
+        BOOST_CHECK_EQUAL_COLLECTIONS(dists.begin(), dists.end(), expected_dists.begin(), expected_dists.end());
+        const auto &p = run.pipeline;
+        BOOST_TEST(p.queries == opts.query_num);
+        BOOST_TEST(p.peak_occupied_slots > 0u);
+        BOOST_TEST(p.peak_occupied_slots <= slots);
+        BOOST_TEST(p.max_batch_size() <= std::min(workers, opts.batch_size));
+        uint64_t batches = 0, queries = 0;
+        for (auto [size, count] : p.batch_size_histogram)
+        {
+            batches += count;
+            queries += size * count;
+        }
+        BOOST_TEST(batches == p.batches);
+        BOOST_TEST(queries == p.queries);
+        if (workers == 1)
+            BOOST_TEST(p.batches == opts.query_num);
+        BOOST_TEST(run.per_query.total_latency_us.count == opts.query_num);
+        BOOST_TEST(run.per_query.batch_precompute_us.mean > 0);
+        BOOST_TEST(run.stages.query_prepare_work_us >= p.batch_latency_us);
+        BOOST_TEST(run.mean_latency >= p.per_query(p.slot_wait_us + p.queue_us + p.batch_latency_us));
+    }
 }
 
 // ---------------------------------------------------------------------------
